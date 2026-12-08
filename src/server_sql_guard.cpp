@@ -30,6 +30,16 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/parser/column_definition.hpp"
+#include "duckdb/parser/constraints/check_constraint.hpp"
+#include "duckdb/parser/parsed_data/alter_info.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_index_info.hpp"
+#include "duckdb/parser/parsed_data/create_secret_info.hpp"
+#include "duckdb/parser/parsed_data/create_type_info.hpp"
+#include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/parser/statement/alter_statement.hpp"
+#include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/comparison_expression.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
@@ -57,10 +67,19 @@ std::string Lower(const std::string &s) {
 }
 
 // What one statement touches, collected over the whole parse tree.
+// The walker is an allowlist (security crew F8): every statement kind, CREATE kind, ALTER kind and
+// constraint kind it does not fully walk sets `unchecked`, and the statement is refused (GW-A011).
 struct Walk {
 	std::vector<std::string> functions; // lower-cased local names, scalar and table
-	std::vector<std::string> created;   // lower-cased local names of CREATE targets
+	std::vector<std::string> created;   // lower-cased names of CREATE, rename and DROP targets
+	std::string unchecked;              // non-empty: something this walker does not understand
 };
+
+void Unchecked(Walk &walk, const std::string &what) {
+	if (walk.unchecked.empty()) {
+		walk.unchecked = what;
+	}
+}
 
 void WalkNode(QueryNode &node, Walk &walk);
 
@@ -91,13 +110,47 @@ void WalkNode(QueryNode &node, Walk &walk) {
 	    });
 }
 
+void WalkStatement(SQLStatement &stmt, Walk &walk);
+
+void WalkColumn(const duckdb::ColumnDefinition &column, Walk &walk) {
+	walk.created.push_back(Lower(column.GetName().GetIdentifierName()));
+	if (column.HasDefaultValue()) {
+		WalkExpr(const_cast<ParsedExpression &>(column.DefaultValue()), walk);
+	}
+	if (column.Generated()) {
+		WalkExpr(const_cast<ParsedExpression &>(column.GeneratedExpression()), walk);
+	}
+}
+
+void WalkConstraint(duckdb::Constraint &constraint, Walk &walk) {
+	switch (constraint.type) {
+	case duckdb::ConstraintType::CHECK:
+		WalkExpr(*constraint.Cast<duckdb::CheckConstraint>().expression, walk);
+		break;
+	case duckdb::ConstraintType::NOT_NULL:
+	case duckdb::ConstraintType::UNIQUE:
+	case duckdb::ConstraintType::FOREIGN_KEY:
+		break; // column names only
+	default:
+		Unchecked(walk, "constraint kind");
+	}
+}
+
 void WalkCreate(duckdb::CreateInfo &info, Walk &walk) {
 	walk.created.push_back(Lower(info.GetQualifiedName().Name().GetIdentifierName()));
 	switch (info.type) {
+	case duckdb::CatalogType::SCHEMA_ENTRY:
+	case duckdb::CatalogType::SEQUENCE_ENTRY:
+		break; // names and constants only
 	case duckdb::CatalogType::MACRO_ENTRY:
 	case duckdb::CatalogType::TABLE_MACRO_ENTRY: {
 		auto &macro_info = info.Cast<duckdb::CreateMacroInfo>();
 		for (auto &macro : macro_info.macros) {
+			for (auto &kv : macro->default_parameters) {
+				if (kv.second) {
+					WalkExpr(*kv.second, walk);
+				}
+			}
 			if (macro->type == duckdb::MacroType::SCALAR_MACRO) {
 				auto &scalar = macro->Cast<duckdb::ScalarMacroFunction>();
 				if (scalar.expression) {
@@ -108,6 +161,8 @@ void WalkCreate(duckdb::CreateInfo &info, Walk &walk) {
 				if (table.query_node) {
 					WalkNode(*table.query_node, walk);
 				}
+			} else {
+				Unchecked(walk, "macro kind");
 			}
 		}
 		break;
@@ -125,17 +180,95 @@ void WalkCreate(duckdb::CreateInfo &info, Walk &walk) {
 			WalkNode(*table.query->node, walk);
 		}
 		for (auto &column : table.columns.Logical()) {
-			if (column.HasDefaultValue()) {
-				WalkExpr(const_cast<ParsedExpression &>(column.DefaultValue()), walk);
+			WalkColumn(column, walk);
+		}
+		for (auto &constraint : table.constraints) {
+			WalkConstraint(*constraint, walk);
+		}
+		break;
+	}
+	case duckdb::CatalogType::INDEX_ENTRY: {
+		auto &index = info.Cast<duckdb::CreateIndexInfo>();
+		for (auto &expr : index.expressions) {
+			WalkExpr(*expr, walk);
+		}
+		for (auto &expr : index.parsed_expressions) {
+			WalkExpr(*expr, walk);
+		}
+		break;
+	}
+	case duckdb::CatalogType::TYPE_ENTRY: {
+		// CREATE TYPE ... AS ENUM (<query>) runs the query: the confirmed bypass. Refused outright.
+		auto &type = info.Cast<duckdb::CreateTypeInfo>();
+		if (type.query) {
+			Unchecked(walk, "CREATE TYPE from a query");
+		}
+		break;
+	}
+	case duckdb::CatalogType::SECRET_ENTRY: {
+		auto &secret = info.Cast<duckdb::CreateSecretInfo>();
+		for (auto *expr : {secret.type.get(), secret.provider.get(), secret.scope.get()}) {
+			if (expr) {
+				WalkExpr(*expr, walk);
 			}
-			if (column.Generated()) {
-				WalkExpr(const_cast<ParsedExpression &>(column.GeneratedExpression()), walk);
+		}
+		for (auto &kv : secret.options) {
+			if (kv.second) {
+				WalkExpr(*kv.second, walk);
 			}
 		}
 		break;
 	}
 	default:
+		Unchecked(walk, "CREATE kind");
+	}
+}
+
+void WalkAlter(duckdb::AlterInfo &info, Walk &walk) {
+	if (info.type == duckdb::AlterType::ALTER_VIEW) {
+		auto &view = info.Cast<duckdb::AlterViewInfo>();
+		if (view.alter_view_type == duckdb::AlterViewType::RENAME_VIEW) {
+			walk.created.push_back(Lower(view.Cast<duckdb::RenameViewInfo>().new_view_name.GetIdentifierName()));
+			return;
+		}
+		Unchecked(walk, "ALTER VIEW kind");
+		return;
+	}
+	if (info.type != duckdb::AlterType::ALTER_TABLE) {
+		Unchecked(walk, "ALTER kind");
+		return;
+	}
+	auto &table = info.Cast<duckdb::AlterTableInfo>();
+	switch (table.alter_table_type) {
+	case duckdb::AlterTableType::RENAME_TABLE:
+		walk.created.push_back(Lower(table.Cast<duckdb::RenameTableInfo>().new_table_name.GetIdentifierName()));
 		break;
+	case duckdb::AlterTableType::RENAME_COLUMN:
+		walk.created.push_back(Lower(table.Cast<duckdb::RenameColumnInfo>().new_name.GetIdentifierName()));
+		break;
+	case duckdb::AlterTableType::ADD_COLUMN:
+		WalkColumn(table.Cast<duckdb::AddColumnInfo>().new_column, walk);
+		break;
+	case duckdb::AlterTableType::SET_DEFAULT: {
+		auto &set_default = table.Cast<duckdb::SetDefaultInfo>();
+		if (set_default.expression) {
+			WalkExpr(*set_default.expression, walk);
+		}
+		break;
+	}
+	case duckdb::AlterTableType::ALTER_COLUMN_TYPE: {
+		auto &change = table.Cast<duckdb::ChangeColumnTypeInfo>();
+		if (change.expression) {
+			WalkExpr(*change.expression, walk);
+		}
+		break;
+	}
+	case duckdb::AlterTableType::REMOVE_COLUMN:
+	case duckdb::AlterTableType::SET_NOT_NULL:
+	case duckdb::AlterTableType::DROP_NOT_NULL:
+		break; // names only
+	default:
+		Unchecked(walk, "ALTER TABLE kind");
 	}
 }
 
@@ -164,10 +297,21 @@ void WalkStatement(SQLStatement &stmt, Walk &walk) {
 		if (info.file_path_expression) {
 			WalkExpr(*info.file_path_expression, walk);
 		}
+		for (auto &option : info.parsed_options) {
+			if (option.second) {
+				WalkExpr(*option.second, walk);
+			}
+		}
 		break;
 	}
 	case StatementType::CREATE_STATEMENT:
 		WalkCreate(*stmt.Cast<duckdb::CreateStatement>().info, walk);
+		break;
+	case StatementType::ALTER_STATEMENT:
+		WalkAlter(*stmt.Cast<duckdb::AlterStatement>().info, walk);
+		break;
+	case StatementType::DROP_STATEMENT:
+		walk.created.push_back(Lower(stmt.Cast<duckdb::DropStatement>().info->GetQualifiedName().Name().GetIdentifierName()));
 		break;
 	case StatementType::CALL_STATEMENT:
 		WalkExpr(*stmt.Cast<duckdb::CallStatement>().function, walk);
@@ -175,11 +319,12 @@ void WalkStatement(SQLStatement &stmt, Walk &walk) {
 	case StatementType::EXPLAIN_STATEMENT:
 		WalkStatement(*stmt.Cast<duckdb::ExplainStatement>().stmt, walk);
 		break;
-	case StatementType::PREPARE_STATEMENT:
-		WalkStatement(*stmt.Cast<duckdb::PrepareStatement>().statement, walk);
-		break;
+	case StatementType::TRANSACTION_STATEMENT:
+	case StatementType::ANALYZE_STATEMENT:
+	case StatementType::VACUUM_STATEMENT:
+		break; // no expressions
 	default:
-		break;
+		Unchecked(walk, "statement kind");
 	}
 }
 
@@ -212,8 +357,12 @@ std::string DeniedFunctionDetail(const std::string &name) {
 	return std::string();
 }
 
+// The quack_* prefix is reserved as a whole (F10): quack_query/quack_query_by_name would open
+// outbound quack connections from the gateway, quack_check_token is a fail-open default callback,
+// and a future quack function that lists sessions is denied before anyone reviews it. quack_oauth_*
+// is covered by the same prefix.
 bool IsDeniedFunction(const std::string &name) {
-	return DeniedFunctions().count(name) || name.rfind("quack_oauth_", 0) == 0;
+	return DeniedFunctions().count(name) || name.rfind("quack_", 0) == 0;
 }
 
 // Statement kinds refused for every principal (I4), with what the client is told.
@@ -537,7 +686,10 @@ SqlGuardVerdict CheckDenyByKind(const ParsedStatements &statements) {
 		try {
 			WalkStatement(*stmt, walk);
 		} catch (std::exception &) {
-			return Deny(GwError::A006, "the SQL could not be checked");
+			Unchecked(walk, "parse tree the walker cannot traverse");
+		}
+		if (!walk.unchecked.empty()) {
+			return Deny(GwError::A011, "not checked by the gateway: " + walk.unchecked);
 		}
 		for (auto &name : walk.created) {
 			if (IsReservedObjectName(name)) {
