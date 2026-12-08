@@ -238,6 +238,31 @@ def test_start_refuses_when_callbacks_are_not_ours(host):
     assert any(a["event"] == "serving_refused" and a["error_id"] == "GW-A020" for a in h.audit())
 
 
+@pytest.mark.parametrize("flag", ["--force-mbedtls-unsafe", "--preset-mbedtls-util"])
+def test_start_refuses_a_random_source_that_is_not_the_csprng(host, flag):
+    """quack draws connection ids (bearer credentials, I8) and its keys from DuckDB's EncryptionUtil.
+    With force_mbedtls_unsafe that is a non-cryptographic RandomEngine; any util that is not the
+    gateway's OpenSSL one is refused too."""
+    h = host(flag, expect_start=False)
+    assert h.start_line.startswith("FAILED "), h.start_line
+    text = json.loads(h.start_line[len("FAILED "):])
+    assert_gw(text, "GW-A020", "unavailable", what="DuckDB's random source is not the gateway's OpenSSL CSPRNG")
+    assert any(a["event"] == "serving_refused" and a["error_id"] == "GW-A020" for a in h.audit())
+
+
+def test_default_sweep_interval_is_one_second(host, client, keycloak):
+    """The sweeper runs every second by default: an expired session is terminated within ~1 s of exp
+    (exp has 1 s resolution), with no --sweep-ms given."""
+    h = host()
+    token = keycloak.token("alice", client="erpl-gateway-short")
+    exp = claims(token)["exp"]
+    c, r = connect(client, h, token)
+    assert r["ok"], r
+    assert h.wait_for(lambda: h.sessions() == [], timeout=30)
+    terminated = [a["ts"] for a in h.audit() if a["event"] == "session_terminated"]
+    assert terminated and terminated[0] - exp <= 2, (terminated, exp)
+
+
 def test_setting_drift_stops_the_server(host, client, keycloak):
     h = host("--sweep-ms", "500")
     c, r = connect(client, h, keycloak.token("alice"))

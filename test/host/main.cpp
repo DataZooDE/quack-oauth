@@ -26,6 +26,7 @@
 #include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 
+#include "mbedtls_wrapper.hpp"
 #include "quack_oauth_host.hpp"
 #include "quack_storage.hpp"
 #include "test_hooks.hpp"
@@ -148,7 +149,9 @@ struct Args {
 	idx_t max_sessions = 256;
 	idx_t max_per_principal = 8;
 	int64_t idle_timeout_s = 3600;
-	int64_t sweep_ms = 5000;
+	int64_t sweep_ms = 0; // 0 = the library default
+	bool force_mbedtls_unsafe = false;
+	bool preset_mbedtls_util = false;
 	string audit_file;
 	string all_logging; // directory for profiler output; empty = off
 };
@@ -181,6 +184,10 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 			args.idle_timeout_s = std::stoll(next());
 		} else if (a == "--sweep-ms") {
 			args.sweep_ms = std::stoll(next());
+		} else if (a == "--force-mbedtls-unsafe") {
+			args.force_mbedtls_unsafe = true;
+		} else if (a == "--preset-mbedtls-util") {
+			args.preset_mbedtls_util = true;
 		} else if (a == "--audit-file") {
 			args.audit_file = next();
 		} else if (a == "--all-logging") {
@@ -220,7 +227,16 @@ int main(int argc, char **argv) {
 	DBConfig config;
 	config.SetOptionByName("autoinstall_known_extensions", Value::BOOLEAN(false));
 	config.SetOptionByName("autoload_known_extensions", Value::BOOLEAN(false));
+	if (args.force_mbedtls_unsafe) {
+		// I1/I8 start-up test: DuckDB's non-cryptographic random source for quack's ids.
+		config.SetOptionByName("force_mbedtls_unsafe", Value::BOOLEAN(true));
+	}
 	DuckDB db(nullptr, &config);
+	if (args.preset_mbedtls_util) {
+		// I1/I8 start-up test: a random source that is not the gateway's OpenSSL CSPRNG.
+		DBConfig::GetConfig(*db.instance).encryption_util =
+		    make_shared_ptr<duckdb_mbedtls::MbedTlsWrapper::AESStateMBEDTLSFactory>();
+	}
 	RegisterTestFunctions(*db.instance);
 
 	if (!args.all_logging.empty()) {
@@ -249,7 +265,9 @@ int main(int argc, char **argv) {
 	options.identity.max_sessions = args.max_sessions;
 	options.identity.max_sessions_per_principal = args.max_per_principal;
 	options.identity.idle_timeout_s = args.idle_timeout_s;
-	options.identity.sweep_interval_ms = args.sweep_ms;
+	if (args.sweep_ms > 0) {
+		options.identity.sweep_interval_ms = args.sweep_ms;
+	}
 	options.identity.audit_key = "test-host-audit-key";
 	options.identity.audit_key_id = "test-k1";
 	options.identity.audit_sink = [&](const QuackOauthAuditRecord &r) {
