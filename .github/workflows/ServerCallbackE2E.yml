@@ -1,0 +1,65 @@
+# Server-callback mode (erpl-gateway identity contract): builds the test host
+# (DuckDB v2.0.1 + quack 3bc63c0 + quack_oauth, statically linked, CreateServer
+# path) and runs the E2E suite against a real Keycloak with stock DuckDB 2.0.1
+# + stock quack clients. No sanitizers here (they run locally at phase ends).
+name: Server-callback E2E
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server-callback-e2e:
+    name: Server-callback E2E (v2.0.1, Keycloak)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      VCPKG_TOOLCHAIN_PATH: ${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      KEYCLOAK_PORT: "18080"
+      KEYCLOAK_MGMT_PORT: "19000"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache
+
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: test-host-ccache-${{ github.sha }}
+          restore-keys: test-host-ccache-
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11.6
+        with:
+          vcpkgGitCommitId: cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3
+          vcpkgDirectory: ${{ github.workspace }}/vcpkg
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Start Keycloak
+        run: docker compose -p quack-oauth-sc -f test/integration/keycloak/docker-compose.yml up -d --quiet-pull
+
+      - name: Build the test host
+        run: make test_host TEST_HOST_JOBS=4 TEST_HOST_CMAKE_FLAGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+
+      - name: Server-callback E2E
+        env:
+          KEYCLOAK_URL: http://localhost:18080
+        run: cd test/server_callback && uv run --frozen pytest -v
+
+      - name: Keycloak logs on failure
+        if: failure()
+        run: docker compose -p quack-oauth-sc -f test/integration/keycloak/docker-compose.yml logs --tail 200
