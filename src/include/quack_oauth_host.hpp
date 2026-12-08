@@ -1,0 +1,124 @@
+#pragma once
+
+// The C++ host side of server-callback mode (IDENTITY-CONTRACT I0, I1, I6, I7). Compiled only into
+// hosts that link quack statically (the gateway, the test host): set QUACK_OAUTH_HOST_QUACK_DIR when
+// building the extension. It uses quack 3bc63c0's public headers; the termination path also uses
+// members that are public but not an API (QuackConnection::statement, lease_lock), pinned by
+// static_asserts in quack_oauth_host.cpp and by the streaming-cut test.
+
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+#include "duckdb/common/unique_ptr.hpp"
+#include "duckdb/main/connection.hpp"
+
+#include "server_callback.hpp"
+
+namespace duckdb {
+
+class QuackServer;
+
+struct QuackOauthHostOptions {
+	// `quack:<host>:<port>`; port 0 binds any free port (see QuackOauthHost::ListenUri).
+	string listen_uri = "quack:localhost:9494";
+	// TLS: required unless the host is loopback (I8). Empty files use quack's self-signed pair.
+	bool tls = false;
+	string ssl_cert_file;
+	string ssl_key_file;
+	QuackOauthServerConfig identity;
+	int64_t result_ttl_s = 60;
+};
+
+struct QuackOauthSessionInfo {
+	string session_hmac; // never the raw connection id (I8)
+	string principal;
+	string state;
+	int64_t exp_s = 0;
+	int64_t age_ms = 0;
+	int64_t idle_ms = 0;
+};
+
+class QuackOauthHost {
+public:
+	// Generates a 32-byte server token (hex), writes and reads back the two callback settings, pins
+	// quack_enable_reconnects/quack_result_ttl/quack_server_max_connections, locks the configuration,
+	// starts quack with CreateServer and starts the sweeper. Throws GW-A020 if anything is not ours.
+	static unique_ptr<QuackOauthHost> Start(DatabaseInstance &db, QuackOauthHostOptions options);
+	~QuackOauthHost();
+
+	void Stop();
+	bool Serving() const;
+	// The URI quack actually bound (after port 0 resolution), e.g. quack:localhost:41234.
+	const string &ListenUri() const;
+	// `identity revoke <principal>`: ends every session of the principal and refuses tokens issued
+	// before now. Returns the number of sessions marked.
+	idx_t Revoke(const string &principal);
+	vector<QuackOauthSessionInfo> Sessions();
+	// Runs one sweeper tick now (admin and tests). The background sweeper keeps running.
+	void SweepNow();
+	// The gateway's own connection, marked as gw_host_context (I4).
+	Connection &HostConnection();
+	QuackOauthServerState &State();
+	// The quack commit this host was compiled against.
+	static const char *QuackCommit();
+
+private:
+	QuackOauthHost(DatabaseInstance &db, QuackOauthHostOptions options);
+	void StartInternal();
+	void SweeperLoop();
+	void Tick();
+	bool CallbacksAreOurs(string &which);
+	void StopServing(const string &reason);
+	void Terminate(QuackServer &server, const string &connection_id, quack_oauth::TerminateReason reason);
+
+	DatabaseInstance &db;
+	QuackOauthHostOptions options;
+	unique_ptr<Connection> host_connection;
+	shared_ptr<QuackOauthServerState> state;
+	// Valid only while `serving`; re-checked against quack's server list on every tick.
+	QuackServer *server = nullptr;
+	string listen_uri;
+	string canonical_uri;
+
+	std::atomic<bool> serving {false};
+	std::mutex tick_mu;
+	std::mutex sweeper_mu;
+	std::condition_variable sweeper_cv;
+	bool sweeper_stop = false;
+	bool sweeper_wake = false;
+	std::thread sweeper;
+};
+
+// Execution-time guard (I5, I6): gw_invoke and every policy check hold one of these around each SAP
+// call. It reads the session id from the executing ClientContext's QuackSessionState (never from
+// SQL arguments) and requires the registry entry to be BOUND and unexpired: GW-A008/GW-A003
+// otherwise. While it lives, the sweeper keeps the entry (TERMINATING entries drain first).
+class QuackOauthLiveSession {
+public:
+	QuackOauthLiveSession(shared_ptr<QuackOauthServerState> state, string connection_id,
+	                      quack_oauth::SessionEntry entry);
+	~QuackOauthLiveSession();
+	QuackOauthLiveSession(const QuackOauthLiveSession &) = delete;
+	QuackOauthLiveSession &operator=(const QuackOauthLiveSession &) = delete;
+
+	const string &Principal() const {
+		return entry.principal;
+	}
+	const std::vector<std::string> &Roles() const {
+		return entry.roles;
+	}
+	int64_t ExpS() const {
+		return entry.exp_s;
+	}
+
+private:
+	shared_ptr<QuackOauthServerState> state;
+	string connection_id;
+	quack_oauth::SessionEntry entry;
+};
+
+unique_ptr<QuackOauthLiveSession> RequireLiveQuackSession(ClientContext &context);
+
+} // namespace duckdb
