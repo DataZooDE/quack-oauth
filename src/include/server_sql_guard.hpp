@@ -1,6 +1,12 @@
 #pragma once
 
+#include <memory>
 #include <string>
+#include <vector>
+
+#include "duckdb/common/vector.hpp"
+#include "duckdb/common/unique_ptr.hpp"
+#include "duckdb/parser/sql_statement.hpp"
 
 #include "gw_errors.hpp"
 
@@ -9,12 +15,41 @@ namespace quack_oauth {
 struct SqlGuardVerdict {
 	bool allowed = true;
 	GwError error = GwError::A011;
-	std::string detail;
+	std::string detail;      // audit only
+	std::string client_what; // replaces the catalogue's <what> for the client; empty: the catalogue's
 };
 
-// IDENTITY-CONTRACT I4, deny by kind, for every principal (admins included). Parses `sql` with the
-// DuckDB parser and walks the whole tree; a request that does not parse is refused (GW-A006).
+using ParsedStatements = duckdb::vector<duckdb::unique_ptr<duckdb::SQLStatement>>;
+
+// Parses with DuckDB's built-in parser. False (and no statements) when the SQL does not parse.
+bool ParseRequest(const std::string &sql, ParsedStatements &out);
+
+// IDENTITY-CONTRACT I4, deny by kind, for every principal (admins included): walks the whole parse
+// tree and refuses (GW-A011) any statement or function that runs SQL or calls a function named by a
+// string, the quack and quack_oauth session functions, server lifecycle, logging and profiling,
+// INSTALL/LOAD, ATTACH/DETACH/CONNECT, SET/RESET, PRAGMA (IMPORT DATABASE included),
+// PREPARE/EXECUTE, external resources and CREATE of reserved names. A tree it cannot walk is
+// refused (GW-A006).
+SqlGuardVerdict CheckDenyByKind(const ParsedStatements &statements);
 SqlGuardVerdict CheckDenyByKind(const std::string &sql);
+
+// IDENTITY-CONTRACT §3, the closed grammar for non-admins, for one statement.
+struct GrammarVerdict {
+	enum class Kind { Reject, ToolCall, Transaction };
+	Kind kind = Kind::Reject;
+	std::string pack; // ToolCall: schema of the tool, as written
+	std::string tool; // ToolCall: the tool's name, as written
+	std::string detail;
+};
+GrammarVerdict CheckNonAdminGrammar(duckdb::SQLStatement &statement);
+
+// The ATTACH introspection statements of quack 3bc63c0 (pinned). Returns the index of the pinned
+// statement that `statement` equals as a normalized parse tree, or -1.
+int MatchIntrospection(duckdb::SQLStatement &statement);
+// The pinned texts, as quack 3bc63c0 sends them.
+const std::vector<std::string> &PinnedIntrospectionTexts();
+// The rewrite of pinned statement `index` that shows only `packs` (schema names).
+std::string RewriteIntrospection(int index, const std::vector<std::string> &packs);
 
 // True for names a client may never create or shadow: the two callbacks and anything named quack_*
 // or quack_oauth_* (case-insensitive, any schema).

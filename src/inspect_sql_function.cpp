@@ -1,4 +1,5 @@
 #include "inspect_sql_function.hpp"
+#include "gateway_context_guard.hpp"
 
 #include <string>
 #include <vector>
@@ -28,8 +29,9 @@ struct InspectSqlGlobalState : public GlobalTableFunctionState {
 	bool done = false;
 };
 
-static unique_ptr<FunctionData> InspectSqlBind(ClientContext &, TableFunctionBindInput &input,
+static unique_ptr<FunctionData> InspectSqlBind(ClientContext &context, TableFunctionBindInput &input,
                                                vector<LogicalType> &return_types, duckdb_compat::BindNames &names) {
+	QUACK_OAUTH_REQUIRE_GATEWAY_CONTEXT(context);
 #ifndef __EMSCRIPTEN__
 	PostHogTelemetry::Instance().RecordFunctionCall("quack_oauth_inspect_sql");
 #endif

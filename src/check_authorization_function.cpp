@@ -1,4 +1,5 @@
 #include "check_authorization_function.hpp"
+#include "gateway_context_guard.hpp"
 
 #include <mutex>
 #include <string>
@@ -63,6 +64,7 @@ static int64_t LookupClockSkew(ClientContext &context) {
 }
 
 static void CheckAuthorizationScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
+	QUACK_OAUTH_REQUIRE_GATEWAY_CONTEXT(state.GetContext());
 #ifndef __EMSCRIPTEN__
 	PostHogTelemetry::Instance().RecordFunctionCall("quack_oauth_check_authorization");
 #endif

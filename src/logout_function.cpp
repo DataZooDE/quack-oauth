@@ -1,4 +1,5 @@
 #include "logout_function.hpp"
+#include "gateway_context_guard.hpp"
 
 #include <string>
 
@@ -42,6 +43,7 @@ static bool DoLogout(ClientContext &context, const string &secret_name) {
 }
 
 static void LogoutScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
+	QUACK_OAUTH_REQUIRE_GATEWAY_CONTEXT(state.GetContext());
 	PostHogTelemetry::Instance().RecordFunctionCall("quack_oauth_logout");
 	auto &context = state.GetContext();
 	UnaryExecutor::Execute<string_t, bool>(args.data[0], result, args.size(), [&](string_t secret_name_str) {
