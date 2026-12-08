@@ -55,7 +55,11 @@ include_directories("${CMAKE_SOURCE_DIR}/third_party/httplib")
 # The submodule's own CMakeLists.txt finds + links OpenSSL itself.
 if(NOT EMSCRIPTEN)
     include_directories(posthog-telemetry/include)
-    add_subdirectory(posthog-telemetry)
+    # Guarded: when several extensions are linked into one binary (erpl-gateway), the first
+    # one to add this shared subproject wins; adding it twice would be a CMake error.
+    if(NOT TARGET posthog_telemetry)
+        add_subdirectory(posthog-telemetry)
+    endif()
     # Count a printed banner as a banner_shown event. Only where telemetry is
     # actually linked -- on wasm the banner still compiles and is simply inert,
     # since a browser has no terminal to print to.
@@ -63,7 +67,11 @@ if(NOT EMSCRIPTEN)
 endif()
 
 # Feedback banner (header-only, no dependencies, builds everywhere).
-add_subdirectory(datazoo-banner)
+# Guarded: when several extensions are linked into one binary (erpl-gateway), the first
+# one to add this shared subproject wins; adding it twice would be a CMake error.
+if(NOT TARGET datazoo_banner)
+    add_subdirectory(datazoo-banner)
+endif()
 
 # Pure-logic sources (no DuckDB includes) -- compiled into BOTH the extension
 # and the Catch2 unit-test binary. See docs/IMPLEMENTATION.md section 2.3.
