@@ -1,18 +1,13 @@
 # name: test/sql/quack_oauth_feedback.test
-# description: The feedback banner's two contracts: errors carry an issue link,
+# description: The feedback banner's two contracts: bug-like errors carry an issue link (user mistakes do not),
 #              and the banner never writes anything under a test runner.
 # group: [sql]
 
 require quack_oauth
 
-# --- Every error raised by a registered function picks up the issue link, so a
-#     user who hits one is told where to report it without going looking.
-statement error
-SELECT quack_oauth_login('does_not_exist');
-----
-https://github.com/DataZooDE/quack-oauth/issues
-
-# The link is appended, not substituted: the real diagnostic must survive.
+# --- A user's own mistake keeps its diagnostic and gets no "please report it" link:
+#     datazoo-banner adds the issue link only to errors that look like bugs (INTERNAL,
+#     FATAL, unrecognised exceptions). The banner's own tests cover the link itself.
 statement error
 SELECT quack_oauth_login('does_not_exist');
 ----
