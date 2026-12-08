@@ -70,6 +70,7 @@ private:
 	void SweeperLoop();
 	void Tick();
 	bool CallbacksAreOurs(string &which);
+	bool RandomSourceIsOurs();
 	void StopServing(const string &reason);
 	void Terminate(QuackServer &server, const string &connection_id, quack_oauth::TerminateReason reason);
 

@@ -142,7 +142,7 @@ shared_ptr<QuackOauthServerState> ConfigureQuackOauthServer(DatabaseInstance &db
 	}
 	config.clock_skew_s = std::max<int64_t>(0, std::min<int64_t>(60, config.clock_skew_s));
 	if (config.sweep_interval_ms <= 0) {
-		config.sweep_interval_ms = 5000;
+		config.sweep_interval_ms = 1000;
 	}
 	if (config.audit_key.empty()) {
 		unsigned char key[32];

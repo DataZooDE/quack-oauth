@@ -61,7 +61,7 @@ struct QuackOauthServerConfig {
 	int64_t idle_timeout_s = 3600;
 	// nbf skew, capped at 60 s (I2). exp is enforced without skew.
 	int64_t clock_skew_s = 60;
-	int64_t sweep_interval_ms = 5000;
+	int64_t sweep_interval_ms = 1000;
 	// Host-owned key for the audit HMAC of connection ids. Empty: a random per-process key.
 	string audit_key;
 	string audit_key_id = "k0";

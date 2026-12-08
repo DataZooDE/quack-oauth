@@ -142,7 +142,21 @@ unique_ptr<QuackOauthHost> QuackOauthHost::Start(DatabaseInstance &db, QuackOaut
 	return host;
 }
 
+bool QuackOauthHost::RandomSourceIsOurs() {
+	// quack draws connection ids (bearer credentials, I8), its HMAC key and server tokens from here.
+	auto &db_config = DBConfig::GetConfig(db);
+	if (db_config.options.force_mbedtls) {
+		return false;
+	}
+	auto util = db_config.encryption_util;
+	return util && dynamic_cast<CsprngEncryptionUtil *>(util.get()) != nullptr;
+}
+
 bool QuackOauthHost::CallbacksAreOurs(string &which) {
+	if (!RandomSourceIsOurs()) {
+		which = "the random source";
+		return false;
+	}
 	if (ReadSetting(db, "quack_authentication_function") != QUACK_OAUTH_AUTHN_FUNCTION) {
 		which = "quack_authentication_function";
 		return false;
@@ -169,13 +183,25 @@ void QuackOauthHost::StartInternal() {
 		    GwError::A020, "quack may listen on a non-loopback address only with TLS (listen.quack.tls)"));
 	}
 	auto &db_config = DBConfig::GetConfig(db);
-	if (!db_config.encryption_util) {
+	// Installed only where DuckDB has no random source yet; one that is there already, or the
+	// force_mbedtls_unsafe switch, makes the start fail below (RandomSourceIsOurs).
+	if (!db_config.encryption_util && !db_config.options.force_mbedtls) {
 		db_config.encryption_util = make_shared_ptr<CsprngEncryptionUtil>();
 	}
 	db_config.GetCallbackManager().Register(make_shared_ptr<ProfilingOffForEveryConnection>());
 	auto token = RandomHexToken();
 	try {
 		state = ConfigureQuackOauthServer(db, options.identity, token);
+		if (!RandomSourceIsOurs()) {
+			QuackOauthAuditRecord record;
+			record.event = "serving_refused";
+			record.error_id = quack_oauth::GwErrorId(GwError::A020);
+			record.code = quack_oauth::GwErrorCode(GwError::A020);
+			record.detail = "random source is not the OpenSSL CSPRNG";
+			QuackOauthAudit(*state, record, string());
+			throw InvalidInputException(
+			    GwErrorText(GwError::A020, "DuckDB's random source is not the gateway's OpenSSL CSPRNG"));
+		}
 		host_connection = make_uniq<Connection>(db);
 		MarkGatewayHostContext(*host_connection->context);
 
