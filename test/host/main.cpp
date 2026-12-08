@@ -15,11 +15,13 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "duckdb.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/logging/log_manager.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/client_config.hpp"
@@ -154,6 +156,10 @@ struct Args {
 	bool preset_mbedtls_util = false;
 	string audit_file;
 	string all_logging; // directory for profiler output; empty = off
+	string late_profiling; // directory: a profiling callback registered after Start (I1 test)
+	int64_t jwks_wait_ms = -1;
+	int64_t max_token_lifetime_s = -1;
+	int64_t max_revocations = -1;
 };
 
 bool ParseArgs(int argc, char **argv, Args &args) {
@@ -192,6 +198,14 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 			args.audit_file = next();
 		} else if (a == "--all-logging") {
 			args.all_logging = next();
+		} else if (a == "--late-profiling") {
+			args.late_profiling = next();
+		} else if (a == "--jwks-wait-ms") {
+			args.jwks_wait_ms = std::stoll(next());
+		} else if (a == "--max-token-lifetime-s") {
+			args.max_token_lifetime_s = std::stoll(next());
+		} else if (a == "--max-revocations") {
+			args.max_revocations = std::stoll(next());
 		} else {
 			throw std::runtime_error("unknown argument " + a);
 		}
@@ -211,6 +225,12 @@ int Version() {
 }
 
 } // namespace
+
+// Simulates a quack_stop that got past I4: quack frees the server under the host.
+bool ForceStop(QuackOauthHost &host, DatabaseInstance &db) {
+	auto &con = host.HostConnection();
+	return QuackStorageExtensionInfo::GetState(db).StopServer(*con.context, QuackUri(host.ListenUri(), false));
+}
 
 int main(int argc, char **argv) {
 	if (argc >= 2 && std::strcmp(argv[1], "--version") == 0) {
@@ -246,7 +266,16 @@ int main(int argc, char **argv) {
 		    .GetCallbackManager()
 		    .Register(make_shared_ptr<ProfileEveryConnection>(args.all_logging));
 		Connection setup(db);
-		auto r = setup.Query("CALL enable_logging(level = 'trace')");
+		// Every log type DuckDB and quack register, listed explicitly so opt-in types are on too.
+		string types;
+		for (auto name : {"QueryLog", "FileSystem", "HTTP", "PhysicalOperator", "Metrics", "Checkpoint",
+		                  "Transaction", "AdaptiveFilter", "ParquetPrefetch", "AsyncTaskSchedule", "ReadAheadBudget",
+		                  "ProgressVerification", "ExternalResource", "Quack"}) {
+			if (db.instance->GetLogManager().LookupLogType(name)) {
+				types += string(types.empty() ? "" : ", ") + "'" + name + "'";
+			}
+		}
+		auto r = setup.Query("CALL enable_logging([" + types + "], level = 'trace')");
 		if (r->HasError()) {
 			std::cerr << "logging setup failed: " << r->GetError() << "\n";
 			return 2;
@@ -267,6 +296,15 @@ int main(int argc, char **argv) {
 	options.identity.idle_timeout_s = args.idle_timeout_s;
 	if (args.sweep_ms > 0) {
 		options.identity.sweep_interval_ms = args.sweep_ms;
+	}
+	if (args.jwks_wait_ms >= 0) {
+		options.identity.jwks_wait_ms = args.jwks_wait_ms;
+	}
+	if (args.max_token_lifetime_s >= 0) {
+		options.identity.max_token_lifetime_s = args.max_token_lifetime_s;
+	}
+	if (args.max_revocations >= 0) {
+		options.identity.max_revocations = static_cast<idx_t>(args.max_revocations);
 	}
 	options.identity.audit_key = "test-host-audit-key";
 	options.identity.audit_key_id = "test-k1";
@@ -297,8 +335,18 @@ int main(int argc, char **argv) {
 		config.profiler_print_format = "json";
 		config.profiler_save_location = args.all_logging + "/profile-host.json";
 	}
+	if (!args.late_profiling.empty()) {
+		// I1 test: an extension callback registered after Start switches profiling back on for every new
+		// connection, quack's authn connections included. Authn must refuse to run profiled.
+		DBConfig::GetConfig(*db.instance)
+		    .GetCallbackManager()
+		    .Register(make_shared_ptr<ProfileEveryConnection>(args.late_profiling));
+	}
 	Reply("LISTEN " + host->ListenUri());
 
+	std::mutex force_stop_mu;
+	string force_stop_result = "none";
+	std::thread force_stopper;
 	string line;
 	while (std::getline(std::cin, line)) {
 		auto space = line.find(' ');
@@ -327,11 +375,21 @@ int main(int argc, char **argv) {
 				Reply(string("OK ") + (host->Serving() ? "true" : "false"));
 			} else if (cmd == "sapcalls") {
 				Reply("OK " + std::to_string(g_sap_calls.load()));
+			} else if (cmd == "force-stop-async") {
+				// Like force-stop, from another thread, so a test can pause the sweeper's tick meanwhile.
+				force_stop_result = "pending";
+				force_stopper = std::thread([&]() {
+					auto stopped = ForceStop(*host, *db.instance);
+					std::lock_guard<std::mutex> guard(force_stop_mu);
+					force_stop_result = stopped ? "stopped" : "absent";
+				});
+				Reply("OK");
+			} else if (cmd == "force-stop-result") {
+				std::lock_guard<std::mutex> guard(force_stop_mu);
+				Reply("OK " + force_stop_result);
 			} else if (cmd == "force-stop") {
 				// Simulates a quack_stop that got past I4: quack frees the server under the host.
-				auto &con = host->HostConnection();
-				auto stopped =
-				    QuackStorageExtensionInfo::GetState(*db.instance).StopServer(*con.context, QuackUri(host->ListenUri(), false));
+				auto stopped = ForceStop(*host, *db.instance);
 				Reply(string("OK ") + (stopped ? "stopped" : "absent"));
 			} else if (cmd == "drift") {
 				// Simulates a callback setting changed behind the lock (C++ bypass).
@@ -367,6 +425,9 @@ int main(int argc, char **argv) {
 			ErrorData error(ex);
 			Reply("ERR " + Json(error.RawMessage()));
 		}
+	}
+	if (force_stopper.joinable()) {
+		force_stopper.join();
 	}
 	host->Stop();
 	host.reset();

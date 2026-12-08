@@ -9,11 +9,10 @@
 #include "gw_errors.hpp"
 #include "session_registry.hpp"
 
-using quack_oauth::BindStatus;
+using quack_oauth::AdmitStatus;
 using quack_oauth::GwError;
 using quack_oauth::LookupStatus;
 using quack_oauth::RegistryLimits;
-using quack_oauth::ReserveStatus;
 using quack_oauth::SessionEntry;
 using quack_oauth::SessionRegistry;
 using quack_oauth::SessionState;
@@ -22,8 +21,9 @@ using quack_oauth::TerminateReason;
 
 namespace {
 
-SessionEntry Verified(const std::string &principal, int64_t exp_s) {
+SessionEntry Verified(const std::string &principal, int64_t exp_s, int64_t iat_s = 0) {
 	SessionEntry e;
+	e.iat_s = iat_s;
 	e.principal = principal;
 	e.issuer = "iss";
 	e.subject = principal;
@@ -57,43 +57,49 @@ TEST_CASE("gw error texts follow the catalogue format", "[gw_errors]") {
 	}
 }
 
-TEST_CASE("reserve and bind: first write wins (I3)", "[registry]") {
+TEST_CASE("admission: verified entries only, first write wins (I3)", "[registry]") {
 	SessionRegistry reg(RegistryLimits {});
-	REQUIRE(reg.Reserve("id1", "p", 0) == ReserveStatus::Ok);
-	CHECK(reg.Reserve("id1", "p", 0) == ReserveStatus::Duplicate);
-	REQUIRE(reg.Bind("id1", Verified("p", 100), 1) == BindStatus::Ok);
-	// a second bind of a live id fails: the entry is no longer PENDING
-	CHECK(reg.Bind("id1", Verified("p", 100), 2) == BindStatus::Missing);
-	// a bind for another principal than the reservation's fails
-	REQUIRE(reg.Reserve("id2", "p", 0) == ReserveStatus::Ok);
-	CHECK(reg.Bind("id2", Verified("q", 100), 1) == BindStatus::Missing);
-	// a bind after the reservation was dropped fails
-	CHECK(reg.Bind("nope", Verified("p", 100), 1) == BindStatus::Missing);
+	REQUIRE(reg.ReserveAndBind("id1", Verified("p", 100), 10, 1) == AdmitStatus::Ok);
+	CHECK(reg.ReserveAndBind("id1", Verified("q", 100), 10, 2) == AdmitStatus::Duplicate);
+	SessionEntry out;
+	REQUIRE(reg.Touch("id1", 10, 3, &out) == LookupStatus::Ok);
+	CHECK(out.principal == "p");
+	CHECK(out.state == SessionState::Bound);
 }
 
-TEST_CASE("caps count PENDING, BOUND and TERMINATING; nothing is evicted (I7)", "[registry]") {
-	SessionRegistry reg(RegistryLimits {3, 2});
-	CHECK(reg.Reserve("a1", "a", 0) == ReserveStatus::Ok);
-	CHECK(reg.Reserve("a2", "a", 0) == ReserveStatus::Ok);
-	CHECK(reg.Reserve("a3", "a", 0) == ReserveStatus::PrincipalCap);
-	CHECK(reg.Reserve("b1", "b", 0) == ReserveStatus::Ok);
-	CHECK(reg.Reserve("c1", "c", 0) == ReserveStatus::GlobalCap);
+TEST_CASE("admission re-checks exp under the registry lock", "[registry]") {
+	SessionRegistry reg(RegistryLimits {});
+	CHECK(reg.ReserveAndBind("x", Verified("p", 100), 100, 0) == AdmitStatus::Expired);
+	CHECK(reg.ReserveAndBind("x", Verified("p", 100), 101, 0) == AdmitStatus::Expired);
+	CHECK(reg.Size() == 0);
+}
+
+TEST_CASE("caps count BOUND and TERMINATING; nothing is evicted (I7)", "[registry]") {
+	SessionRegistry reg(RegistryLimits {2, 3, 3600, 16});
+	CHECK(reg.ReserveAndBind("a1", Verified("a", 100), 0, 0) == AdmitStatus::Ok);
+	CHECK(reg.ReserveAndBind("b1", Verified("b", 100), 0, 0) == AdmitStatus::Ok);
+	CHECK(reg.ReserveAndBind("c1", Verified("c", 100), 0, 0) == AdmitStatus::GlobalCap);
 	reg.Revoke("a", 10); // TERMINATING still counts until erased
-	CHECK(reg.Reserve("c1", "c", 0) == ReserveStatus::GlobalCap);
-	CHECK(reg.Size() == 3);
+	CHECK(reg.ReserveAndBind("c1", Verified("c", 100), 0, 0) == AdmitStatus::GlobalCap);
+	SessionRegistry per(RegistryLimits {10, 2, 3600, 16});
+	CHECK(per.ReserveAndBind("a1", Verified("a", 100), 0, 0) == AdmitStatus::Ok);
+	CHECK(per.ReserveAndBind("a2", Verified("a", 100), 0, 0) == AdmitStatus::Ok);
+	CHECK(per.ReserveAndBind("a3", Verified("a", 100), 0, 0) == AdmitStatus::PrincipalCap);
 }
 
-TEST_CASE("concurrent reservations at the last slot admit exactly one (I7)", "[registry]") {
+TEST_CASE("concurrent admissions at the last slot admit exactly one (I7)", "[registry]") {
 	for (int round = 0; round < 50; round++) {
-		SessionRegistry reg(RegistryLimits {8, 8});
-		for (int i = 0; i < 7; i++) {
-			REQUIRE(reg.Reserve("x" + std::to_string(i), "p" + std::to_string(i), 0) == ReserveStatus::Ok);
+		SessionRegistry reg(RegistryLimits {4, 8, 3600, 16});
+		for (int i = 0; i < 3; i++) {
+			REQUIRE(reg.ReserveAndBind("x" + std::to_string(i), Verified("p" + std::to_string(i), 100), 0, 0) ==
+			        AdmitStatus::Ok);
 		}
 		std::atomic<int> ok {0};
 		std::vector<std::thread> threads;
 		for (int t = 0; t < 8; t++) {
 			threads.emplace_back([&, t] {
-				if (reg.Reserve("y" + std::to_string(t), "q" + std::to_string(t), 0) == ReserveStatus::Ok) {
+				if (reg.ReserveAndBind("y" + std::to_string(t), Verified("q" + std::to_string(t), 100), 0, 0) ==
+				    AdmitStatus::Ok) {
 					ok++;
 				}
 			});
@@ -105,12 +111,45 @@ TEST_CASE("concurrent reservations at the last slot admit exactly one (I7)", "[r
 	}
 }
 
-TEST_CASE("authz touch: missing, pending, expired, terminating (I6)", "[registry]") {
+TEST_CASE("a revocation refuses tokens issued at or before it, atomically with admission", "[registry]") {
+	SessionRegistry reg(RegistryLimits {});
+	reg.Revoke("p", 1000);
+	CHECK(reg.ReserveAndBind("old", Verified("p", 5000, 999), 1001, 0) == AdmitStatus::Revoked);
+	CHECK(reg.ReserveAndBind("same", Verified("p", 5000, 1000), 1001, 0) == AdmitStatus::Revoked);
+	CHECK(reg.ReserveAndBind("new", Verified("p", 5000, 1001), 1001, 0) == AdmitStatus::Ok);
+	CHECK(reg.ReserveAndBind("other", Verified("q", 5000, 1), 1001, 0) == AdmitStatus::Ok);
+}
+
+TEST_CASE("revocations are kept for the whole token-lifetime horizon, not a fixed day", "[registry]") {
+	const int64_t horizon = 3 * 24 * 3600; // tokens may live up to 3 days
+	SessionRegistry reg(RegistryLimits {256, 8, horizon, 16});
+	reg.Revoke("p", 1000);
+	// two days later, an old token (iat before the revocation, exp still ahead) comes back
+	const int64_t later = 1000 + 2 * 24 * 3600;
+	reg.Revoke("q", later); // prunes only what is older than the horizon
+	CHECK(reg.RevokedAt("p") == 1000);
+	CHECK(reg.ReserveAndBind("old", Verified("p", 1000 + horizon - 10, 900), later, 0) == AdmitStatus::Revoked);
+	// past the horizon every token issued before the revocation has expired, so forgetting it is safe
+	reg.Revoke("r", 1000 + horizon + 1);
+	CHECK(reg.RevokedAt("p") == 0);
+}
+
+TEST_CASE("a full revocation list refuses authentication instead of evicting", "[registry]") {
+	SessionRegistry reg(RegistryLimits {256, 8, 3600, 2});
+	reg.Revoke("a", 100);
+	reg.Revoke("b", 100);
+	CHECK(reg.ReserveAndBind("x", Verified("z", 1000, 200), 200, 0) == AdmitStatus::Ok);
+	reg.Revoke("c", 100); // an admin's revoke is never refused, and nothing is evicted
+	CHECK(reg.RevokedAt("a") == 100);
+	CHECK(reg.ReserveAndBind("y", Verified("z", 1000, 200), 200, 0) == AdmitStatus::RevocationsFull);
+	// once the oldest age out past the horizon, authentication works again
+	CHECK(reg.ReserveAndBind("y", Verified("z", 5000, 4000), 4000, 0) == AdmitStatus::Ok);
+}
+
+TEST_CASE("authz touch: missing, expired, terminating (I6)", "[registry]") {
 	SessionRegistry reg(RegistryLimits {});
 	CHECK(reg.Touch("x", 0, 0, nullptr) == LookupStatus::Missing);
-	reg.Reserve("x", "p", 0);
-	CHECK(reg.Touch("x", 0, 0, nullptr) == LookupStatus::NotBound);
-	reg.Bind("x", Verified("p", 100), 0);
+	reg.ReserveAndBind("x", Verified("p", 100), 0, 0);
 	SessionEntry out;
 	CHECK(reg.Touch("x", 99, 50, &out) == LookupStatus::Ok);
 	CHECK(out.last_activity_ms == 50);
@@ -120,8 +159,7 @@ TEST_CASE("authz touch: missing, pending, expired, terminating (I6)", "[registry
 
 TEST_CASE("execution guard keeps TERMINATING entries until handlers drain (I6)", "[registry]") {
 	SessionRegistry reg(RegistryLimits {});
-	reg.Reserve("x", "p", 0);
-	reg.Bind("x", Verified("p", 100), 0);
+	reg.ReserveAndBind("x", Verified("p", 100), 0, 0);
 	REQUIRE(reg.Enter("x", 10, nullptr) == LookupStatus::Ok);
 	reg.Revoke("p", 11);
 	CHECK(reg.Enter("x", 12, nullptr) == LookupStatus::Terminating);
@@ -131,32 +169,14 @@ TEST_CASE("execution guard keeps TERMINATING entries until handlers drain (I6)",
 	CHECK(reg.Size() == 0);
 }
 
-TEST_CASE("revocation refuses tokens issued before it", "[registry]") {
-	SessionRegistry reg(RegistryLimits {});
-	CHECK(reg.RevokedAt("p") == 0);
-	reg.Revoke("p", 1000);
-	CHECK(reg.RevokedAt("p") == 1000);
-	// stale revocations are forgotten after a day, on the next revoke
-	reg.Revoke("q", 1000 + 2 * 24 * 3600);
-	CHECK(reg.RevokedAt("p") == 0);
-}
-
 TEST_CASE("sweep plan: expiry, idle, lease, stale and orphan handling (I6, I7)", "[registry]") {
 	SessionRegistry reg(RegistryLimits {});
-	reg.Reserve("expired", "a", 0);
-	reg.Bind("expired", Verified("a", 100), 0);
-	reg.Reserve("idle", "b", 0);
-	reg.Bind("idle", Verified("b", 10000), 0);
-	reg.Reserve("lease", "c", 0);
-	reg.Bind("lease", Verified("c", 10000), 0);
-	reg.Reserve("fresh", "d", 0);
-	reg.Bind("fresh", Verified("d", 10000), 9000); // bound, not yet inserted by quack
-	reg.Reserve("stale-bound", "e", 0);
-	reg.Bind("stale-bound", Verified("e", 10000), 0); // bound, quack never inserted (or dropped) it
-	reg.Reserve("pending-old", "f", 0);
-	reg.Reserve("pending-new", "g", 9500);
-	reg.Reserve("ok", "h", 0);
-	reg.Bind("ok", Verified("h", 10000), 0);
+	reg.ReserveAndBind("expired", Verified("a", 100), 0, 0);
+	reg.ReserveAndBind("idle", Verified("b", 10000), 0, 0);
+	reg.ReserveAndBind("lease", Verified("c", 10000), 0, 0);
+	reg.ReserveAndBind("fresh", Verified("d", 10000), 0, 9000); // bound, not yet inserted by quack
+	reg.ReserveAndBind("stale-bound", Verified("e", 10000), 0, 0); // bound, quack never inserted (or dropped) it
+	reg.ReserveAndBind("ok", Verified("h", 10000), 0, 0);
 	reg.Touch("ok", 0, 9000, nullptr);
 
 	auto in = Input(200, 10000, {"expired", "idle", "lease", "ok", "orphan"});
@@ -174,8 +194,8 @@ TEST_CASE("sweep plan: expiry, idle, lease, stale and orphan handling (I6, I7)",
 	for (auto &r : plan.reaped) {
 		reaped.insert(r.first);
 	}
-	CHECK(reaped == std::set<std::string> {"stale-bound", "pending-old"});
-	CHECK(reg.Size() == 6); // 8 entries, the 2 stale reservations reaped
+	CHECK(reaped == std::set<std::string> {"stale-bound"});
+	CHECK(reg.Size() == 5);
 
 	// next tick: quack no longer serves the terminated ones, they finish and are erased
 	auto plan2 = reg.Plan(Input(200, 11000, {"ok"}));
@@ -188,5 +208,5 @@ TEST_CASE("sweep plan: expiry, idle, lease, stale and orphan handling (I6, I7)",
 	for (auto &kv : ids) {
 		left.insert(kv.first);
 	}
-	CHECK(left == std::set<std::string> {"ok", "fresh", "pending-new"});
+	CHECK(left == std::set<std::string> {"ok", "fresh"});
 }

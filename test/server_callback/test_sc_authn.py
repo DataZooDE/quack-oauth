@@ -289,7 +289,7 @@ def test_forced_quack_stop_is_noticed_without_touching_freed_memory(host, client
     c, _ = connect(client, h, keycloak.token("alice"))
     assert h.ok("force-stop") == "stopped"
     assert h.wait_for(lambda: h.ok("serving") == "false", timeout=10)
-    assert any(a["event"] == "serving_stopped" and a["detail"] == "the quack server is gone" for a in h.audit())
+    assert any(a["event"] == "serving_stopped" and a["detail"] == "forced stop (test)" for a in h.audit())
     h.ok("sweep")  # a further tick must not dereference the freed server (ASan run: clean)
     assert h.proc.poll() is None
 
@@ -329,13 +329,17 @@ def test_server_token_appears_nowhere(host, client, keycloak, tmp_path):
     for p in profiles.glob("profile-[0-9]*.json"):  # only connections opened before start profile
         assert "quack_oauth_server_" not in p.read_text(), "quack's callback connections must not profile"
     assert surfaces["duckdb_logs"], "logging is on, so there must be log rows to scan"
+    # every log type is on, so quack's authn statement is in the query log (parameters are not)
+    query_log = h.query("SELECT message FROM duckdb_logs WHERE type = 'QueryLog'")
+    assert any("quack_oauth_server_authenticate" in row[0] for row in query_log), "authn is in the QueryLog"
     hmacs = {a["session_hmac"] for a in h.audit() if a["session_hmac"]}
     for name, value in surfaces.items():
         text = value if isinstance(value, str) else json.dumps(value)
         path = tmp_path / f"surface-{name}.txt"
         path.write_text(text)
         assert h.ok(f"scan-token {path}") == "absent", f"the server token leaked into {name}"
-        assert jwt not in text, f"the client token leaked into {name}"
+        jwt_leaked = jwt in text  # never put the token itself into an assertion message
+        assert not jwt_leaked, f"the client token leaked into {name}"
         for candidate in re.findall(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", text):
             assert candidate in hmacs, f"a server-token shaped value leaked into {name}"
 
@@ -354,7 +358,7 @@ def subprocess_version():
 def test_concurrent_connects_get_distinct_principals(host, client, keycloak):
     h = host()
     ta, tb = keycloak.token("alice"), keycloak.token("bob")
-    h.ok("arm authn.before_reserve 2")  # both connects are inside authn at the same time
+    h.ok("arm authn.before_admit 2")  # both connects are inside authn at the same time
     ca, cb = client(), client()
     wa = ca.send_async({"op": "attach", "uri": h.uri, "token": ta, "alias": "gw"})
     wb = cb.send_async({"op": "attach", "uri": h.uri, "token": tb, "alias": "gw"})
@@ -367,7 +371,7 @@ def test_concurrent_connects_at_the_last_free_slot_admit_exactly_one(host, clien
     h = host("--max-sessions", "2")
     c1, r = connect(client, h, keycloak.token("alice"))
     assert r["ok"]
-    h.ok("arm authn.before_reserve 2")
+    h.ok("arm authn.before_admit 2")
     cb, cc = client(), client()
     wb = cb.send_async({"op": "attach", "uri": h.uri, "token": keycloak.token("bob"), "alias": "gw"})
     wc = cc.send_async({"op": "attach", "uri": h.uri, "token": keycloak.token("carol"), "alias": "gw"})
@@ -490,17 +494,19 @@ def test_lease_dead_session_is_reaped(host, client, keycloak):
         c.resume()
 
 
-def test_sweep_during_authn_before_bind_leaves_no_session(host, client, keycloak):
+def test_sweep_during_authn_before_admission_leaves_nothing_behind(host, client, keycloak):
+    """Nothing is reserved before the token is verified, so a sweep during authn finds nothing to
+    reap, and the connect then succeeds."""
     h = host("--sweep-ms", "300")
-    h.ok("arm authn.after_reserve 0")
+    h.ok("arm authn.before_admit 0")
     c = client()
     wait = c.send_async({"op": "attach", "uri": h.uri, "token": keycloak.token("alice"), "alias": "gw"})
-    assert h.ok("wait authn.after_reserve 1 30000") == ""
-    time.sleep(1.0)  # several sweeps: the PENDING reservation is older than one interval and is reaped
-    h.ok("release authn.after_reserve")
-    r = wait()
-    assert_gw(r["error"], "GW-A012", "unauthenticated")
-    assert h.sessions() == [] and h.live_quack_sessions() == 0
+    assert h.ok("wait authn.before_admit 1 30000") == ""
+    time.sleep(1.0)  # several sweeps
+    assert h.sessions() == []
+    h.ok("release authn.before_admit")
+    assert wait()["ok"]
+    assert [s["state"] for s in h.sessions()] == ["BOUND"]
 
 
 def test_sweep_during_authn_after_bind_leaves_no_unbound_live_session(host, client, keycloak):
@@ -556,3 +562,142 @@ def principals(h):
 
 def sql_str(s):
     return "'" + s.replace("'", "''") + "'"
+
+
+# --- security crew on #29: admission, revocation horizon, lifecycle, profiling ------------------
+
+
+def forged_token(keycloak, sub, kid="forged-kid"):
+    """A well-formed RS256 token for a trusted issuer and audience, signed by nobody we trust."""
+    now = int(time.time())
+    head = b64url(json.dumps({"alg": "RS256", "typ": "JWT", "kid": kid}).encode())
+    body = b64url(json.dumps({"iss": claims(keycloak.token("alice"))["iss"], "aud": AUDIENCE, "sub": sub,
+                              "iat": now, "exp": now + 300}).encode())
+    return f"{head}.{body}.{b64url(b'x' * 256)}"
+
+
+def test_forged_tokens_never_take_a_slot_and_a_jwks_fetch_blocks_nobody_for_long(host, client, keycloak):
+    """F6: verify first, then admit. A JWKS fetch runs outside the issuer lock: while one is stuck,
+    other connects that need keys wait at most jwks_wait_ms (GW-A015), and nothing is reserved."""
+    h = host("--jwks-wait-ms", "1500")
+    h.ok("arm jwks.fetch 0")
+    first = client()
+    stuck = first.send_async({"op": "attach", "uri": h.uri, "token": forged_token(keycloak, "victim"), "alias": "gw"})
+    assert h.ok("wait jwks.fetch 1 30000") == ""
+    waits = []
+    for i in range(4):
+        c = client()
+        t0 = time.time()
+        r = c.attach(h.uri, forged_token(keycloak, f"forged-{i}"))
+        waits.append(time.time() - t0)
+        assert_gw(r["error"], "GW-A015", "unavailable")
+    t0 = time.time()
+    r = client().attach(h.uri, keycloak.token("alice"))
+    waits.append(time.time() - t0)
+    assert_gw(r["error"], "GW-A015", "unavailable")  # the keys are not there yet either
+    assert max(waits) < 6, waits
+    assert h.sessions() == []
+    h.ok("release jwks.fetch")
+    assert_gw(stuck()["error"], "GW-A002", "unauthenticated")  # the stuck fetch ends; the forgery fails
+    c, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+    assert [s["state"] for s in h.sessions()] == ["BOUND"]
+
+
+def test_revoke_between_verify_and_admission_is_refused(host, client, keycloak):
+    """F6: the revocation check runs inside the registry lock, against the verified iat."""
+    h = host()
+    token = keycloak.token("alice")
+    who = keycloak.principal(token)
+    time.sleep(1.1)  # the revocation comes strictly after the token's iat
+    h.ok("arm authn.before_admit 0")
+    c = client()
+    wait = c.send_async({"op": "attach", "uri": h.uri, "token": token, "alias": "gw"})
+    assert h.ok("wait authn.before_admit 1 30000") == ""
+    h.ok("revoke " + who)
+    h.ok("release authn.before_admit")
+    assert_gw(wait()["error"], "GW-A008", "unauthenticated")
+    assert h.sessions() == []
+
+
+def test_token_lifetime_is_capped(host, client, keycloak):
+    """F3: exp - iat <= max_token_lifetime_s, so a revocation is remembered as long as a token lives."""
+    h = host("--max-token-lifetime-s", "60")
+    _, r = connect(client, h, keycloak.token("alice"))  # Keycloak's default: 300 s
+    assert_gw(r["error"], "GW-A002", "unauthenticated")
+    _, r = connect(client, h, keycloak.token("alice", client="erpl-gateway-short"))  # 12 s
+    assert r["ok"], r
+
+
+def test_tokens_issued_before_the_gateway_started_are_refused(host, client, keycloak):
+    """F3: revocations live in memory, so a restart must not bring back a revoked token."""
+    token = keycloak.token("alice")
+    time.sleep(1.1)
+    h = host()
+    _, r = connect(client, h, token)
+    assert_gw(r["error"], "GW-A003", "unauthenticated")
+    assert any(a["detail"] == "token issued before the gateway started" for a in h.audit()), h.audit()
+    _, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+
+
+def test_a_full_revocation_list_refuses_authentication(host, client, keycloak):
+    h = host("--max-revocations", "1")
+    h.ok("revoke someone#1")
+    h.ok("revoke someone#2")  # an admin's revoke is never refused
+    _, r = connect(client, h, keycloak.token("alice"))
+    assert_gw(r["error"], "GW-A009", "unavailable")
+    assert any(a["detail"] == "revocation list full" for a in h.audit()), h.audit()
+
+
+def test_forced_server_removal_waits_for_the_tick_and_is_noticed(host, client, keycloak):
+    """F4: every StopServer goes through the host under tick_mu, so a tick never dereferences a server
+    that was freed between ListServers and the use."""
+    h = host("--sweep-ms", "600000")  # only our explicit ticks
+    c, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+    h.ok("arm tick.after_list 0")
+    # `sweep` would block the command loop; a revoke wakes the background sweeper instead.
+    h.ok("revoke nobody#0")
+    assert h.ok("wait tick.after_list 1 30000") == ""
+    h.ok("force-stop-async")
+    time.sleep(0.5)
+    assert h.ok("force-stop-result") == "pending", "the stop must wait for the tick in progress"
+    h.ok("release tick.after_list")
+    assert h.wait_for(lambda: h.ok("force-stop-result") == "stopped", timeout=10)
+    h.ok("sweep")
+    assert h.ok("serving") == "false"
+    assert any(a["event"] == "serving_stopped" for a in h.audit())
+
+
+def test_revoke_racing_an_authorized_prepare_makes_no_sap_call(host, client, keycloak):
+    """F7 / I6: a statement that passed authz just before a revoke is stopped at the SAP call by the
+    execution-time guard (GW-A008) and makes no SAP call."""
+    h = host()
+    token = keycloak.token("gwadmin")
+    c, r = connect(client, h, token)
+    assert r["ok"], r
+    h.ok("arm authz.before_return 0")
+    wait = c.send_async({"op": "query", "sql": "SELECT * FROM quack_query_by_name('gw', 'SELECT gw_test_sap_call(1)')"})
+    assert h.ok("wait authz.before_return 1 30000") == ""
+    h.ok("revoke " + keycloak.principal(token))
+    h.ok("release authz.before_return")
+    r = wait()
+    assert not r["ok"], r
+    assert "GW-A008" in r["error"] or "Invalid connection id" in r["error"], r
+    assert h.ok("sapcalls") == "0"
+
+
+def test_authn_refuses_to_run_with_profiling_on(host, client, keycloak, tmp_path):
+    """F11: a profiling callback registered after Start would profile quack's authn connection; the
+    authn function refuses to run profiled (GW-A020) and nothing reaches the profile files."""
+    profiles = tmp_path / "late"
+    profiles.mkdir()
+    h = host("--late-profiling", str(profiles))
+    _, r = connect(client, h, keycloak.token("alice"))
+    assert_gw(r["error"], "GW-A020", "unavailable")
+    assert h.sessions() == []
+    for p in profiles.glob("*.json"):
+        path = tmp_path / "scan.txt"
+        path.write_text(p.read_text())
+        assert h.ok(f"scan-token {path}") == "absent"

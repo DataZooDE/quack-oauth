@@ -62,6 +62,19 @@ struct QuackOauthServerConfig {
 	// nbf skew, capped at 60 s (I2). exp is enforced without skew.
 	int64_t clock_skew_s = 60;
 	int64_t sweep_interval_ms = 1000;
+	// Longest token lifetime accepted (exp - iat), and how long a revocation is remembered: a token
+	// issued before a revocation has expired once this horizon has passed (I2, I6).
+	int64_t max_token_lifetime_s = 24 * 3600;
+	// Revocations remembered at most; past it, authentication is refused (GW-A009) until old ones age
+	// out. A revoke itself is never refused and never evicts.
+	idx_t max_revocations = 4096;
+	// Tokens issued before this Unix second are refused (GW-A003): revocations live in memory only, so
+	// by default a restart forces a fresh sign-in. -1 = the time ConfigureQuackOauthServer runs; 0 = no
+	// limit (only for a host that persists revocations and re-applies them before serving).
+	int64_t min_iat_s = -1;
+	// A connect whose token needs a JWKS fetch while one is already running for the same issuer waits
+	// at most this long for it, then gets GW-A015.
+	int64_t jwks_wait_ms = 5000;
 	// Host-owned key for the audit HMAC of connection ids. Empty: a random per-process key.
 	string audit_key;
 	string audit_key_id = "k0";
