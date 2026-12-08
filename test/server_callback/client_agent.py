@@ -43,6 +43,16 @@ def main():
             elif op == "query":
                 rows = con.execute(cmd["sql"]).fetchall()
                 reply = {"ok": True, "rows": [[None if v is None else str(v) for v in r] for r in rows]}
+            elif op == "flood":
+                # one session, as many statements as it can push for `seconds`
+                n, errors, deadline = 0, 0, time.time() + float(cmd.get("seconds", 5))
+                while time.time() < deadline:
+                    try:
+                        con.execute(cmd["sql"]).fetchall()
+                    except Exception:  # noqa: BLE001
+                        errors += 1
+                    n += 1
+                reply = {"ok": True, "statements": n, "errors": errors}
             elif op == "stream":
                 reply = stream(con, cmd)
             else:

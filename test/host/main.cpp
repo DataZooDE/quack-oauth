@@ -13,6 +13,8 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <set>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -161,6 +163,8 @@ struct Args {
 	int64_t max_token_lifetime_s = -1;
 	int64_t max_revocations = -1;
 	int64_t clock_skew_s = -1;
+	// G4 stand-in: "pack.tool" -> roles allowed to call it (empty: registered, nobody but admins).
+	std::map<string, std::set<string>> tools;
 };
 
 bool ParseArgs(int argc, char **argv, Args &args) {
@@ -191,6 +195,23 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 			args.idle_timeout_s = std::stoll(next());
 		} else if (a == "--sweep-ms") {
 			args.sweep_ms = std::stoll(next());
+		} else if (a == "--tool") {
+			// pack.tool=role1,role2
+			auto spec = next();
+			auto eq = spec.find('=');
+			auto &roles = args.tools[spec.substr(0, eq)];
+			if (eq != string::npos) {
+				auto list = spec.substr(eq + 1);
+				size_t pos = 0;
+				while (pos <= list.size() && !list.empty()) {
+					auto comma = list.find(',', pos);
+					roles.insert(list.substr(pos, comma == string::npos ? string::npos : comma - pos));
+					if (comma == string::npos) {
+						break;
+					}
+					pos = comma + 1;
+				}
+			}
 		} else if (a == "--force-mbedtls-unsafe") {
 			args.force_mbedtls_unsafe = true;
 		} else if (a == "--preset-mbedtls-util") {
@@ -325,6 +346,36 @@ int main(int argc, char **argv) {
 		      << ",\"detail\":" << Json(r.detail) << "}" << std::endl;
 	};
 
+	for (auto tool : {"gwtest.whoami", "gwtest.sap"}) {
+		if (!args.tools.count(tool)) {
+			args.tools[tool] = {"gw-user", "gw-admin"};
+		}
+	}
+	auto has_role = [](const QuackOauthPrincipal &who, const std::set<string> &roles) {
+		for (auto &role : who.roles) {
+			if (roles.count(role)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	options.identity.policy.tool = [&](const QuackOauthPrincipal &who, const string &pack, const string &tool) {
+		auto it = args.tools.find(pack + "." + tool);
+		if (it == args.tools.end()) {
+			return QuackOauthToolDecision::NotATool;
+		}
+		return has_role(who, it->second) ? QuackOauthToolDecision::Allowed : QuackOauthToolDecision::Denied;
+	};
+	options.identity.policy.visible_packs = [&](const QuackOauthPrincipal &who) {
+		std::set<string> packs;
+		for (auto &kv : args.tools) {
+			if (has_role(who, kv.second)) {
+				packs.insert(kv.first.substr(0, kv.first.find('.')));
+			}
+		}
+		return vector<string>(packs.begin(), packs.end());
+	};
+
 	unique_ptr<QuackOauthHost> host;
 	try {
 		host = QuackOauthHost::Start(*db.instance, options);
@@ -347,6 +398,18 @@ int main(int argc, char **argv) {
 		DBConfig::GetConfig(*db.instance)
 		    .GetCallbackManager()
 		    .Register(make_shared_ptr<ProfileEveryConnection>(args.late_profiling));
+	}
+	{
+		// Tools every test can call: who am I (gw_invoke stand-in), and n SAP calls.
+		auto &con = host->HostConnection();
+		for (auto sql : {"CREATE SCHEMA gwtest", "CREATE MACRO gwtest.whoami() AS TABLE SELECT gw_whoami() AS principal",
+		                 "CREATE MACRO gwtest.sap(n) AS TABLE SELECT range AS i, gw_test_sap_call(range) AS v FROM range(n)"}) {
+			auto r = con.Query(sql);
+			if (r->HasError()) {
+				std::cerr << "setup failed: " << r->GetError() << "\n";
+				return 2;
+			}
+		}
 	}
 	Reply("LISTEN " + host->ListenUri());
 
@@ -410,6 +473,10 @@ int main(int argc, char **argv) {
 				DBConfig::GetConfig(*db.instance)
 				    .SetOptionByName(Identifier("quack_authorization_function"), Value("quack_nop_authorization"));
 				Reply("OK");
+			} else if (cmd == "query-unmarked") {
+				// A connection the host did not mark as its own (I4 primary barrier).
+				Connection unmarked(db);
+				Reply(QueryToJson(unmarked, rest));
 			} else if (cmd == "query") {
 				Reply(QueryToJson(host->HostConnection(), rest));
 #ifdef QUACK_OAUTH_TEST_HOOKS

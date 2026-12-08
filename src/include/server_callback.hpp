@@ -54,6 +54,29 @@ struct QuackOauthAuditRecord {
 	string detail; // short, never a secret
 };
 
+// Who is asking, as the registry bound it at authn (I5: from the server side only).
+struct QuackOauthPrincipal {
+	string principal; // iss#sub
+	string issuer;
+	string subject;
+	vector<string> roles; // the token's roles and scopes, snapshot at authn
+	int64_t exp_s = 0;
+};
+
+// G4's answer for one `<pack>.<tool>` (§3). NotATool: not a registered tool (GW-A006).
+enum class QuackOauthToolDecision { NotATool, Allowed, Denied };
+
+// The gateway's policy (G4), asked on every statement; nothing is cached here (I6).
+struct QuackOauthPolicy {
+	// Unset: nothing is a tool.
+	std::function<QuackOauthToolDecision(const QuackOauthPrincipal &, const string &pack, const string &tool)> tool;
+	// The pack schemas the principal may see in ATTACH introspection. Unset: none.
+	std::function<vector<string>(const QuackOauthPrincipal &)> visible_packs;
+	// Unset: the principal is an admin when its roles contain `admin_role`.
+	std::function<bool(const QuackOauthPrincipal &)> is_admin;
+	string admin_role = "gw-admin";
+};
+
 struct QuackOauthServerConfig {
 	vector<QuackOauthIssuer> issuers;
 	idx_t max_sessions = 256;
@@ -81,6 +104,7 @@ struct QuackOauthServerConfig {
 	std::function<void(const QuackOauthAuditRecord &)> audit_sink;
 	// The command the fix texts point at.
 	string login_command = "erpl-gateway login <gateway>";
+	QuackOauthPolicy policy;
 };
 
 // Per-database server-callback state. Owned by the host (shared_ptr); the extension keeps only a
@@ -114,6 +138,11 @@ int64_t QuackOauthNowMs();
 int64_t QuackOauthNowS();
 
 void RegisterQuackOauthServerCallbacks(ExtensionLoader &loader);
+
+// I4 primary barrier: in server-callback mode, quack-oauth's session and principal functions run only
+// on a context the host marked (gw_host_context). Throws GW-A011 otherwise; a no-op when server-
+// callback mode is not configured on this database.
+void RequireGatewayHostContextIfServing(ClientContext &context);
 
 #ifdef QUACK_OAUTH_TEST_HOOKS
 // Test host only: whether `text` contains the server token, without ever revealing it (I1 test).

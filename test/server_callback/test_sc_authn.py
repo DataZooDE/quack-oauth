@@ -21,7 +21,7 @@ def connect(client, h, token, **kw):
 
 
 def whoami(c):
-    r = c.query("SELECT * FROM quack_query_by_name('gw', 'SELECT gw_whoami()')")
+    r = c.query("SELECT * FROM gw.gwtest.whoami()")
     assert r["ok"], r
     return r["rows"][0][0]
 
@@ -155,23 +155,25 @@ def test_client_cannot_call_the_callbacks(host, client, keycloak, sql):
     assert r["ok"], r
     before = principals(h)
     r = c.query("SELECT * FROM quack_query_by_name('gw', %s)" % sql_str(sql))
-    assert_gw(r["error"], "GW-A011", "forbidden",
-              what="the " + ("authorization" if "authorize" in sql else "authentication")
-              + " callback is called by quack only")
+    # query('...') is refused for running SQL from a string before its contents are looked at (B6).
+    what = None if sql.startswith("SELECT * FROM query(") else (
+        "the " + ("authorization" if "authorize" in sql else "authentication") + " callback is called by quack only")
+    assert_gw(r["error"], "GW-A011", "forbidden", what=what)
     assert principals(h) == before
 
 
 def test_client_cannot_call_authn_through_a_view_or_macro(host, client, keycloak):
+    """A view or macro whose body calls the callback cannot be created, by any principal (B6 deny by
+    kind walks CREATE bodies). One the host created itself still refuses when a client calls it."""
     h = host()
-    c, _ = connect(client, h, keycloak.token("alice"))
-    for setup, call in [
-        (f"CREATE VIEW v_auth AS SELECT {AUTHN}('forged-id', 'Bearer x', 'guess') AS b", "SELECT * FROM v_auth"),
-        (f"CREATE MACRO m_auth(a, b, c) AS {AUTHN}(a, b, c)", "SELECT m_auth('forged-id', 'Bearer x', 'guess')"),
-    ]:
+    c, _ = connect(client, h, keycloak.token("gwadmin"))
+    for setup in [f"CREATE VIEW v_auth AS SELECT {AUTHN}('forged-id', 'Bearer x', 'guess') AS b",
+                  f"CREATE MACRO m_auth(a, b, c) AS {AUTHN}(a, b, c)"]:
         r = c.query("SELECT * FROM quack_query_by_name('gw', %s)" % sql_str(setup))
-        assert r["ok"], r
-        r = c.query("SELECT * FROM quack_query_by_name('gw', %s)" % sql_str(call))
         assert_gw(r["error"], "GW-A011", "forbidden", what="the authentication callback is called by quack only")
+    h.query(f"CREATE VIEW v_auth AS SELECT {AUTHN}('forged-id', 'Bearer x', 'guess') AS b")
+    r = c.query("SELECT * FROM quack_query_by_name('gw', 'SELECT * FROM v_auth')")
+    assert_gw(r["error"], "GW-A011", "forbidden", what="the authentication callback is called by quack only")
     assert len(h.sessions()) == 1
 
 
@@ -225,10 +227,16 @@ def test_callback_settings_are_ours_and_locked(host, client, keycloak):
         ["quack_result_ttl", "60"],
     ]
     c, _ = connect(client, h, keycloak.token("alice"))
+    admin, _ = connect(client, h, keycloak.token("gwadmin"))
     for sql in ["SET GLOBAL quack_authorization_function = 'quack_nop_authorization'",
-                "SET enable_profiling = 'json'", "SET GLOBAL enable_logging = false"]:
-        r = c.query("SELECT * FROM quack_query_by_name('gw', %s)" % sql_str(sql))
-        assert not r["ok"] and "the configuration has been locked" in r["error"], (sql, r)
+                "SET enable_profiling = 'json'", "SET GLOBAL enable_logging = false", "RESET enable_logging"]:
+        for who in (c, admin):
+            # SET/RESET are refused by kind for every principal (B6); the lock is the second line.
+            r = who.query("SELECT * FROM quack_query_by_name('gw', %s)" % sql_str(sql))
+            assert_gw(r["error"], "GW-A011", "forbidden")
+    # the lock itself, from a connection that skips authz (the host's own)
+    with pytest.raises(RuntimeError, match="the configuration has been locked"):
+        h.query("SET GLOBAL quack_authorization_function = 'quack_nop_authorization'")
 
 
 def test_start_refuses_when_callbacks_are_not_ours(host):
@@ -420,7 +428,7 @@ def test_long_stream_is_cut_after_exp(host, client, keycloak):
     """Measures the I6 residual window: how long and how many rows a stream runs past exp."""
     h = host("--sweep-ms", "1000")
     make_big(h)
-    token = keycloak.token("alice", client="erpl-gateway-short")
+    token = keycloak.token("gwadmin", client="erpl-gateway-short")  # raw SQL needs the admin role
     exp = claims(token)["exp"]
     c, _ = connect(client, h, token)
     r = c.send({"op": "stream", "sql": STREAM_SQL, "chunk": 2048, "pause_ms": 5, "max_s": 90}, timeout=120)
@@ -442,7 +450,7 @@ def test_stream_sees_a008_while_it_exists_then_the_generic_error(host, client, k
     """With the sweeper paused between Interrupt and Disconnect, the in-flight FETCH gets GW-A008."""
     h = host("--sweep-ms", "600000")
     make_big(h)
-    token = keycloak.token("alice")
+    token = keycloak.token("gwadmin")  # raw SQL needs the admin role
     c, _ = connect(client, h, token)
     wait = c.send_async({"op": "stream", "sql": STREAM_SQL, "chunk": 2048, "pause_ms": 5, "max_s": 90})
     time.sleep(1.5)
