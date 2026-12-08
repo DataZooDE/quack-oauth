@@ -377,23 +377,34 @@ def test_statement_after_exp_fails_with_a003(host, client, keycloak):
     assert_gw(r["error"], "GW-A003", "unauthenticated")
 
 
+# A server-side table, so every row must come from the host. (A query over range() alone keeps
+# producing rows on the client after the host is killed: stock quack runs it client-side.)
+BIG_ROWS = 30_000_000
+STREAM_SQL = "SELECT * FROM quack_query_by_name('gw', 'SELECT i FROM big')"
+
+
+def make_big(h):
+    h.query(f"CREATE TABLE big AS SELECT range AS i FROM range({BIG_ROWS})")
+
+
 def test_long_stream_is_cut_after_exp(host, client, keycloak):
     """Measures the I6 residual window: how long and how many rows a stream runs past exp."""
     h = host("--sweep-ms", "1000")
+    make_big(h)
     token = keycloak.token("alice", client="erpl-gateway-short")
     exp = claims(token)["exp"]
     c, _ = connect(client, h, token)
-    r = c.send(
-        {"op": "stream", "sql": "SELECT * FROM quack_query_by_name('gw', 'SELECT range AS i FROM range(100000000000)')",
-         "chunk": 2048, "pause_ms": 5, "max_s": 60},
-        timeout=90,
-    )
-    assert not r["ok"], "the stream must be cut"
+    r = c.send({"op": "stream", "sql": STREAM_SQL, "chunk": 2048, "pause_ms": 5, "max_s": 90}, timeout=120)
+    assert not r["ok"], f"the stream must be cut: {r['rows']} of {BIG_ROWS} rows, {r['error']}"
+    assert r["rows"] < BIG_ROWS
     rows_after = r["rows"] - max([s[1] for s in r["samples"] if s[0] <= exp] or [0])
     window_s = r["t_error"] - exp
-    print(f"\nI6 residual window: {window_s * 1000:.0f} ms after exp, {rows_after} rows after exp, error={r['error'][:120]!r}")
-    assert window_s < 1.0 + 1.0 + 2.0, "cut within one sweep (1 s here) plus transport slack"
-    assert "GW-A008" in r["error"] or "Invalid connection id" in r["error"] or "connection" in r["error"].lower()
+    print(f"\nI6 residual window (1 s sweep): cut {window_s * 1000:.0f} ms after exp, {rows_after} rows "
+          f"({rows_after // 2048} client batches) read after exp, error={r['error'][:80]!r}")
+    # exp has 1 s resolution; one sweep (1 s here); then the client drains what it had fetched ahead.
+    assert window_s < 1.0 + 1.0 + 3.0, "cut within one sweep plus the client's fetch-ahead"
+    # GW-A008 while the stream exists; quack's generic error once the session is gone (§6).
+    assert "GW-A008" in r["error"] or "Invalid connection id" in r["error"], r["error"]
     assert h.wait_for(lambda: h.sessions() == [], timeout=10)
     assert any(a["event"] == "session_terminated" and a["detail"] == "expired" for a in h.audit())
 
@@ -401,18 +412,16 @@ def test_long_stream_is_cut_after_exp(host, client, keycloak):
 def test_stream_sees_a008_while_it_exists_then_the_generic_error(host, client, keycloak):
     """With the sweeper paused between Interrupt and Disconnect, the in-flight FETCH gets GW-A008."""
     h = host("--sweep-ms", "600000")
+    make_big(h)
     token = keycloak.token("alice")
     c, _ = connect(client, h, token)
-    wait = c.send_async(
-        {"op": "stream", "sql": "SELECT * FROM quack_query_by_name('gw', 'SELECT range AS i FROM range(100000000000)')",
-         "chunk": 2048, "pause_ms": 20, "max_s": 60}
-    )
+    wait = c.send_async({"op": "stream", "sql": STREAM_SQL, "chunk": 2048, "pause_ms": 5, "max_s": 90})
     time.sleep(1.5)
     h.ok("arm sweeper.after_interrupt 0")
     h.ok("revoke " + keycloak.principal(token))
     assert h.ok("wait sweeper.after_interrupt 1 10000") == ""
-    r = wait(30)
-    assert not r["ok"]
+    r = wait(60)
+    assert not r["ok"] and r["rows"] < BIG_ROWS, r
     assert_gw(r["error"], "GW-A008", "unauthenticated")
     h.ok("release sweeper.after_interrupt")
     r = c.query("SELECT * FROM quack_query_by_name('gw', 'SELECT 1')")
