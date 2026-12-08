@@ -23,6 +23,7 @@
 #include "duckdb.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/logging/log_manager.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -473,6 +474,12 @@ int main(int argc, char **argv) {
 				DBConfig::GetConfig(*db.instance)
 				    .SetOptionByName(Identifier("quack_authorization_function"), Value("quack_nop_authorization"));
 				Reply("OK");
+			} else if (cmd == "statement-type") {
+				// The parser's statement type for one statement (pins parser facts the deny list relies on).
+				auto parser = Parser::GetBuiltinParser();
+				parser.ParseQuery(rest);
+				Reply("OK " + (parser.statements.size() == 1 ? StatementTypeToString(parser.statements[0]->type)
+				                                              : string("MULTI")));
 			} else if (cmd == "query-unmarked") {
 				// A connection the host did not mark as its own (I4 primary barrier).
 				Connection unmarked(db);

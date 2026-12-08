@@ -181,6 +181,25 @@ ADMIN_DENIED = [
     "CREATE TABLE t (a VARCHAR DEFAULT quack_oauth_check_token('x'))",
     "EXPLAIN SELECT * FROM quack_active_connections()",
     "SELECT * FROM demo.orders(1) WHERE id IN (SELECT 1 FROM quack_active_connections())",
+    # security crew on #29 (F8-F10): every statement and CREATE kind the walker does not fully
+    # understand is refused; the quack_* prefix is reserved as a whole
+    "CREATE TYPE ids AS ENUM (SELECT connection_id FROM quack_active_connections())",
+    "CREATE TYPE harmless AS ENUM (SELECT 'a')",
+    "SELECT * FROM (SELECT * FROM quack_active_connections())",
+    "SUMMARIZE SELECT * FROM quack_active_connections()",
+    "DESCRIBE SELECT * FROM quack_active_connections()",
+    "ALTER TABLE main.private RENAME TO quack_oauth_sessions",
+    "ALTER TABLE main.private ADD COLUMN c VARCHAR DEFAULT quack_cancel('x')",
+    "ALTER TABLE main.private ALTER COLUMN p SET DEFAULT quack_cancel('x')",
+    "CREATE INDEX i ON main.private (quack_cancel(p))",
+    "CREATE TABLE t (a INT CHECK (quack_cancel('x') IS NULL))",
+    "CREATE SEQUENCE quack_seq",
+    "CREATE SECRET s (TYPE http, BEARER_TOKEN quack_cancel('x'))",
+    "COPY (SELECT * FROM quack_active_connections()) TO '/tmp/quack-oauth-ids.csv'",
+    "EXPORT DATABASE '/tmp/quack-oauth-export'",
+    "SELECT * FROM quack_query('quack:localhost:1', 'SELECT 1')",
+    "SELECT * FROM quack_query_by_name('gw', 'SELECT 1')",
+    "SELECT quack_some_future_function()",
 ]
 
 
@@ -197,6 +216,11 @@ def test_a011_reserved_even_for_admins(host, client, keycloak, sql):
     assert h.query("SELECT count(*) FROM duckdb_views() WHERE view_name = 'w'") == [["0"]]
     assert h.query("SELECT count(*) FROM duckdb_tables() WHERE table_name = 't'") == [["0"]]
     assert h.query("SELECT count(*) FROM duckdb_databases() WHERE database_name = 'other'") == [["0"]]
+    assert h.query("SELECT count(*) FROM duckdb_types() WHERE type_name IN ('ids', 'harmless')") == [["0"]]
+    assert h.query("SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'i'") == [["0"]]
+    assert h.query("SELECT count(*) FROM duckdb_secrets() WHERE name = 's'") == [["0"]]
+    assert h.query("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'quack_oauth_sessions'") == [["0"]]
+    assert h.query("SELECT count(*) FROM duckdb_columns() WHERE table_name = 'private'") == [["1"]]
     assert sapcalls(h) == 0
 
 
@@ -378,3 +402,29 @@ def test_statement_flood_on_one_session_leaves_others_served(host, client, keycl
     print(f"flood: {r['statements']} statements in 5 s ({r['errors']} errors); other client "
           f"max latency {max(latencies) * 1000:.0f} ms")
     assert max(latencies) < 5
+
+
+def test_create_type_from_a_query_cannot_leak_connection_ids(host, client, keycloak):
+    """F8 (confirmed bypass on the earlier walker): an admin session tried
+    `CREATE TYPE … AS ENUM (SELECT connection_id FROM quack_active_connections())` and then read the
+    enum. Both steps must fail, and no connection id may appear anywhere the client sees."""
+    h = with_packs(host)
+    victim = connect(client, h, keycloak.token("alice"))
+    assert victim.query("SELECT * FROM gw.gwtest.whoami()")["ok"]
+    ids = [row[0] for row in h.query("SELECT connection_id FROM quack_active_connections()")]
+    admin = connect(client, h, keycloak.token("gwadmin"))
+    r1 = raw(admin, "CREATE TYPE ids AS ENUM (SELECT connection_id FROM quack_active_connections())")
+    assert_gw(r1["error"], "GW-A011", "forbidden")
+    r2 = raw(admin, "SELECT enum_range(NULL::ids)")
+    assert not r2["ok"]
+    for text in (json.dumps(r1), json.dumps(r2)):
+        assert not any(i in text for i in ids)
+
+
+def test_import_database_parses_as_a_pragma_statement(host):
+    """Pins the parser fact the deny list relies on: IMPORT DATABASE is a PRAGMA statement in DuckDB
+    2.0.1 (it runs an arbitrary schema.sql). If a DuckDB bump changes that, this fails."""
+    h = host()
+    assert h.ok("statement-type IMPORT DATABASE '/tmp/x'") == "PRAGMA"
+    assert h.ok("statement-type PRAGMA database_list") == "PRAGMA"
+    assert h.ok("statement-type ATTACH TO EXTERNAL RESOURCE r AS x") in ("ATTACH", "EXTERNAL_RESOURCE")
