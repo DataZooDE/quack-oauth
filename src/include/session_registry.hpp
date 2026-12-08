@@ -15,7 +15,7 @@ namespace quack_oauth {
 //
 // Keys are quack connection ids. They are bearer credentials (I8): the registry never logs them and
 // nothing outside the host ever sees them.
-enum class SessionState { Pending, Bound, Terminating };
+enum class SessionState { Bound, Terminating };
 
 const char *SessionStateName(SessionState s);
 
@@ -29,11 +29,12 @@ struct SessionEntry {
 	std::string issuer;
 	std::string subject;
 	std::vector<std::string> roles;
+	int64_t iat_s = 0;
 	int64_t exp_s = 0;
 	int64_t created_ms = 0;
 	int64_t bound_ms = 0;
 	int64_t last_activity_ms = 0;
-	SessionState state = SessionState::Pending;
+	SessionState state = SessionState::Bound;
 	TerminateReason reason = TerminateReason::None;
 	// Statement-time handlers (gw_invoke, policy checks) inside a SAP call. A TERMINATING entry is
 	// kept until this drains to zero.
@@ -43,11 +44,14 @@ struct SessionEntry {
 struct RegistryLimits {
 	std::size_t max_sessions = 256;
 	std::size_t max_per_principal = 8;
+	// How long a revocation is remembered: the longest token lifetime the host accepts (exp - iat).
+	int64_t revocation_horizon_s = 24 * 3600;
+	// Past this many remembered revocations, admission is refused (never evicted).
+	std::size_t max_revocations = 4096;
 };
 
-enum class ReserveStatus { Ok, GlobalCap, PrincipalCap, Duplicate };
-enum class BindStatus { Ok, Missing };
-enum class LookupStatus { Ok, Missing, NotBound, Terminating, Expired };
+enum class AdmitStatus { Ok, GlobalCap, PrincipalCap, Duplicate, Revoked, Expired, RevocationsFull };
+enum class LookupStatus { Ok, Missing, Terminating, Expired };
 
 struct SweepInput {
 	int64_t now_s = 0;
@@ -67,7 +71,7 @@ struct SweepPlan {
 	std::vector<std::string> finish;
 	// Ids quack serves with no registry entry at all: the host disconnects them.
 	std::vector<std::string> orphans;
-	// Entries removed by this plan (stale PENDING, BOUND ids quack no longer serves).
+	// Entries removed by this plan (BOUND ids quack never served or no longer serves).
 	std::vector<std::pair<std::string, SessionEntry>> reaped;
 };
 
@@ -75,14 +79,13 @@ class SessionRegistry {
 public:
 	explicit SessionRegistry(RegistryLimits limits);
 
-	// Check-and-reserve under one mutex (I7). PENDING entries count toward both caps, as do BOUND and
-	// TERMINATING ones; nothing is evicted.
-	ReserveStatus Reserve(const std::string &id, const std::string &principal, int64_t now_ms);
-	// PENDING -> BOUND, first write wins (I3). Missing when a sweep reaped the reservation meanwhile.
-	BindStatus Bind(const std::string &id, const SessionEntry &verified, int64_t now_ms);
+	// Admits a verified session in one step under the registry mutex (I3, I6, I7): refuses a token
+	// issued at or before its principal's last revocation (verified iat), one that has expired by now,
+	// a duplicate id (first write wins), a full revocation list, and the global and per-principal caps
+	// (BOUND and TERMINATING entries count; nothing is evicted). Only verified tokens get here, so an
+	// unauthenticated peer can never hold a slot.
+	AdmitStatus ReserveAndBind(const std::string &id, const SessionEntry &verified, int64_t now_s, int64_t now_ms);
 	void Remove(const std::string &id);
-	// Drops a reservation that never got bound (a failed authentication).
-	void RemoveIfPending(const std::string &id);
 
 	// Authz on every statement: BOUND and not expired, then records activity. An expired entry is
 	// marked TERMINATING with reason Expired.
@@ -91,8 +94,9 @@ public:
 	LookupStatus Enter(const std::string &id, int64_t now_s, SessionEntry *out);
 	void Leave(const std::string &id);
 
-	// Marks every BOUND/PENDING entry of `principal` TERMINATING and remembers the revocation, so a
-	// token issued at or before `now_s` is refused at the next authentication.
+	// Marks every BOUND entry of `principal` TERMINATING and remembers the revocation for the revocation
+	// horizon, so a token issued at or before `now_s` is refused at the next authentication. Never
+	// refused and never evicts; forgets only revocations older than the horizon.
 	std::vector<std::string> Revoke(const std::string &principal, int64_t now_s);
 	// Unix seconds of the principal's last revocation, 0 if never.
 	int64_t RevokedAt(const std::string &principal) const;
@@ -108,6 +112,7 @@ public:
 
 private:
 	std::size_t CountPrincipalLocked(const std::string &principal) const;
+	void PruneRevocationsLocked(int64_t now_s);
 
 	RegistryLimits limits_;
 	mutable std::mutex mu_;

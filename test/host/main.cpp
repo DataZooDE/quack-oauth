@@ -226,10 +226,10 @@ int Version() {
 
 } // namespace
 
-// Simulates a quack_stop that got past I4: quack frees the server under the host.
-bool ForceStop(QuackOauthHost &host, DatabaseInstance &db) {
-	auto &con = host.HostConnection();
-	return QuackStorageExtensionInfo::GetState(db).StopServer(*con.context, QuackUri(host.ListenUri(), false));
+// Removes quack's server while clients are connected. Like every StopServer, it goes through the
+// host, under its tick lock (F4).
+bool ForceStop(QuackOauthHost &host, DatabaseInstance &) {
+	return host.StopQuackServer("forced stop (test)");
 }
 
 int main(int argc, char **argv) {

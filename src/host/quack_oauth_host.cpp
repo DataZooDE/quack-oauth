@@ -254,7 +254,35 @@ void QuackOauthHost::StartInternal() {
 		sweeper_wake = true;
 		sweeper_cv.notify_all();
 	});
+	cleaner = std::thread([this]() { CleanupLoop(); });
 	sweeper = std::thread([this]() { SweeperLoop(); });
+}
+
+void QuackOauthHost::CleanupLoop() {
+	std::unique_lock<std::mutex> lock(cleanup_mu);
+	while (true) {
+		cleanup_cv.wait(lock, [&] { return cleanup_stop || !doomed.empty(); });
+		if (doomed.empty()) {
+			return; // stop requested and nothing left
+		}
+		auto next = std::move(doomed.front());
+		doomed.pop_front();
+		lock.unlock();
+		next.reset(); // may block until the interrupted statement's producer ends
+		lock.lock();
+	}
+}
+
+void QuackOauthHost::Dispose(shared_ptr<QuackConnection> connection) {
+	{
+		std::lock_guard<std::mutex> guard(cleanup_mu);
+		if (!cleanup_stop && doomed.size() < QuackOauthConfig(*state).max_sessions) {
+			doomed.push_back(std::move(connection));
+			cleanup_cv.notify_one();
+			return;
+		}
+	}
+	connection.reset(); // backpressure: the sweeper waits instead of piling up teardown work
 }
 
 void QuackOauthHost::Stop() {
@@ -269,12 +297,35 @@ void QuackOauthHost::Stop() {
 	if (state) {
 		QuackOauthSetWakeup(*state, nullptr);
 	}
-	std::lock_guard<std::mutex> guard(tick_mu);
-	if (serving && host_connection) {
-		serving = false;
-		server = nullptr;
-		QuackStorageExtensionInfo::GetState(db).StopServer(*host_connection->context, QuackUri(listen_uri));
+	{
+		std::lock_guard<std::mutex> guard(tick_mu);
+		if (serving && host_connection) {
+			serving = false;
+			server = nullptr;
+			QuackStorageExtensionInfo::GetState(db).StopServer(*host_connection->context, QuackUri(listen_uri));
+		}
 	}
+	{
+		std::lock_guard<std::mutex> guard(cleanup_mu);
+		cleanup_stop = true;
+		cleanup_cv.notify_all();
+	}
+	if (cleaner.joinable()) {
+		cleaner.join(); // drains every queued teardown first
+	}
+}
+
+bool QuackOauthHost::StopQuackServer(const string &reason) {
+	std::lock_guard<std::mutex> guard(tick_mu);
+	if (!host_connection) {
+		return false;
+	}
+	auto stopped =
+	    QuackStorageExtensionInfo::GetState(db).StopServer(*host_connection->context, QuackUri(listen_uri));
+	if (serving) {
+		StopServingLocked(reason);
+	}
+	return stopped;
 }
 
 bool QuackOauthHost::Serving() const {
@@ -316,7 +367,7 @@ void QuackOauthHost::SweepNow() {
 	Tick();
 }
 
-void QuackOauthHost::StopServing(const string &reason) {
+void QuackOauthHost::StopServingLocked(const string &reason) {
 	QuackOauthAuditRecord record;
 	record.event = "serving_stopped";
 	record.error_id = quack_oauth::GwErrorId(GwError::A020);
@@ -358,8 +409,8 @@ void QuackOauthHost::Terminate(QuackServer &quack, const string &connection_id, 
 	record.detail = quack_oauth::TerminateReasonName(reason);
 	QuackOauthAudit(*state, record, connection_id);
 	if (connection) {
-		// ~QuackConnection joins the statement's producer; never block the sweeper on it.
-		std::thread([doomed = std::move(connection)]() mutable { doomed.reset(); }).detach();
+		// ~QuackConnection joins the statement's producer; the cleanup worker takes that wait.
+		Dispose(std::move(connection));
 	}
 }
 
@@ -370,7 +421,7 @@ void QuackOauthHost::Tick() {
 	}
 	string which;
 	if (!CallbacksAreOurs(which)) {
-		StopServing(which + " drifted");
+		StopServingLocked(which + " drifted");
 		return;
 	}
 	// Re-resolve the server on every tick. quack exposes no lookup by URI, so the pointer from
@@ -383,6 +434,7 @@ void QuackOauthHost::Tick() {
 			present = true;
 		}
 	}
+	QUACK_OAUTH_PAUSE("tick.after_list");
 	if (!present) {
 		QuackOauthAuditRecord record;
 		record.event = "serving_stopped";

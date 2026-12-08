@@ -695,7 +695,7 @@ def test_authn_refuses_to_run_with_profiling_on(host, client, keycloak, tmp_path
     profiles.mkdir()
     h = host("--late-profiling", str(profiles))
     _, r = connect(client, h, keycloak.token("alice"))
-    assert_gw(r["error"], "GW-A020", "unavailable")
+    assert_gw(r["error"], "GW-A020", "unavailable", what="profiling is on for quack's authentication connection")
     assert h.sessions() == []
     for p in profiles.glob("*.json"):
         path = tmp_path / "scan.txt"

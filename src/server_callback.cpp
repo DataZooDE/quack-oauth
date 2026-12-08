@@ -1,6 +1,7 @@
 #include "server_callback.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -15,6 +16,7 @@
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/execution/expression_executor_state.hpp"
 #include "duckdb/function/scalar_function.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/database.hpp"
@@ -46,8 +48,11 @@ struct GatewayHostContext : public ClientContextState {};
 
 struct IssuerRuntime {
 	QuackOauthIssuer config;
+	// Guarded by mu. mu is never held across a network call (see SingleFlightJwksClient).
 	quack_oauth::JwksCache jwks {kJwksMinRefreshS};
 	std::mutex mu;
+	bool fetching = false; // a JWKS fetch for this issuer is running (mu released)
+	std::condition_variable fetch_cv;
 };
 
 [[noreturn]] void Deny(GwError error, const string &detail = string()) {
@@ -99,7 +104,8 @@ class QuackOauthServerState {
 public:
 	QuackOauthServerState(QuackOauthServerConfig config_p, const string &token)
 	    : config(std::move(config_p)), server_token(token),
-	      registry(quack_oauth::RegistryLimits {config.max_sessions, config.max_sessions_per_principal}) {
+	      registry(quack_oauth::RegistryLimits {config.max_sessions, config.max_sessions_per_principal,
+                                            config.max_token_lifetime_s, config.max_revocations}) {
 	}
 	~QuackOauthServerState() {
 		quack_oauth::SecureScrub(server_token);
@@ -131,6 +137,13 @@ shared_ptr<QuackOauthServerState> ConfigureQuackOauthServer(DatabaseInstance &db
 	}
 	if (config.issuers.empty()) {
 		throw InvalidInputException("quack_oauth: server-callback mode needs at least one issuer");
+	}
+	if (config.max_token_lifetime_s <= 0 || config.max_revocations == 0) {
+		throw InvalidInputException("quack_oauth: max_token_lifetime_s and max_revocations must be positive");
+	}
+	if (config.min_iat_s < 0) {
+		// revocations live in memory only: a token from before this process could be a revoked one
+		config.min_iat_s = QuackOauthNowS();
 	}
 	for (auto &issuer : config.issuers) {
 		if (issuer.issuer.empty() || issuer.audience.empty() || issuer.jwks_uri.empty()) {
@@ -281,24 +294,68 @@ GwError MapVerifyResult(quack_oauth::VerifyResult r) {
 	}
 }
 
+// The JWKS fetch runs with the issuer lock released, one at a time per issuer (single flight). A
+// thread that finds a fetch running waits for it at most jwks_wait_ms (then GW-A015), so a slow or
+// stuck identity provider blocks nobody for long, and no lock is held across the network (F6).
+class SingleFlightJwksClient : public quack_oauth::IHttpClient {
+public:
+	SingleFlightJwksClient(quack_oauth::IHttpClient &inner_p, IssuerRuntime &issuer_p, std::unique_lock<std::mutex> &lock_p,
+	                       std::chrono::milliseconds wait_p)
+	    : inner(inner_p), issuer(issuer_p), lock(lock_p), wait(wait_p) {
+	}
+	std::optional<Response> Get(std::string_view url) override {
+		if (!issuer.fetch_cv.wait_for(lock, wait, [&] { return !issuer.fetching; })) {
+			return std::nullopt;
+		}
+		issuer.fetching = true;
+		lock.unlock();
+		std::optional<Response> response;
+		try {
+			QUACK_OAUTH_PAUSE("jwks.fetch");
+			response = inner.Get(url);
+		} catch (...) {
+			response = std::nullopt;
+		}
+		lock.lock();
+		issuer.fetching = false;
+		issuer.fetch_cv.notify_all();
+		return response;
+	}
+
+private:
+	quack_oauth::IHttpClient &inner;
+	IssuerRuntime &issuer;
+	std::unique_lock<std::mutex> &lock;
+	std::chrono::milliseconds wait;
+};
+
 quack_oauth::VerifyResult VerifyWithIssuer(QuackOauthServerState &state, IssuerRuntime &issuer, const string &token,
-                                           int64_t now_s) {
+                                           const string &kid, int64_t now_s) {
 	quack_oauth::VerifyOptions opts;
 	opts.expected_issuer = issuer.config.issuer;
 	opts.expected_audience = issuer.config.audience;
 	opts.clock_skew_s = state.config.clock_skew_s;
 	opts.now_s = now_s;
 	opts.allowed_algorithms = AllowedAlgorithms();
-	// The issuer lock is held across a JWKS fetch on purpose: concurrent first connects then wait for
-	// the one fetch and use its keys, instead of hitting the cache's refresh throttle (GW-A015).
+	const auto wait = std::chrono::milliseconds(std::max<int64_t>(0, state.config.jwks_wait_ms));
 	DuckdbHttpClient base_http;
-	std::lock_guard<std::mutex> guard(issuer.mu);
 	quack_oauth::RetryingHttpClient http(base_http, 1, std::chrono::milliseconds(500));
-	quack_oauth::ValidateContext vctx {http, issuer.jwks, issuer.config.jwks_uri};
+	std::unique_lock<std::mutex> lock(issuer.mu);
+	// A key the cache lacks may be on its way: wait for a running fetch instead of starting one the
+	// refresh throttle would refuse. A cached key needs no wait.
+	if (issuer.fetching &&
+	    issuer.jwks.Lookup(kid, now_s, issuer.config.jwks_uri).status != quack_oauth::JwksLookupStatus::Hit) {
+		if (!issuer.fetch_cv.wait_for(lock, wait, [&] { return !issuer.fetching; })) {
+			return quack_oauth::VerifyResult::JwksFetchFailed;
+		}
+	}
+	SingleFlightJwksClient single_flight(http, issuer, lock, wait);
+	quack_oauth::ValidateContext vctx {single_flight, issuer.jwks, issuer.config.jwks_uri};
 	return quack_oauth::ValidateToken(token, opts, vctx);
 }
 
-// I2. Returns normally only after a successful bind; every other path throws a coded error.
+// I2. Verify first, then admit in one registry step (F6): an unverified token never holds a slot.
+// Returns normally only after a successful admission; every other path throws a coded error.
 void Authenticate(QuackOauthServerState &state, const string &connection_id, const string &auth,
                   const string &server_token) {
 	if (!ConstantTimeEquals(server_token, state.server_token)) {
@@ -310,68 +367,71 @@ void Authenticate(QuackOauthServerState &state, const string &connection_id, con
 		DenyAuthn(state, GwError::A001, string(), connection_id);
 	}
 	auto parsed = quack_oauth::ParseJwt(bearer);
-	if (!parsed || parsed->subject.empty() || parsed->issuer.empty()) {
+	auto refuse = [&](GwError error, const string &principal, const string &detail) {
 		quack_oauth::SecureScrub(bearer);
-		DenyAuthn(state, GwError::A002, string(), connection_id, "malformed token");
+		DenyAuthn(state, error, principal, connection_id, detail);
+	};
+	if (!parsed || parsed->subject.empty() || parsed->issuer.empty()) {
+		refuse(GwError::A002, string(), "malformed token");
 	}
 	if (!quack_oauth::IsAlgorithmAllowed(parsed->alg, AllowedAlgorithms())) {
-		quack_oauth::SecureScrub(bearer);
-		DenyAuthn(state, GwError::A002, string(), connection_id, "algorithm not allowed");
+		refuse(GwError::A002, string(), "algorithm not allowed");
 	}
 	auto issuer = FindIssuer(state, parsed->issuer);
 	if (!issuer) {
-		quack_oauth::SecureScrub(bearer);
-		DenyAuthn(state, GwError::A002, string(), connection_id, "issuer not trusted");
+		refuse(GwError::A002, string(), "issuer not trusted");
 	}
 	if (parsed->exp == 0) {
-		quack_oauth::SecureScrub(bearer);
-		DenyAuthn(state, GwError::A002, string(), connection_id, "token has no exp");
+		refuse(GwError::A002, string(), "token has no exp");
 	}
+	if (parsed->iat == 0) {
+		refuse(GwError::A002, string(), "token has no iat");
+	}
+	auto now_s = QuackOauthNowS();
+	auto outcome = VerifyWithIssuer(state, *issuer, bearer, parsed->kid, now_s);
+	quack_oauth::SecureScrub(bearer);
+	if (outcome != quack_oauth::VerifyResult::Ok) {
+		// the claims are unverified: never put them into the audit
+		DenyAuthn(state, MapVerifyResult(outcome), string(), connection_id);
+	}
+	// From here the claims are verified.
 	const string principal = parsed->issuer + "#" + parsed->subject;
-
-	QUACK_OAUTH_PAUSE("authn.before_reserve");
-	auto reserved = state.registry.Reserve(connection_id, principal, QuackOauthNowMs());
-	if (reserved != quack_oauth::ReserveStatus::Ok) {
-		quack_oauth::SecureScrub(bearer);
-		if (reserved == quack_oauth::ReserveStatus::Duplicate) {
-			DenyAuthn(state, GwError::A012, principal, connection_id, "connection id already registered");
-		}
-		DenyAuthn(state, GwError::A009, principal, connection_id,
-		          reserved == quack_oauth::ReserveStatus::GlobalCap ? "max_sessions" : "max_sessions_per_principal");
+	if (parsed->exp - parsed->iat > state.config.max_token_lifetime_s) {
+		DenyAuthn(state, GwError::A002, principal, connection_id, "token lifetime exceeds max_token_lifetime_s");
 	}
-	QUACK_OAUTH_PAUSE("authn.after_reserve");
-	try {
-		const auto now_s = QuackOauthNowS();
-		auto outcome = VerifyWithIssuer(state, *issuer, bearer, now_s);
-		quack_oauth::SecureScrub(bearer);
-		if (outcome != quack_oauth::VerifyResult::Ok) {
-			DenyAuthn(state, MapVerifyResult(outcome), principal, connection_id);
-		}
-		if (parsed->exp <= now_s) {
-			// exp is enforced without skew, so a session never starts already expired
-			DenyAuthn(state, GwError::A003, principal, connection_id);
-		}
-		auto revoked_at = state.registry.RevokedAt(principal);
-		if (revoked_at != 0 && parsed->iat <= revoked_at) {
-			DenyAuthn(state, GwError::A008, principal, connection_id, "token issued before a revocation");
-		}
-		quack_oauth::SessionEntry verified;
-		verified.principal = principal;
-		verified.issuer = parsed->issuer;
-		verified.subject = parsed->subject;
-		verified.exp_s = parsed->exp;
-		verified.roles = parsed->roles;
-		for (auto &scope : parsed->scp) {
-			verified.roles.push_back(scope);
-		}
-		if (state.registry.Bind(connection_id, verified, QuackOauthNowMs()) != quack_oauth::BindStatus::Ok) {
-			DenyAuthn(state, GwError::A012, principal, connection_id, "reservation was reaped before the bind");
-		}
-	} catch (...) {
-		quack_oauth::SecureScrub(bearer);
-		// only a reservation that never got bound is ours to drop
-		state.registry.RemoveIfPending(connection_id);
-		throw;
+	if (parsed->iat > now_s + std::min<int64_t>(state.config.clock_skew_s, 60)) {
+		DenyAuthn(state, GwError::A014, principal, connection_id, "token issued in the future");
+	}
+	if (state.config.min_iat_s > 0 && parsed->iat < state.config.min_iat_s) {
+		DenyAuthn(state, GwError::A003, principal, connection_id, "token issued before the gateway started");
+	}
+	quack_oauth::SessionEntry verified;
+	verified.principal = principal;
+	verified.issuer = parsed->issuer;
+	verified.subject = parsed->subject;
+	verified.iat_s = parsed->iat;
+	verified.exp_s = parsed->exp;
+	verified.roles = parsed->roles;
+	for (auto &scope : parsed->scp) {
+		verified.roles.push_back(scope);
+	}
+	QUACK_OAUTH_PAUSE("authn.before_admit");
+	// exp is re-checked here without skew, so a session never starts already expired
+	switch (state.registry.ReserveAndBind(connection_id, verified, QuackOauthNowS(), QuackOauthNowMs())) {
+	case quack_oauth::AdmitStatus::Ok:
+		break;
+	case quack_oauth::AdmitStatus::Revoked:
+		DenyAuthn(state, GwError::A008, principal, connection_id, "token issued before a revocation");
+	case quack_oauth::AdmitStatus::Expired:
+		DenyAuthn(state, GwError::A003, principal, connection_id);
+	case quack_oauth::AdmitStatus::Duplicate:
+		DenyAuthn(state, GwError::A012, principal, connection_id, "connection id already registered");
+	case quack_oauth::AdmitStatus::GlobalCap:
+		DenyAuthn(state, GwError::A009, principal, connection_id, "max_sessions");
+	case quack_oauth::AdmitStatus::PrincipalCap:
+		DenyAuthn(state, GwError::A009, principal, connection_id, "max_sessions_per_principal");
+	case quack_oauth::AdmitStatus::RevocationsFull:
+		DenyAuthn(state, GwError::A009, principal, connection_id, "revocation list full");
 	}
 	QUACK_OAUTH_PAUSE("authn.after_bind");
 	QuackOauthAuditRecord ok;
@@ -419,6 +479,15 @@ shared_ptr<QuackOauthServerState> RequireCallbackContext(ClientContext &context,
 void ServerAuthenticateFun(DataChunk &args, ExpressionState &expr_state, Vector &result) {
 	auto &context = expr_state.GetContext();
 	auto state = RequireCallbackContext(context, "authentication");
+	// I1 (F11): this statement carries the client's token and the server token as parameters, which a
+	// profiler would print as constants. The host switches profiling off on every connection; if
+	// anything switched it back on (a callback registered later), refuse before reading the arguments.
+	auto &client_config = ClientConfig::GetConfig(context);
+	if (client_config.enable_profiler) {
+		client_config.enable_profiler = false;
+		AuditDenied(*state, "security", GwError::A020, string(), string(), "profiling was on for quack's authn");
+		Deny(GwError::A020, "profiling is on for quack's authentication connection");
+	}
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto id = args.GetValue(0, row);
 		auto auth = args.GetValue(1, row);

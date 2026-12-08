@@ -4,16 +4,8 @@
 
 namespace quack_oauth {
 
-namespace {
-// Revocations older than this are dropped: no token the gateway accepts lives that long.
-constexpr int64_t kRevocationMemoryS = 24 * 3600;
-constexpr std::size_t kMaxRevocations = 4096;
-} // namespace
-
 const char *SessionStateName(SessionState s) {
 	switch (s) {
-	case SessionState::Pending:
-		return "PENDING";
 	case SessionState::Bound:
 		return "BOUND";
 	case SessionState::Terminating:
@@ -53,54 +45,57 @@ std::size_t SessionRegistry::CountPrincipalLocked(const std::string &principal) 
 	return n;
 }
 
-ReserveStatus SessionRegistry::Reserve(const std::string &id, const std::string &principal, int64_t now_ms) {
-	std::lock_guard<std::mutex> guard(mu_);
-	if (entries_.count(id) != 0) {
-		return ReserveStatus::Duplicate;
+void SessionRegistry::PruneRevocationsLocked(int64_t now_s) {
+	// A token issued at or before a revocation has exp <= iat + horizon <= revoked_at + horizon, so it
+	// has expired once the horizon has passed: forgetting the revocation then is safe.
+	for (auto it = revoked_at_.begin(); it != revoked_at_.end();) {
+		if (now_s - it->second > limits_.revocation_horizon_s) {
+			it = revoked_at_.erase(it);
+		} else {
+			++it;
+		}
 	}
-	if (entries_.size() >= limits_.max_sessions) {
-		return ReserveStatus::GlobalCap;
-	}
-	if (CountPrincipalLocked(principal) >= limits_.max_per_principal) {
-		return ReserveStatus::PrincipalCap;
-	}
-	SessionEntry entry;
-	entry.principal = principal;
-	entry.created_ms = now_ms;
-	entry.state = SessionState::Pending;
-	entries_.emplace(id, std::move(entry));
-	return ReserveStatus::Ok;
 }
 
-BindStatus SessionRegistry::Bind(const std::string &id, const SessionEntry &verified, int64_t now_ms) {
+AdmitStatus SessionRegistry::ReserveAndBind(const std::string &id, const SessionEntry &verified, int64_t now_s,
+                                            int64_t now_ms) {
 	std::lock_guard<std::mutex> guard(mu_);
-	auto it = entries_.find(id);
-	if (it == entries_.end() || it->second.state != SessionState::Pending ||
-	    it->second.principal != verified.principal) {
-		return BindStatus::Missing;
+	if (revoked_at_.size() > limits_.max_revocations) {
+		PruneRevocationsLocked(now_s);
+		if (revoked_at_.size() > limits_.max_revocations) {
+			return AdmitStatus::RevocationsFull;
+		}
 	}
-	auto &entry = it->second;
-	entry.issuer = verified.issuer;
-	entry.subject = verified.subject;
-	entry.roles = verified.roles;
-	entry.exp_s = verified.exp_s;
+	auto revoked = revoked_at_.find(verified.principal);
+	if (revoked != revoked_at_.end() && verified.iat_s <= revoked->second) {
+		return AdmitStatus::Revoked;
+	}
+	if (verified.exp_s <= now_s) {
+		return AdmitStatus::Expired;
+	}
+	if (entries_.count(id) != 0) {
+		return AdmitStatus::Duplicate;
+	}
+	if (entries_.size() >= limits_.max_sessions) {
+		return AdmitStatus::GlobalCap;
+	}
+	if (CountPrincipalLocked(verified.principal) >= limits_.max_per_principal) {
+		return AdmitStatus::PrincipalCap;
+	}
+	SessionEntry entry = verified;
+	entry.created_ms = now_ms;
 	entry.bound_ms = now_ms;
 	entry.last_activity_ms = now_ms;
 	entry.state = SessionState::Bound;
-	return BindStatus::Ok;
+	entry.reason = TerminateReason::None;
+	entry.in_flight = 0;
+	entries_.emplace(id, std::move(entry));
+	return AdmitStatus::Ok;
 }
 
 void SessionRegistry::Remove(const std::string &id) {
 	std::lock_guard<std::mutex> guard(mu_);
 	entries_.erase(id);
-}
-
-void SessionRegistry::RemoveIfPending(const std::string &id) {
-	std::lock_guard<std::mutex> guard(mu_);
-	auto it = entries_.find(id);
-	if (it != entries_.end() && it->second.state == SessionState::Pending) {
-		entries_.erase(it);
-	}
 }
 
 LookupStatus SessionRegistry::Touch(const std::string &id, int64_t now_s, int64_t now_ms, SessionEntry *out) {
@@ -110,9 +105,6 @@ LookupStatus SessionRegistry::Touch(const std::string &id, int64_t now_s, int64_
 		return LookupStatus::Missing;
 	}
 	auto &entry = it->second;
-	if (entry.state == SessionState::Pending) {
-		return LookupStatus::NotBound;
-	}
 	if (entry.state == SessionState::Terminating) {
 		return LookupStatus::Terminating;
 	}
@@ -135,9 +127,6 @@ LookupStatus SessionRegistry::Enter(const std::string &id, int64_t now_s, Sessio
 		return LookupStatus::Missing;
 	}
 	auto &entry = it->second;
-	if (entry.state == SessionState::Pending) {
-		return LookupStatus::NotBound;
-	}
 	if (entry.state == SessionState::Terminating) {
 		return LookupStatus::Terminating;
 	}
@@ -172,20 +161,9 @@ std::vector<std::string> SessionRegistry::Revoke(const std::string &principal, i
 		kv.second.reason = TerminateReason::Revoked;
 		ids.push_back(kv.first);
 	}
-	// Forget stale revocations first, so the map stays bounded.
-	for (auto it = revoked_at_.begin(); it != revoked_at_.end();) {
-		if (now_s - it->second > kRevocationMemoryS) {
-			it = revoked_at_.erase(it);
-		} else {
-			++it;
-		}
-	}
-	if (revoked_at_.size() >= kMaxRevocations && revoked_at_.count(principal) == 0) {
-		auto oldest = std::min_element(revoked_at_.begin(), revoked_at_.end(),
-		                               [](const auto &a, const auto &b) { return a.second < b.second; });
-		revoked_at_.erase(oldest);
-	}
-	revoked_at_[principal] = now_s;
+	PruneRevocationsLocked(now_s);
+	auto &at = revoked_at_[principal];
+	at = std::max(at, now_s);
 	return ids;
 }
 
@@ -202,14 +180,7 @@ SweepPlan SessionRegistry::Plan(const SweepInput &in) {
 		auto &id = it->first;
 		auto &entry = it->second;
 		const bool live = in.live_ids.count(id) != 0;
-		if (entry.state == SessionState::Pending) {
-			// authn is still running; a reservation older than one interval is abandoned
-			if (in.now_ms - entry.created_ms > in.interval_ms) {
-				plan.reaped.emplace_back(id, entry);
-				it = entries_.erase(it);
-				continue;
-			}
-		} else if (entry.state == SessionState::Bound) {
+		if (entry.state == SessionState::Bound) {
 			if (!live) {
 				// authn binds before quack inserts the session, so a fresh BOUND entry may not be live yet
 				if (in.now_ms - entry.bound_ms > in.interval_ms) {
