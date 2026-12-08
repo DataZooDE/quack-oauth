@@ -395,6 +395,10 @@ Connection &QuackOauthHost::HostConnection() {
 	return *host_connection;
 }
 
+void QuackOauthHost::RegisterAuthorizationHook(QuackOauthAuthorizationHook hook) {
+	::duckdb::RegisterAuthorizationHook(*state, std::move(hook));
+}
+
 QuackOauthServerState &QuackOauthHost::State() {
 	return *state;
 }

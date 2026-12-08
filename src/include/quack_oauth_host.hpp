@@ -84,6 +84,8 @@ public:
 	// Returns whether quack still had the server. Nothing else may call quack's StopServer (and
 	// quack_stop is denied to every session by I4).
 	bool StopQuackServer(const string &reason);
+	// B7: adds a host authorization hook (see server_callback.hpp). Safe while serving.
+	void RegisterAuthorizationHook(QuackOauthAuthorizationHook hook);
 	// The gateway's own connection, marked as gw_host_context (I4).
 	Connection &HostConnection();
 	QuackOauthServerState &State();

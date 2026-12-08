@@ -120,7 +120,20 @@ public:
 	vector<unique_ptr<IssuerRuntime>> issuers;
 	std::mutex wake_mu;
 	std::function<void()> wakeup;
+	// B7 host hooks, copy-on-write: Authorize takes a snapshot.
+	std::mutex hooks_mu;
+	shared_ptr<const vector<QuackOauthAuthorizationHook>> hooks = make_shared_ptr<vector<QuackOauthAuthorizationHook>>();
 };
+
+void RegisterAuthorizationHook(QuackOauthServerState &state, QuackOauthAuthorizationHook hook) {
+	if (!hook) {
+		throw InvalidInputException("quack_oauth: an authorization hook must be callable");
+	}
+	std::lock_guard<std::mutex> guard(state.hooks_mu);
+	auto next = make_shared_ptr<vector<QuackOauthAuthorizationHook>>(*state.hooks);
+	next->push_back(std::move(hook));
+	state.hooks = std::move(next);
+}
 
 int64_t QuackOauthNowMs() {
 	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())

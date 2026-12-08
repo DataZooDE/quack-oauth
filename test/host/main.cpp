@@ -164,6 +164,10 @@ struct Args {
 	int64_t max_token_lifetime_s = -1;
 	int64_t max_revocations = -1;
 	int64_t clock_skew_s = -1;
+	// B7 host hooks, in this order: "pack.tool=N" adds LIMIT N; "text=A0nn" denies any statement whose
+	// SQL contains text; "pack.tool=<sql>" rewrites to sql; "pack.tool" throws.
+	vector<std::pair<string, string>> hook_limit, hook_deny, hook_rewrite;
+	vector<string> hook_throw;
 	// G4 stand-in: "pack.tool" -> roles allowed to call it (empty: registered, nobody but admins).
 	std::map<string, std::set<string>> tools;
 };
@@ -196,6 +200,13 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 			args.idle_timeout_s = std::stoll(next());
 		} else if (a == "--sweep-ms") {
 			args.sweep_ms = std::stoll(next());
+		} else if (a == "--hook-limit" || a == "--hook-deny" || a == "--hook-rewrite") {
+			auto spec = next();
+			auto eq = spec.find('=');
+			auto &list = a == "--hook-limit" ? args.hook_limit : a == "--hook-deny" ? args.hook_deny : args.hook_rewrite;
+			list.emplace_back(spec.substr(0, eq), eq == string::npos ? string() : spec.substr(eq + 1));
+		} else if (a == "--hook-throw") {
+			args.hook_throw.push_back(next());
 		} else if (a == "--tool") {
 			// pack.tool=role1,role2
 			auto spec = next();
@@ -389,6 +400,49 @@ int main(int argc, char **argv) {
 		std::cerr << "START FAILED " << error.RawMessage() << "\n";
 		Reply("FAILED " + Json(error.RawMessage()));
 		return 3;
+	}
+	{
+		// B7: the gateway's kind of hook, as a test stand-in.
+		auto tool_of = [](const QuackOauthAuthzContext &ctx) {
+			return ctx.pack.empty() ? string() : ctx.pack + "." + ctx.tool;
+		};
+		for (auto &kv : args.hook_limit) {
+			host->RegisterAuthorizationHook([kv, tool_of](const QuackOauthAuthzContext &ctx) {
+				if (tool_of(ctx) != kv.first || ctx.sql.find("LIMIT") != string::npos) {
+					return QuackOauthAuthzDecision::Allow();
+				}
+				return QuackOauthAuthzDecision::Rewrite(ctx.sql + " LIMIT " + kv.second);
+			});
+		}
+		for (auto &kv : args.hook_deny) {
+			auto error = quack_oauth::GwError::A005;
+			for (int i = 0; i <= static_cast<int>(quack_oauth::GwError::A020); i++) {
+				auto e = static_cast<quack_oauth::GwError>(i);
+				if (string(quack_oauth::GwErrorId(e)) == "GW-" + kv.second) {
+					error = e;
+				}
+			}
+			host->RegisterAuthorizationHook([kv, error](const QuackOauthAuthzContext &ctx) {
+				if (ctx.sql.find(kv.first) == string::npos) {
+					return QuackOauthAuthzDecision::Allow();
+				}
+				return QuackOauthAuthzDecision::Deny(error, string(), "host hook: " + kv.first);
+			});
+		}
+		for (auto &kv : args.hook_rewrite) {
+			host->RegisterAuthorizationHook([kv, tool_of](const QuackOauthAuthzContext &ctx) {
+				return tool_of(ctx) == kv.first ? QuackOauthAuthzDecision::Rewrite(kv.second)
+				                                : QuackOauthAuthzDecision::Allow();
+			});
+		}
+		for (auto &name : args.hook_throw) {
+			host->RegisterAuthorizationHook([name, tool_of](const QuackOauthAuthzContext &ctx) {
+				if (tool_of(ctx) == name) {
+					throw std::runtime_error("host hook failed");
+				}
+				return QuackOauthAuthzDecision::Allow();
+			});
+		}
 	}
 	if (!args.all_logging.empty()) {
 		// Proves the profiling hook works: the host's own connection profiles (C++ bypass of the lock).
