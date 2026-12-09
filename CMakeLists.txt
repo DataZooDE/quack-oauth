@@ -183,8 +183,8 @@ if(QUACK_OAUTH_HOST_QUACK_DIR AND QUACK_OAUTH_SERVER_CALLBACK)
   target_sources(${EXTENSION_NAME} PRIVATE src/host/quack_oauth_host.cpp)
   target_include_directories(${EXTENSION_NAME} PRIVATE
     ${QUACK_OAUTH_HOST_QUACK_DIR}/src/include
-    ${CMAKE_SOURCE_DIR}/third_party/httplib
-    ${CMAKE_SOURCE_DIR}/third_party/mbedtls/include)
+    ${QUACK_OAUTH_DUCKDB_DIR}/third_party/httplib
+    ${QUACK_OAUTH_DUCKDB_DIR}/third_party/mbedtls/include)
   target_compile_definitions(${EXTENSION_NAME} PRIVATE
     CPPHTTPLIB_OPENSSL_SUPPORT QUACK_OAUTH_HOST_QUACK_COMMIT="${QUACK_OAUTH_HOST_QUACK_COMMIT}")
 endif()

@@ -1,6 +1,8 @@
 // quack_oauth_test_host: the production C++ startup path of server-callback mode, as the gateway
-// runs it (IDENTITY-CONTRACT §5 setup). DuckDB v2.0.1 + quack 3bc63c0 + quack_oauth, statically
-// linked; quack is started with CreateServer (never quack_serve) through QuackOauthHost::Start.
+// runs it (IDENTITY-CONTRACT §5 setup, §8). DuckDB v2.0.1 + quack_oauth, statically linked; quack is
+// NOT linked: like erpl-gateway (P27) the host LOADs DuckDB's signed v2.0.1 release file, checked
+// against its SHA-256 pin (--quack-extension, else $QUACK_OAUTH_QUACK_EXTENSION), then starts
+// serving through QuackOauthHost::Start.
 //
 // Test-only. Driven by the pytest suite in test/server_callback over stdin/stdout:
 //   stdout line 1: "LISTEN <uri>" once serving; then one reply line per command.
@@ -33,7 +35,7 @@
 
 #include "mbedtls_wrapper.hpp"
 #include "quack_oauth_host.hpp"
-#include "quack_storage.hpp"
+#include "quack_release.hpp"
 #include "test_hooks.hpp"
 
 using namespace duckdb;
@@ -150,6 +152,8 @@ private:
 
 struct Args {
 	string listen = "quack:localhost:0";
+	string quack_extension = quack_oauth_test::DefaultQuackPath();
+	bool no_quack = false; // start the host without LOADing quack (it must refuse)
 	vector<QuackOauthIssuer> issuers;
 	idx_t max_sessions = 256;
 	idx_t max_per_principal = 8;
@@ -186,6 +190,10 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 		};
 		if (a == "--listen") {
 			args.listen = next();
+		} else if (a == "--quack-extension") {
+			args.quack_extension = next();
+		} else if (a == "--no-quack") {
+			args.no_quack = true;
 		} else if (a == "--issuer") {
 			// issuer|audience|jwks_uri
 			auto spec = next();
@@ -261,10 +269,11 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 int Version() {
 	DuckDB db(nullptr);
 	Connection con(db);
+	quack_oauth_test::LoadPinnedQuack(con, quack_oauth_test::DefaultQuackPath());
 	std::cout << "quack_oauth_test_host DuckDB " << DuckDB::LibraryVersion() << " quack "
 	          << QuackOauthHost::QuackCommit() << "\n";
-	std::cout << QueryToJson(con, "SELECT extension_name, extension_version FROM duckdb_extensions() WHERE loaded "
-	                              "ORDER BY 1")
+	std::cout << QueryToJson(con, "SELECT extension_name, extension_version, install_mode FROM duckdb_extensions() "
+	                              "WHERE loaded ORDER BY 1")
 	          << "\n";
 	return 0;
 }
@@ -303,6 +312,17 @@ int main(int argc, char **argv) {
 		    make_shared_ptr<duckdb_mbedtls::MbedTlsWrapper::AESStateMBEDTLSFactory>();
 	}
 	RegisterTestFunctions(*db.instance);
+	if (!args.no_quack) {
+		// P27: quack is a LOADed, pinned, signed release file (I9 in the gateway).
+		try {
+			Connection loader(db);
+			quack_oauth_test::LoadPinnedQuack(loader, args.quack_extension);
+		} catch (std::exception &ex) {
+			std::cerr << "quack: " << ex.what() << "\n";
+			Reply("FAILED " + Json(ex.what()));
+			return 2;
+		}
+	}
 
 	if (!args.all_logging.empty()) {
 		// I1 test: every log type at trace level, and profiling on every connection, before the server
@@ -549,12 +569,14 @@ int main(int argc, char **argv) {
 				Reply(string("OK ") + (stopped ? "stopped" : "absent"));
 			} else if (cmd == "replace-server") {
 				// Simulates a quack_stop + quack_serve at the same URI behind the host's back (F3): a new
-				// QuackServer instance, the old pointer freed.
-				auto &info = QuackStorageExtensionInfo::GetState(*db.instance);
-				auto &context = *host->HostConnection().context;
-				info.StopServer(context, QuackUri(host->ListenUri(), false));
-				info.CreateServer(context, QuackUri(host->ListenUri(), false), "replacement-server-token-0000");
-				Reply("OK");
+				// quack server instance, through quack's own SQL (the host links no quack symbol).
+				auto &con = host->HostConnection();
+				auto stop = con.Query("SELECT * FROM quack_stop('" + host->ListenUri() + "')");
+				auto serve = con.Query("SELECT * FROM quack_serve('" + host->ListenUri() +
+				                       "', token = 'replacement-server-token-0000', disable_ssl = true)");
+				Reply(stop->HasError() || serve->HasError() ? "ERR " + Json(stop->HasError() ? stop->GetError()
+				                                                                         : serve->GetError())
+				                                            : "OK");
 			} else if (cmd == "drift") {
 				// Simulates a callback setting changed behind the lock (C++ bypass).
 				DBConfig::GetConfig(*db.instance)

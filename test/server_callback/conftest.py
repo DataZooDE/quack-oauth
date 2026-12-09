@@ -3,13 +3,16 @@
 - `keycloak`: the real Keycloak from test/integration/keycloak (docker compose), or the one at
   $KEYCLOAK_URL if set. Tokens come from real ROPC grants.
 - `host`: a factory for quack_oauth_test_host processes: the production C++ startup path
-  (QuackOauthHost::Start -> CreateServer), never quack_serve.
+  (QuackOauthHost::Start). quack is not linked into the host: it LOADs DuckDB's signed v2.0.1 release
+  file, pinned by SHA-256 (IDENTITY-CONTRACT §8, P27), from $QUACK_OAUTH_QUACK_EXTENSION or
+  build/quack_release/<platform>/ (scripts/fetch_quack_release.py).
 - `client`: a factory for separate client processes running stock DuckDB 2.0.1 + stock quack.
 """
 
 import base64
 import json
 import os
+import platform
 import queue
 import signal
 import subprocess
@@ -25,6 +28,21 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 COMPOSE = ROOT / "test" / "integration" / "keycloak" / "docker-compose.yml"
 HOST_BIN = Path(os.environ.get("QUACK_OAUTH_TEST_HOST", ROOT / "build" / "test_host" / "quack_oauth_test_host"))
+WINDOWS = sys.platform.startswith("win")
+
+
+def duckdb_platform():
+    arch = "arm64" if platform.machine().lower() in ("aarch64", "arm64") else "amd64"
+    if WINDOWS:
+        return f"windows_{arch}"
+    return f"{'osx' if sys.platform == 'darwin' else 'linux'}_{arch}"
+
+
+# quack as the gateway runs it: the pinned release file, LOADed (P27). Exported, so `--version` and
+# every host process see the same file.
+QUACK_EXTENSION = Path(os.environ.get(
+    "QUACK_OAUTH_QUACK_EXTENSION", ROOT / "build" / "quack_release" / duckdb_platform() / "quack.duckdb_extension"))
+os.environ["QUACK_OAUTH_QUACK_EXTENSION"] = str(QUACK_EXTENSION)
 AGENT = Path(__file__).resolve().parent / "client_agent.py"
 REALM = "quack-test"
 AUDIENCE = "erpl-gateway"
@@ -97,9 +115,6 @@ def keycloak():
         subprocess.run(["docker", "compose", "-p", "quack-oauth-sc", "-f", str(COMPOSE), "down", "-v"], check=False)
 
 
-SENTINEL = "quack-oauth-instance-sentinel"
-
-
 class Host:
     """One quack_oauth_test_host process. Commands go over stdin, one reply line each."""
 
@@ -163,9 +178,8 @@ class Host:
         return json.loads(self.ok("sessions"))
 
     def live_quack_sessions(self):
-        # the host's instance sentinel (F3) is a quack connection of its own, never a client session
-        return int(self.query("SELECT count(*) FROM quack_active_connections() "
-                              f"WHERE client_id_hash IS DISTINCT FROM '{SENTINEL}'")[0][0])
+        # quack's own listing minus the host's instance sentinel (F3), which is no client session
+        return int(self.ok("live"))
 
     def audit(self):
         if not self.audit_path.exists():
@@ -248,6 +262,8 @@ class Client:
         return self.send({"op": "query", "sql": sql})
 
     def pause(self):
+        if WINDOWS:
+            pytest.skip("SIGSTOP is POSIX-only")
         os.kill(self.proc.pid, signal.SIGSTOP)
 
     def resume(self):
@@ -255,7 +271,8 @@ class Client:
 
     def kill(self):
         if self.proc.poll() is None:
-            os.kill(self.proc.pid, signal.SIGCONT)
+            if not WINDOWS:
+                os.kill(self.proc.pid, signal.SIGCONT)
             self.proc.kill()
             self.proc.wait()
 

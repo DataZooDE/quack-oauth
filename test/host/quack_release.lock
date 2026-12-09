@@ -1,0 +1,7 @@
+# quack as erpl-gateway runs it (owner decision P27): DuckDB's signed v2.0.1 release file, LOADed,
+# never linked. Build 3bc63c01f8 (the commit IDENTITY-CONTRACT pins). The SHA-256 is of the
+# decompressed .duckdb_extension; test/host/CMakeLists.txt compiles it into the test host, which
+# refuses any other file, and scripts/fetch_quack_release.py checks it before writing the file.
+# platform      url                                                                              sha256
+linux_amd64     https://extensions.duckdb.org/v2.0.1/linux_amd64/quack.duckdb_extension.gz      3b6d81cbde2e5296ad389fed6a880fad5e331a3f6c6237a7c4c9fe5c91d91a5d
+windows_amd64   https://extensions.duckdb.org/v2.0.1/windows_amd64/quack.duckdb_extension.gz    35478312710537d38df3294978eed283dd7411072743aa2339615765e132b379

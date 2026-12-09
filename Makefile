@@ -102,17 +102,22 @@ ci_config_test:
 	@./scripts/test_wasm_guards.sh
 
 # ---------------------------------------------------------------------------
-# Server-callback mode (erpl-gateway, IDENTITY-CONTRACT): a test host that
-# links DuckDB v2.0.1 + quack 3bc63c0 + quack_oauth statically and starts quack
-# with CreateServer, then the E2E suite against a real Keycloak with stock
-# DuckDB 2.0.1 clients. QUACK_SOURCE_DIR may point at a local duckdb-quack
-# checkout at the pinned commit; empty means fetch it.
+# Server-callback mode (erpl-gateway, IDENTITY-CONTRACT §5, §8): a test host that
+# links DuckDB v2.0.1 + quack_oauth statically and LOADs quack from DuckDB's
+# signed v2.0.1 release file (pinned by SHA-256 in test/host/quack_release.lock,
+# never linked, as erpl-gateway runs it, P27), then the E2E suite against a real
+# Keycloak with stock DuckDB 2.0.1 clients. QUACK_SOURCE_DIR may point at a local
+# duckdb-quack checkout at the pinned commit (headers only); empty means fetch it.
 # ---------------------------------------------------------------------------
 QUACK_SOURCE_DIR ?=
 TEST_HOST_JOBS ?= 6
 
+.PHONY: quack_release
+quack_release:
+	uv run --no-project python scripts/fetch_quack_release.py
+
 .PHONY: test_host
-test_host:
+test_host: quack_release
 	cmake -G Ninja -S test/host -B build/test_host -DCMAKE_BUILD_TYPE=$(or $(TEST_HOST_BUILD_TYPE),Release) \
 		-DCMAKE_TOOLCHAIN_FILE=$(VCPKG_TOOLCHAIN_PATH) -DVCPKG_MANIFEST_DIR=$(PROJ_DIR) \
 		$(if $(QUACK_SOURCE_DIR),-DQUACK_SOURCE_DIR=$(QUACK_SOURCE_DIR),) $(TEST_HOST_CMAKE_FLAGS)
@@ -120,5 +125,6 @@ test_host:
 
 .PHONY: server_callback_test
 server_callback_test: test_host
-	./build/test_host/quack_oauth_guard_conformance
+	QUACK_OAUTH_QUACK_EXTENSION=$(or $(QUACK_OAUTH_QUACK_EXTENSION),$(PROJ_DIR)build/quack_release/linux_amd64/quack.duckdb_extension) \
+		./build/test_host/quack_oauth_guard_conformance
 	cd test/server_callback && uv run --frozen pytest $(PYTEST_ARGS)
