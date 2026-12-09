@@ -97,6 +97,9 @@ def keycloak():
         subprocess.run(["docker", "compose", "-p", "quack-oauth-sc", "-f", str(COMPOSE), "down", "-v"], check=False)
 
 
+SENTINEL = "quack-oauth-instance-sentinel"
+
+
 class Host:
     """One quack_oauth_test_host process. Commands go over stdin, one reply line each."""
 
@@ -107,6 +110,10 @@ class Host:
         if keycloak is not None:
             cmd += ["--issuer", keycloak.issuer_arg()]
         cmd += list(args)
+        if "--clock-skew-s" not in args:
+            # Keycloak shares this machine's clock. With the default 60 s skew every token issued in the
+            # first minute after start would count as issued before it (F4); tests opt in explicitly.
+            cmd += ["--clock-skew-s", "0"]
         self.stdout_lines = []
         self.proc = subprocess.Popen(
             cmd,
@@ -156,7 +163,9 @@ class Host:
         return json.loads(self.ok("sessions"))
 
     def live_quack_sessions(self):
-        return int(self.query("SELECT count(*) FROM quack_active_connections()")[0][0])
+        # the host's instance sentinel (F3) is a quack connection of its own, never a client session
+        return int(self.query("SELECT count(*) FROM quack_active_connections() "
+                              f"WHERE client_id_hash IS DISTINCT FROM '{SENTINEL}'")[0][0])
 
     def audit(self):
         if not self.audit_path.exists():

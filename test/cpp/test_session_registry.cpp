@@ -134,6 +134,49 @@ TEST_CASE("revocations are kept for the whole token-lifetime horizon, not a fixe
 	CHECK(reg.RevokedAt("p") == 0);
 }
 
+TEST_CASE("clock skew widens a revocation: a token from an IdP clock running ahead is refused (F4)", "[registry]") {
+	RegistryLimits limits;
+	limits.clock_skew_s = 30;
+	SessionRegistry reg(limits);
+	reg.Revoke("p", 1000);
+	// issued before the revoke by an IdP 30 s ahead: iat 1030 on our clock
+	CHECK(reg.ReserveAndBind("ahead", Verified("p", 5000, 1030), 1001, 0) == AdmitStatus::Revoked);
+	CHECK(reg.ReserveAndBind("after", Verified("p", 5000, 1031), 1031, 0) == AdmitStatus::Ok);
+}
+
+TEST_CASE("clock skew delays forgetting a revocation (F4)", "[registry]") {
+	RegistryLimits limits;
+	limits.revocation_horizon_s = 100;
+	limits.max_revocations = 16;
+	limits.clock_skew_s = 30;
+	SessionRegistry reg(limits);
+	reg.Revoke("p", 1000);
+	reg.Revoke("q", 1110); // past the horizon, not past horizon + skew: a skewed token can still live
+	CHECK(reg.RevokedAt("p") == 1000);
+	CHECK(reg.ReserveAndBind("old", Verified("p", 1125, 1025), 1110, 0) == AdmitStatus::Revoked);
+	reg.Revoke("r", 1131);
+	CHECK(reg.RevokedAt("p") == 0);
+}
+
+TEST_CASE("tokens issued before the gateway started are refused, widened by the skew (F4)", "[registry]") {
+	RegistryLimits limits;
+	limits.min_iat_s = 1000;
+	limits.clock_skew_s = 30;
+	SessionRegistry reg(limits);
+	CHECK(reg.ReserveAndBind("a", Verified("p", 5000, 999), 1040, 0) == AdmitStatus::BeforeStart);
+	CHECK(reg.ReserveAndBind("b", Verified("p", 5000, 1029), 1040, 0) == AdmitStatus::BeforeStart);
+	CHECK(reg.ReserveAndBind("c", Verified("p", 5000, 1030), 1040, 0) == AdmitStatus::Ok);
+
+	RegistryLimits exact;
+	exact.min_iat_s = 1000;
+	SessionRegistry reg0(exact);
+	CHECK(reg0.ReserveAndBind("a", Verified("p", 5000, 999), 1001, 0) == AdmitStatus::BeforeStart);
+	CHECK(reg0.ReserveAndBind("b", Verified("p", 5000, 1000), 1001, 0) == AdmitStatus::Ok);
+
+	SessionRegistry none(RegistryLimits {}); // min_iat_s 0: no floor
+	CHECK(none.ReserveAndBind("a", Verified("p", 5000, 1), 2, 0) == AdmitStatus::Ok);
+}
+
 TEST_CASE("a full revocation list refuses authentication instead of evicting", "[registry]") {
 	SessionRegistry reg(RegistryLimits {256, 8, 3600, 2});
 	reg.Revoke("a", 100);

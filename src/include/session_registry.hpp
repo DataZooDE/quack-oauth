@@ -48,9 +48,15 @@ struct RegistryLimits {
 	int64_t revocation_horizon_s = 24 * 3600;
 	// Past this many remembered revocations, admission is refused (never evicted).
 	std::size_t max_revocations = 4096;
+	// The forward iat skew authn accepts (<= 60 s). A token's iat may run up to this far ahead of the
+	// gateway clock, so every "issued before" comparison widens by it (security crew F4).
+	int64_t clock_skew_s = 0;
+	// Tokens issued before this (unix s, widened by clock_skew_s) are refused: revocations live in
+	// memory only, so one from before the process start could be revoked. 0: no floor.
+	int64_t min_iat_s = 0;
 };
 
-enum class AdmitStatus { Ok, GlobalCap, PrincipalCap, Duplicate, Revoked, Expired, RevocationsFull };
+enum class AdmitStatus { Ok, GlobalCap, PrincipalCap, Duplicate, Revoked, Expired, RevocationsFull, BeforeStart };
 enum class LookupStatus { Ok, Missing, Terminating, Expired };
 
 struct SweepInput {

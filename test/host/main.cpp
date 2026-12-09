@@ -160,6 +160,7 @@ struct Args {
 	int64_t jwks_wait_ms = -1;
 	int64_t max_token_lifetime_s = -1;
 	int64_t max_revocations = -1;
+	int64_t clock_skew_s = -1;
 };
 
 bool ParseArgs(int argc, char **argv, Args &args) {
@@ -206,6 +207,8 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 			args.max_token_lifetime_s = std::stoll(next());
 		} else if (a == "--max-revocations") {
 			args.max_revocations = std::stoll(next());
+		} else if (a == "--clock-skew-s") {
+			args.clock_skew_s = std::stoll(next());
 		} else {
 			throw std::runtime_error("unknown argument " + a);
 		}
@@ -306,6 +309,9 @@ int main(int argc, char **argv) {
 	if (args.max_revocations >= 0) {
 		options.identity.max_revocations = static_cast<idx_t>(args.max_revocations);
 	}
+	if (args.clock_skew_s >= 0) {
+		options.identity.clock_skew_s = args.clock_skew_s;
+	}
 	options.identity.audit_key = "test-host-audit-key";
 	options.identity.audit_key_id = "test-k1";
 	options.identity.audit_sink = [&](const QuackOauthAuditRecord &r) {
@@ -391,6 +397,14 @@ int main(int argc, char **argv) {
 				// Simulates a quack_stop that got past I4: quack frees the server under the host.
 				auto stopped = ForceStop(*host, *db.instance);
 				Reply(string("OK ") + (stopped ? "stopped" : "absent"));
+			} else if (cmd == "replace-server") {
+				// Simulates a quack_stop + quack_serve at the same URI behind the host's back (F3): a new
+				// QuackServer instance, the old pointer freed.
+				auto &info = QuackStorageExtensionInfo::GetState(*db.instance);
+				auto &context = *host->HostConnection().context;
+				info.StopServer(context, QuackUri(host->ListenUri(), false));
+				info.CreateServer(context, QuackUri(host->ListenUri(), false), "replacement-server-token-0000");
+				Reply("OK");
 			} else if (cmd == "drift") {
 				// Simulates a callback setting changed behind the lock (C++ bypass).
 				DBConfig::GetConfig(*db.instance)

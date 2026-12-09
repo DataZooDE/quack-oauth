@@ -701,3 +701,59 @@ def test_authn_refuses_to_run_with_profiling_on(host, client, keycloak, tmp_path
         path = tmp_path / "scan.txt"
         path.write_text(p.read_text())
         assert h.ok(f"scan-token {path}") == "absent"
+
+
+# --- second security crew (F3, F4, F7, F8) -----------------------------------------------------------
+
+
+def test_a_server_replaced_at_the_same_uri_is_noticed(host, client, keycloak):
+    """F3: the sweeper identifies its quack server by instance (a sentinel connection only that instance
+    has), not by URI, so a stop and re-create at the same URI never reuses the freed pointer."""
+    h = host("--sweep-ms", "600000")
+    _, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+    h.ok("replace-server")
+    h.ok("sweep")
+    assert h.ok("serving") == "false"
+    assert any(a["event"] == "serving_stopped" and a["error_id"] == "GW-A020"
+               and a["detail"] == "the quack server was replaced" for a in h.audit()), h.audit()
+
+
+def test_clock_skew_widens_the_start_floor(host, client, keycloak):
+    """F4: authn accepts an iat up to clock_skew_s ahead, so a token counts as issued before the start
+    until its iat is past start + skew."""
+    h = host("--clock-skew-s", "4")
+    _, r = connect(client, h, keycloak.token("alice"))
+    assert_gw(r["error"], "GW-A003", "unauthenticated")
+    assert any(a["detail"] == "token issued before the gateway started" for a in h.audit()), h.audit()
+    time.sleep(5.2)
+    _, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+
+
+def test_authz_with_an_unknown_id_is_audited(host, keycloak):
+    """F7: an authz call for an id the registry does not know is refused and audited as such."""
+    h = host()
+    with pytest.raises(RuntimeError) as e:
+        h.query("SELECT quack_oauth_server_authorize('no-such-connection', 'SELECT 1')")
+    assert_gw(str(e.value), "GW-A012", "unauthenticated")
+    denied = [a for a in h.audit() if a["event"] == "authz_denied"]
+    assert [(a["error_id"], a["detail"]) for a in denied] == [("GW-A012", "unknown connection id")], denied
+    assert len(denied[0]["session_hmac"]) == 64
+
+
+def test_connection_teardown_never_holds_the_tick_lock(host, client, keycloak):
+    """F8: a session's teardown (~QuackConnection joins its producer, possibly mid SAP call) runs outside
+    tick_mu, even when the cleanup queue is full, so StopQuackServer is never stalled behind it."""
+    h = host("--max-sessions", "1", "--idle-timeout-s", "1", "--sweep-ms", "300")
+    h.ok("arm cleanup.before_destroy 0")
+    h.ok("arm teardown.inline 0")
+    for _ in range(3):  # 1: parked in the cleaner, 2: queued (the queue holds max_sessions), 3: inline
+        _, r = connect(client, h, keycloak.token("alice"))
+        assert r["ok"], r
+        assert h.wait_for(lambda: h.sessions() == [], timeout=15)
+    assert h.ok("wait cleanup.before_destroy 1 30000") == ""
+    assert h.ok("wait teardown.inline 1 30000") == ""
+    assert h.cmd("force-stop", timeout=10) == "OK stopped"
+    h.ok("release teardown.inline")
+    h.ok("release cleanup.before_destroy")
