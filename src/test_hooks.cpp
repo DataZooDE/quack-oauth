@@ -2,6 +2,7 @@
 
 #ifdef QUACK_OAUTH_TEST_HOOKS
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -74,6 +75,18 @@ bool WaitParked(const std::string &name, int count, int timeout_ms) {
 	std::unique_lock<std::mutex> lock(Mu());
 	return Cv().wait_for(lock, std::chrono::milliseconds(timeout_ms),
 	                     [&] { return Points()[name].parked >= count; });
+}
+
+namespace {
+std::atomic<bool> parser_walk_disabled {false};
+} // namespace
+
+void DisableParserWalk() {
+	parser_walk_disabled = true;
+}
+
+bool ParserWalkDisabled() {
+	return parser_walk_disabled;
 }
 
 } // namespace test_hooks

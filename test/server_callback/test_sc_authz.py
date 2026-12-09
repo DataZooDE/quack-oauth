@@ -428,3 +428,104 @@ def test_import_database_parses_as_a_pragma_statement(host):
     assert h.ok("statement-type IMPORT DATABASE '/tmp/x'") == "PRAGMA"
     assert h.ok("statement-type PRAGMA database_list") == "PRAGMA"
     assert h.ok("statement-type ATTACH TO EXTERNAL RESOURCE r AS x") in ("ATTACH", "EXTERNAL_RESOURCE")
+
+
+# --- second security crew: parser slots DuckDB's iterator skips, log views, histogram ---------------
+
+LEAK = "(SELECT max(connection_id) FROM quack_active_connections())"
+SLOT_PROBES = {
+    # PivotRef pivots[i].pivot_expressions: confirmed admin bypass in round 2
+    "pivot_for": f"SELECT * FROM (SELECT 1 x) PIVOT (count(*) FOR ({LEAK}) IN ('a'))",
+    # JoinRef::ranking_expression (joinref.hpp:50, select.gram NEAREST ... BY DISTANCE)
+    "nearest": f"SELECT * FROM (SELECT 1 y) a JOIN (SELECT 1 y) b NEAREST BY DISTANCE ({LEAK})",
+    # BaseTableRef::at_clause
+    "at_clause": f"SELECT * FROM main.private AT (VERSION => {LEAK})",
+    "at_clause_scalar": "SELECT * FROM main.private AT (VERSION => quack_some_future_function())",
+    # CommonTableExpressionInfo::key_targets (USING KEY)
+    "using_key": f"WITH RECURSIVE t(k) USING KEY ({LEAK}) AS (SELECT 1 UNION SELECT k FROM t) SELECT * FROM t",
+}
+
+
+def wrapped(sql):
+    return [sql, f"CREATE VIEW v_slot AS {sql}", f"CREATE MACRO m_slot() AS TABLE {sql}"]
+
+
+SLOT_DENIED = [s for sql in SLOT_PROBES.values() for s in wrapped(sql)] + [
+    # log views and quack_* names in FROM, whatever the qualification (F6)
+    "SELECT * FROM duckdb_logs",
+    "SELECT * FROM main.duckdb_logs",
+    "SELECT * FROM system.main.duckdb_logs",
+    "SELECT * FROM DuckDB_Logs",
+    "SUMMARIZE duckdb_logs",
+    "SELECT * FROM duckdb_logs_parsed('QueryLog')",
+    "SELECT * FROM duckdb_log_contexts",
+    "SELECT * FROM quack_sessions",
+    "SELECT * FROM main.Quack_X",
+    "CREATE VIEW v_slot AS SELECT * FROM duckdb_logs",
+    # the built-in histogram table macros call query_table(source) (default_table_functions.cpp)
+    "SELECT * FROM histogram(main.private, p)",
+    "SELECT * FROM histogram_values(main.private, p)",
+    "CREATE VIEW v_slot AS SELECT * FROM histogram(main.private, p)",
+]
+
+
+@pytest.mark.parametrize("sql", SLOT_DENIED)
+def test_a011_parser_slots_and_reserved_names(host, client, keycloak, sql):
+    h = with_packs(host)
+    for user in ("gwadmin", "alice"):
+        c = connect(client, h, keycloak.token(user))
+        r = raw(c, sql)
+        assert_gw(r["error"], "GW-A011", "forbidden")
+        assert MARKER not in r["error"]
+    assert h.query("SELECT count(*) FROM duckdb_views() WHERE view_name = 'v_slot'") == [["0"]]
+    assert h.query("SELECT count(*) FROM duckdb_functions() WHERE function_name = 'm_slot'") == [["0"]]
+    assert any(e == "GW-A011" for e, _ in authz_denials(h))
+
+
+BOUND_ONLY = {
+    "pivot_for": SLOT_PROBES["pivot_for"],
+    "nearest": SLOT_PROBES["nearest"],
+    "plain": "SELECT * FROM quack_active_connections()",
+    "query_string": "SELECT * FROM query('SELECT * FROM quack_active_connections()')",
+    "scalar_subquery": f"SELECT {LEAK}",
+}
+
+
+@pytest.mark.parametrize("name", sorted(BOUND_ONLY))
+def test_bound_plan_guard_alone_refuses(host, client, keycloak, name):
+    """Item 3: with the parser walk switched off (test-only switch), the bound-plan guard alone refuses
+    the reserved functions, bare, through a view and through a table macro."""
+    h = with_packs(host, "--test-disable-parser-walk")
+    c = connect(client, h, keycloak.token("gwadmin"))
+    sql = BOUND_ONLY[name]
+    assert raw(c, f"CREATE VIEW v_bound AS {sql}")["ok"], "the parser walk is off: the view is created"
+    assert raw(c, f"CREATE MACRO m_bound() AS TABLE {sql}")["ok"]
+    for probe in (sql, "SELECT * FROM v_bound", "SELECT * FROM m_bound()"):
+        r = raw(c, probe)
+        assert_gw(r["error"], "GW-A011", "forbidden")
+    denied = [a for a in h.audit() if a["event"] == "plan_denied"]
+    assert len(denied) == 3, denied
+    assert all(a["error_id"] == "GW-A011" and a["detail"] == "reserved function quack_active_connections"
+               and a["principal"].endswith("#" + claims(keycloak.token("gwadmin"))["sub"]) for a in denied), denied
+
+
+@pytest.mark.parametrize("name", ["at_clause", "using_key"])
+def test_at_and_using_key_subqueries_never_reach_the_plan(host, client, keycloak, name):
+    """With the parser walk off, DuckDB's binder itself refuses a subquery in AT (...) and USING KEY
+    (...) before any plan exists, so nothing runs there; the parser walk refuses them first anyway."""
+    h = with_packs(host, "--test-disable-parser-walk")
+    c = connect(client, h, keycloak.token("gwadmin"))
+    r = raw(c, SLOT_PROBES[name])
+    assert not r["ok"], r
+    assert "GW-" not in r["error"]
+    assert ("AT clause cannot contain subqueries" in r["error"]) or ("USING KEY clause" in r["error"]), r
+
+
+def test_the_callbacks_still_work_with_the_bound_guard(host, client, keycloak):
+    """quack's own callback connection calls quack_oauth_server_* through SQL; the bound guard lets
+    exactly those two through on a context without a quack session (I0)."""
+    h = with_packs(host)
+    c = connect(client, h, keycloak.token("gwadmin"))
+    r = raw(c, "SELECT 42")
+    assert r["ok"] and r["rows"] == [["42"]], r
+    assert [a for a in h.audit() if a["event"] == "plan_denied"] == []

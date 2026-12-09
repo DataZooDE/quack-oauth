@@ -790,4 +790,8 @@ ORDER BY (database_name = current_database()) DESC, database_name, length(schema
 	       list + ")";
 }
 
+std::string FindDeniedInPlan(duckdb::LogicalOperator &, bool) {
+	return std::string(); // RED stub
+}
+
 } // namespace quack_oauth

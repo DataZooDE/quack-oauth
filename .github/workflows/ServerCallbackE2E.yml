@@ -55,6 +55,9 @@ jobs:
       - name: Build the test host
         run: make test_host TEST_HOST_JOBS=4 TEST_HOST_CMAKE_FLAGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
 
+      - name: I4 parser-slot conformance
+        run: ./build/test_host/quack_oauth_guard_conformance
+
       - name: Server-callback E2E
         env:
           KEYCLOAK_URL: http://localhost:18080

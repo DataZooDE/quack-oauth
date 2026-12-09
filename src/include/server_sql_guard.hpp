@@ -7,6 +7,7 @@
 #include "duckdb/common/vector.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/parser/sql_statement.hpp"
+#include "duckdb/planner/logical_operator.hpp"
 
 #include "gw_errors.hpp"
 
@@ -54,5 +55,11 @@ std::string RewriteIntrospection(int index, const std::vector<std::string> &pack
 // True for names a client may never create or shadow: the two callbacks and anything named quack_*
 // or quack_oauth_* (case-insensitive, any schema).
 bool IsReservedObjectName(const std::string &name);
+
+// IDENTITY-CONTRACT I4, second layer (security crew round 2, item 3): the bound plan. Returns the
+// first LogicalGet table function or bound scalar/aggregate/window function in `plan` that is on
+// the I4 deny list or named quack_*, or "" when there is none. `allow_callbacks` lets the two
+// quack_oauth_server_* callbacks through (quack's own callback connection calls them).
+std::string FindDeniedInPlan(duckdb::LogicalOperator &plan, bool allow_callbacks);
 
 } // namespace quack_oauth

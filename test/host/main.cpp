@@ -229,6 +229,10 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 			args.max_token_lifetime_s = std::stoll(next());
 		} else if (a == "--max-revocations") {
 			args.max_revocations = std::stoll(next());
+#ifdef QUACK_OAUTH_TEST_HOOKS
+		} else if (a == "--test-disable-parser-walk") {
+			quack_oauth::test_hooks::DisableParserWalk();
+#endif
 		} else if (a == "--clock-skew-s") {
 			args.clock_skew_s = std::stoll(next());
 		} else {

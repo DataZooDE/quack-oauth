@@ -56,3 +56,12 @@ target_link_libraries(quack_oauth_test_host PRIVATE duckdb_static)
 get_directory_property(TEST_HOST_EXTENSIONS DIRECTORY ${DUCKDB_SOURCE_DIR} DEFINITION DUCKDB_STATICALLY_LINKED_EXTENSIONS)
 get_directory_property(DUCKDB_MODULE_BASE_DIR DIRECTORY ${DUCKDB_SOURCE_DIR} DEFINITION DUCKDB_MODULE_BASE_DIR)
 duckdb_link_extensions(quack_oauth_test_host PRIVATE ${TEST_HOST_EXTENSIONS})
+
+# I4 parser-slot conformance (Catch2, DuckDB linked): both I4 layers, one statement per parser slot.
+add_executable(quack_oauth_guard_conformance guard_conformance.cpp)
+target_include_directories(quack_oauth_guard_conformance PRIVATE
+  ${DUCKDB_SOURCE_DIR}/src/include
+  ${DUCKDB_SOURCE_DIR}/third_party/catch
+  ${QUACK_OAUTH_ROOT}/src/include)
+target_link_libraries(quack_oauth_guard_conformance PRIVATE duckdb_static)
+duckdb_link_extensions(quack_oauth_guard_conformance PRIVATE ${TEST_HOST_EXTENSIONS})
