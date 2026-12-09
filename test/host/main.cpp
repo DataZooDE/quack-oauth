@@ -35,6 +35,7 @@
 
 #include "mbedtls_wrapper.hpp"
 #include "quack_oauth_host.hpp"
+#include "server_callback_internal.hpp"
 #include "quack_release.hpp"
 #include "test_hooks.hpp"
 

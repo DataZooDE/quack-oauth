@@ -1,4 +1,4 @@
-#include "server_callback.hpp"
+#include "server_callback_internal.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -23,13 +23,13 @@
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 
 #include "http_client_duckdb.hpp"
 #include "jwks_cache.hpp"
 #include "jwt_parse.hpp"
 #include "jwt_verify.hpp"
-#include "retry_http_client.hpp"
 #include "secure_scrub.hpp"
 #include "server_sql_guard.hpp"
 #include "test_hooks.hpp"
@@ -84,14 +84,18 @@ string HexEncode(const unsigned char *data, size_t len) {
 	return out;
 }
 
-std::mutex &StatesMutex() {
+// F7: the state is anchored to its database by the info of the host's I4 planner extension, set
+// once when the host installs the mode and never changed: finding it takes no process-wide lock.
+struct QuackOauthServerAnchor : public PlannerExtensionInfo {
+	explicit QuackOauthServerAnchor(weak_ptr<QuackOauthServerState> state_p) : state(std::move(state_p)) {
+	}
+	const weak_ptr<QuackOauthServerState> state;
+};
+
+// Serializes installs only (one per host start); never taken on a request or plan.
+std::mutex &InstallMutex() {
 	static std::mutex mu;
 	return mu;
-}
-
-std::unordered_map<const DatabaseInstance *, weak_ptr<QuackOauthServerState>> &States() {
-	static std::unordered_map<const DatabaseInstance *, weak_ptr<QuackOauthServerState>> states;
-	return states;
 }
 
 const std::vector<std::string> &AllowedAlgorithms() {
@@ -132,28 +136,31 @@ public:
 };
 
 namespace {
-thread_local bool tl_in_hook = false;
-thread_local bool tl_hook_reentered = false;
-
-// Marks this thread as running a hook for the hook call's lifetime (exception-safe).
-struct InHookScope {
-	InHookScope() {
-		tl_in_hook = true;
-		tl_hook_reentered = false;
-	}
-	~InHookScope() {
-		tl_in_hook = false;
-	}
-};
+thread_local int tl_callout_depth = 0;
+thread_local bool tl_callout_reentered = false;
 } // namespace
 
+QuackOauthCalloutScope::QuackOauthCalloutScope() : outer_reentered(tl_callout_reentered) {
+	tl_callout_depth++;
+	tl_callout_reentered = false;
+}
+
+QuackOauthCalloutScope::~QuackOauthCalloutScope() {
+	tl_callout_depth--;
+	tl_callout_reentered = outer_reentered;
+}
+
+bool QuackOauthCalloutScope::Reentered() const {
+	return tl_callout_reentered;
+}
+
 bool QuackOauthInAuthorizationHook() {
-	return tl_in_hook;
+	return tl_callout_depth > 0;
 }
 
 void QuackOauthRefuseFromHook(const char *method) {
-	if (tl_in_hook) {
-		tl_hook_reentered = true;
+	if (tl_callout_depth > 0) {
+		tl_callout_reentered = true;
 		throw QuackOauthHookReentry(method);
 	}
 }
@@ -179,8 +186,8 @@ int64_t QuackOauthNowS() {
 	    .count();
 }
 
-shared_ptr<QuackOauthServerState> ConfigureQuackOauthServer(DatabaseInstance &db, QuackOauthServerConfig config,
-                                                            const string &server_token) {
+shared_ptr<QuackOauthServerState> InstallQuackOauthServer(DatabaseInstance &db, QuackOauthServerConfig config,
+                                                          const string &server_token, post_bind_function_t plan_guard) {
 	if (server_token.size() < 32) {
 		throw InvalidInputException("quack_oauth: the server token must be at least 32 characters");
 	}
@@ -221,23 +228,32 @@ shared_ptr<QuackOauthServerState> ConfigureQuackOauthServer(DatabaseInstance &db
 		runtime->config = issuer;
 		state->issuers.push_back(std::move(runtime));
 	}
-	std::lock_guard<std::mutex> guard(StatesMutex());
-	States()[&db] = state;
+	std::lock_guard<std::mutex> guard(InstallMutex());
+	if (GetQuackOauthServer(db)) {
+		// F3: one host per database. A second one would take over the first one's callbacks.
+		throw InvalidInputException(
+		    GwErrorText(GwError::A020, "server-callback mode is already serving on this database"));
+	}
+	// A host whose start failed leaves an anchor to its dead state: a no-op guard, skipped by lookups.
+	PlannerExtension extension;
+	extension.post_bind_function = plan_guard;
+	extension.planner_info = make_shared_ptr<QuackOauthServerAnchor>(state);
+	PlannerExtension::Register(DBConfig::GetConfig(db), std::move(extension));
 	return state;
 }
 
+shared_ptr<QuackOauthServerState> QuackOauthServerFromPlannerInfo(optional_ptr<PlannerExtensionInfo> info) {
+	auto anchor = dynamic_cast<QuackOauthServerAnchor *>(info.get());
+	return anchor ? anchor->state.lock() : nullptr;
+}
+
 shared_ptr<QuackOauthServerState> GetQuackOauthServer(DatabaseInstance &db) {
-	QUACK_OAUTH_COUNT("states_lock");
-	std::lock_guard<std::mutex> guard(StatesMutex());
-	auto it = States().find(&db);
-	if (it == States().end()) {
-		return nullptr;
+	for (auto &extension : ExtensionCallbackManager::Get(db).PlannerExtensions()) {
+		if (auto state = QuackOauthServerFromPlannerInfo(extension.planner_info.get())) {
+			return state;
+		}
 	}
-	auto state = it->second.lock();
-	if (!state) {
-		States().erase(it);
-	}
-	return state;
+	return nullptr;
 }
 
 quack_oauth::SessionRegistry &QuackOauthRegistry(QuackOauthServerState &state) {
@@ -265,6 +281,8 @@ void QuackOauthAudit(QuackOauthServerState &state, QuackOauthAuditRecord record,
 	if (!connection_id.empty()) {
 		record.session_hmac = QuackOauthSessionHmac(state, connection_id);
 	}
+	// F2: a call-out. Callers hold no host lock (records made under one are buffered).
+	QuackOauthCalloutScope scope;
 	try {
 		state.config.audit_sink(record);
 	} catch (...) {
@@ -292,14 +310,12 @@ void QuackOauthSetWakeup(QuackOauthServerState &state, std::function<void()> wak
 }
 
 void QuackOauthRequestSweep(QuackOauthServerState &state) {
-	std::function<void()> wakeup;
-	{
-		std::lock_guard<std::mutex> guard(state.wake_mu);
-		wakeup = state.wakeup;
-	}
-	if (wakeup) {
+	// F1: the wake-up captures the host. It runs under wake_mu, and the host clears it under wake_mu
+	// before it stops: a wake-up never runs on a host that is being destroyed.
+	std::lock_guard<std::mutex> guard(state.wake_mu);
+	if (state.wakeup) {
 		QUACK_OAUTH_PAUSE("sweep.wakeup");
-		wakeup();
+		state.wakeup();
 	}
 }
 
@@ -359,17 +375,70 @@ GwError MapVerifyResult(quack_oauth::VerifyResult r) {
 	}
 }
 
+using Clock = std::chrono::steady_clock;
+
+// F10: one deadline for the whole connect (jwks_wait_ms). Every HTTP call to the identity provider is
+// bounded by what is left of it, one retry included; past it the fetch fails (GW-A015).
+class DeadlineHttpClient : public quack_oauth::IHttpClient {
+public:
+	explicit DeadlineHttpClient(Clock::time_point deadline_p) : deadline(deadline_p) {
+	}
+	std::optional<Response> Get(std::string_view url) override {
+		for (int attempt = 0; attempt < 2; attempt++) {
+			auto left = Left();
+			if (left < std::chrono::milliseconds(50)) {
+				return std::nullopt;
+			}
+			DuckdbHttpClient http(left, left);
+			auto response = http.Get(url);
+			if (response && response->status_code < 500) {
+				return response;
+			}
+			// a transport error or a 5xx: one retry, if the deadline leaves room for it
+			if (Left() < std::chrono::milliseconds(600)) {
+				return response;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		}
+		return std::nullopt;
+	}
+	std::optional<Response> Post(const PostRequest &) override {
+		return std::nullopt; // the JWKS path only reads
+	}
+
+private:
+	std::chrono::milliseconds Left() const {
+		return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+	}
+	Clock::time_point deadline;
+};
+
+// For verifying against a snapshot of cached keys outside the issuer lock: any network access means
+// the cached keys did not settle it (a rotated key), and the caller takes the locked path instead.
+class NoNetworkHttpClient : public quack_oauth::IHttpClient {
+public:
+	std::optional<Response> Get(std::string_view) override {
+		attempted = true;
+		return std::nullopt;
+	}
+	std::optional<Response> Post(const PostRequest &) override {
+		attempted = true;
+		return std::nullopt;
+	}
+	bool attempted = false;
+};
+
 // The JWKS fetch runs with the issuer lock released, one at a time per issuer (single flight). A
-// thread that finds a fetch running waits for it at most jwks_wait_ms (then GW-A015), so a slow or
-// stuck identity provider blocks nobody for long, and no lock is held across the network (F6).
+// thread that finds a fetch running waits for it until the connect's deadline (then GW-A015), so a slow
+// or stuck identity provider blocks nobody for long, and no lock is held across the network (F6).
 class SingleFlightJwksClient : public quack_oauth::IHttpClient {
 public:
 	SingleFlightJwksClient(quack_oauth::IHttpClient &inner_p, IssuerRuntime &issuer_p, std::unique_lock<std::mutex> &lock_p,
-	                       std::chrono::milliseconds wait_p)
-	    : inner(inner_p), issuer(issuer_p), lock(lock_p), wait(wait_p) {
+	                       Clock::time_point deadline_p)
+	    : inner(inner_p), issuer(issuer_p), lock(lock_p), deadline(deadline_p) {
 	}
 	std::optional<Response> Get(std::string_view url) override {
-		if (!issuer.fetch_cv.wait_for(lock, wait, [&] { return !issuer.fetching; })) {
+		if (!issuer.fetch_cv.wait_until(lock, deadline, [&] { return !issuer.fetching; })) {
 			return std::nullopt;
 		}
 		issuer.fetching = true;
@@ -386,12 +455,15 @@ public:
 		issuer.fetch_cv.notify_all();
 		return response;
 	}
+	std::optional<Response> Post(const PostRequest &) override {
+		return std::nullopt;
+	}
 
 private:
 	quack_oauth::IHttpClient &inner;
 	IssuerRuntime &issuer;
 	std::unique_lock<std::mutex> &lock;
-	std::chrono::milliseconds wait;
+	Clock::time_point deadline;
 };
 
 quack_oauth::VerifyResult VerifyWithIssuer(QuackOauthServerState &state, IssuerRuntime &issuer, const string &token,
@@ -402,20 +474,41 @@ quack_oauth::VerifyResult VerifyWithIssuer(QuackOauthServerState &state, IssuerR
 	opts.clock_skew_s = state.config.clock_skew_s;
 	opts.now_s = now_s;
 	opts.allowed_algorithms = AllowedAlgorithms();
-	const auto wait = std::chrono::milliseconds(std::max<int64_t>(0, state.config.jwks_wait_ms));
-	DuckdbHttpClient base_http;
-	quack_oauth::RetryingHttpClient http(base_http, 1, std::chrono::milliseconds(500));
+	const auto deadline = Clock::now() + std::chrono::milliseconds(std::max<int64_t>(0, state.config.jwks_wait_ms));
+
+	// F10: the common case, a cached key: copy it under the lock, verify the signature without it.
+	vector<quack_oauth::Jwk> cached;
+	{
+		std::lock_guard<std::mutex> guard(issuer.mu);
+		auto hit = issuer.jwks.Lookup(kid, now_s, issuer.config.jwks_uri);
+		if (hit.status == quack_oauth::JwksLookupStatus::Hit) {
+			cached = std::move(hit.keys);
+		}
+	}
+	if (!cached.empty()) {
+		quack_oauth::JwksCache snapshot {kJwksMinRefreshS};
+		snapshot.OnFetchSuccess(kid, cached, now_s, issuer.config.jwks_uri);
+		NoNetworkHttpClient none;
+		quack_oauth::ValidateContext vctx {none, snapshot, issuer.config.jwks_uri};
+		QUACK_OAUTH_PAUSE("jwks.verify");
+		auto result = quack_oauth::ValidateToken(token, opts, vctx);
+		if (!none.attempted) {
+			return result;
+		}
+		// the cached keys did not settle it (a rotated key): refresh through the shared cache below
+	}
+
 	std::unique_lock<std::mutex> lock(issuer.mu);
 	// A key the cache lacks may be on its way: wait for a running fetch instead of starting one the
 	// refresh throttle would refuse. A cached key needs no wait.
 	if (issuer.fetching &&
 	    issuer.jwks.Lookup(kid, now_s, issuer.config.jwks_uri).status != quack_oauth::JwksLookupStatus::Hit) {
-		if (!issuer.fetch_cv.wait_for(lock, wait, [&] { return !issuer.fetching; })) {
+		if (!issuer.fetch_cv.wait_until(lock, deadline, [&] { return !issuer.fetching; })) {
 			return quack_oauth::VerifyResult::JwksFetchFailed;
 		}
 	}
-	QUACK_OAUTH_PAUSE("jwks.verify");
-	SingleFlightJwksClient single_flight(http, issuer, lock, wait);
+	DeadlineHttpClient http(deadline);
+	SingleFlightJwksClient single_flight(http, issuer, lock, deadline);
 	quack_oauth::ValidateContext vctx {single_flight, issuer.jwks, issuer.config.jwks_uri};
 	return quack_oauth::ValidateToken(token, opts, vctx);
 }
@@ -544,6 +637,31 @@ string CheckHookRewrite(const string &rewrite, bool admin, const quack_oauth::Gr
 	return string();
 }
 
+// F5: a G4 policy function is a gateway call-out like a hook: run in a call-out scope, a throw or a
+// call back into the host denies the statement with GW-A005 (the detail stays in the audit log).
+template <class T, class CALL, class DENY>
+T PolicyCall(CALL &&call, DENY &deny) {
+	T out {};
+	bool failed = false;
+	bool reentered = false;
+	{
+		QuackOauthCalloutScope scope;
+		try {
+			out = call();
+		} catch (...) {
+			failed = true;
+		}
+		reentered = scope.Reentered();
+	}
+	if (reentered) {
+		deny(GwError::A005, "policy call re-entered the host");
+	}
+	if (failed) {
+		deny(GwError::A005, "policy call failed");
+	}
+	return out;
+}
+
 template <class DENY>
 string RunAuthorizationHooks(QuackOauthServerState &state, const QuackOauthPrincipal &who, bool admin,
                              const quack_oauth::GrammarVerdict &grammar, const string &sql, DENY &deny) {
@@ -558,14 +676,14 @@ string RunAuthorizationHooks(QuackOauthServerState &state, const QuackOauthPrinc
 		bool failed = false;
 		bool reentered = false;
 		{
-			InHookScope scope;
+			QuackOauthCalloutScope scope;
 			try {
 				QuackOauthAuthzContext ctx {who, admin, effective, grammar.pack, grammar.tool};
 				decision = hook(ctx);
 			} catch (...) {
 				failed = true;
 			}
-			reentered = tl_hook_reentered; // also when the hook swallowed the QuackOauthHookReentry
+			reentered = scope.Reentered(); // also when the hook swallowed the QuackOauthHookReentry
 		}
 		if (reentered) {
 			deny(GwError::A005, "authorization hook re-entered the host");
@@ -634,14 +752,16 @@ string Authorize(QuackOauthServerState &state, const string &connection_id, cons
 		deny(verdict.error, verdict.detail, verdict.client_what);
 	}
 	auto &policy = state.config.policy;
-	const bool admin = policy.is_admin ? policy.is_admin(who)
+	const bool admin = policy.is_admin ? PolicyCall<bool>([&] { return policy.is_admin(who); }, deny)
 	                                   : std::find(who.roles.begin(), who.roles.end(), policy.admin_role) !=
 	                                         who.roles.end();
 	string effective = sql;
 	int introspection = statements.size() == 1 ? quack_oauth::MatchIntrospection(*statements[0]) : -1;
 	if (introspection >= 0) {
 		// §3: quack's ATTACH introspection, rewritten for everyone, whoever sent the text.
-		auto packs = policy.visible_packs ? policy.visible_packs(who) : vector<string>();
+		auto packs = policy.visible_packs
+		                 ? PolicyCall<vector<string>>([&] { return policy.visible_packs(who); }, deny)
+		                 : vector<string>();
 		effective = quack_oauth::RewriteIntrospection(introspection, packs);
 		QuackOauthAuditRecord record;
 		record.event = "introspection_rewritten";
@@ -660,8 +780,10 @@ string Authorize(QuackOauthServerState &state, const string &connection_id, cons
 				deny(GwError::A006, grammar.detail);
 			}
 			if (grammar.kind == quack_oauth::GrammarVerdict::Kind::ToolCall) {
-				auto decision = policy.tool ? policy.tool(who, grammar.pack, grammar.tool)
-				                            : QuackOauthToolDecision::NotATool;
+				auto decision =
+				    policy.tool ? PolicyCall<QuackOauthToolDecision>(
+				                      [&] { return policy.tool(who, grammar.pack, grammar.tool); }, deny)
+				                : QuackOauthToolDecision::NotATool;
 				if (decision == QuackOauthToolDecision::NotATool) {
 					deny(GwError::A006, "not a registered tool: " + grammar.pack + "." + grammar.tool);
 				}

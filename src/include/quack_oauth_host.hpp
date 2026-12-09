@@ -28,6 +28,8 @@
 
 namespace duckdb {
 
+struct QuackOauthAuditBuffer;
+
 // The client_id the host's instance sentinel (F3) sends. quack lists only an HMAC of it under its own
 // per-server key, so it is no marker: count sessions with QuackOauthHost::QuackSessionCount().
 constexpr const char *QUACK_OAUTH_HOST_SENTINEL_CLIENT = "quack-oauth-instance-sentinel";
@@ -40,6 +42,9 @@ struct QuackOauthHostOptions {
 	bool tls = false;
 	string ssl_cert_file;
 	string ssl_key_file;
+	// identity.max_sessions also sizes quack's HTTP worker pool (2 x max_sessions + 32, I7). Workers
+	// are threads with their own stacks, and every call-out (JWKS wait, hooks, policy, audit sink)
+	// runs on one: size max_sessions for the sessions you expect, not as a large safety margin.
 	QuackOauthServerConfig identity;
 	int64_t result_ttl_s = 60;
 	// Sessions queued for the cleanup worker's termination messages; past it the sweeper sends them
@@ -47,6 +52,11 @@ struct QuackOauthHostOptions {
 	idx_t teardown_queue_max = 0;
 	// How long the host waits for quack to answer one of its own messages.
 	int64_t self_message_timeout_s = 30;
+	// Called once when the host stops serving without being asked to by Stop(): StopQuackServer,
+	// callback drift, quack's server gone or replaced. `reason` is the audit detail. A call-out (see
+	// QuackOauthHookReentry): runs with no host lock held, on the caller's thread or the sweeper, and
+	// must not call back into the host. Its exceptions are ignored.
+	std::function<void(const string &reason)> on_serving_stopped;
 };
 
 struct QuackOauthSessionInfo {
@@ -58,25 +68,44 @@ struct QuackOauthSessionInfo {
 	int64_t idle_ms = 0;
 };
 
-// Lock order (server-callback mode; a lock may only be taken while holding the ones before it):
-//   1. QuackOauthHost::tick_mu        sweeper tick, Stop, StopQuackServer. Held across a tick, which
-//      runs quack's SQL (server list, active connections, quack_stop) on the sweeper's own connection.
-//   2. quack's own locks, taken inside those SQL calls, one at a time.
-//   3. leaves, never held while taking another lock or calling out: SessionRegistry::mu_,
-//      IssuerRuntime::mu (released across the JWKS fetch), QuackOauthHost::cleanup_mu (released before
-//      a termination message is sent), the audit sink's lock, the hooks snapshot lock, the per-database
-//      state map lock.
-// B7 hooks run on quack's request threads with no host lock held, and must not call back into the
-// host: Stop, StopQuackServer, SweepNow and RegisterAuthorizationHook refuse a call from a hook
-// (thread-local check, QuackOauthHookReentry) and the statement fails closed (GW-A005).
+// Locks (server-callback mode). A lock may only be taken while holding the ones above it in this
+// table; "leaf" locks are never held while taking another lock, calling quack or calling out.
+//
+//   lock                                  taken by                                  held across
+//   QuackOauthHost::tick_mu               Tick (sweeper, SweepNow), StopQuackServer,  quack SQL on the
+//                                         Stop/StopInternal                           sweeper connection
+//   quack's own locks                     inside quack_server_list(),                 (quack's)
+//                                         quack_active_connections(), quack_stop()
+//   SessionRegistry::mu_ (leaf)           authn/authz callbacks, Plan, Enter/Leave,   nothing
+//                                         Revoke, Lookup, EraseIfDrained
+//   QuackOauthHost::cleanup_mu (leaf)     Dispose, CleanupLoop                        nothing (released
+//                                                                                     before Terminate)
+//   QuackOauthServerState::wake_mu        RequestSweep (authz, RequireLiveQuackSession, the wake-up call,
+//                                         Revoke), SetWakeup (Start, StopInternal)     which takes sweeper_mu
+//   QuackOauthHost::sweeper_mu (leaf)     the wake-up, SweeperLoop's wait,            nothing (released
+//                                         StopInternal                                before Tick)
+//   IssuerRuntime::mu (leaf)              VerifyWithIssuer: cache lookups, the        not the network, not
+//                                         single-flight state                         a cached-key verify
+//   QuackOauthServerState::hooks_mu (leaf) RegisterAuthorizationHook, the hook        nothing (a snapshot
+//                                         snapshot in Authorize                       is taken)
+//   QuackOauthServerState::sentinel_mu (leaf) ArmSentinel/TakeSentinelId (Start),     nothing
+//                                         the authn callback
+//   install mutex (leaf, process-wide)    InstallQuackOauthServer, once per Start     nothing
+//
+// Orders that exist: tick_mu -> quack's locks -> (quack runs no quack-oauth code under them except
+// the callbacks, which take only leaves); tick_mu -> registry mu_; wake_mu -> sweeper_mu. Nothing
+// takes tick_mu while holding another lock. quack's callbacks run on quack's request threads and
+// never take tick_mu, so quack holding statement.lock around a callback cannot deadlock with Terminate.
+//
+// Call-outs to gateway code (audit sink, G4 policy, authorization hooks, on_serving_stopped) run with
+// no host lock held, inside a call-out scope: records made under tick_mu are buffered and written
+// after it is released (F2). Stop, StopQuackServer, SweepNow and RegisterAuthorizationHook refuse a
+// call from a call-out (QuackOauthHookReentry); a hook or policy call that tries fails its statement
+// closed (GW-A005).
 // No termination message is sent under tick_mu (F8): quack's CANCEL joins the statement's producer,
 // which may sit in a long SAP call. Tick collects the sessions and hands them to the cleanup worker
 // (or sends inline once its queue is full) after unlocking. quack_stop under tick_mu is cheap: quack
 // closes the listener and destroys the server on a detached thread.
-// Separately: QuackOauthServerState::wake_mu -> QuackOauthHost::sweeper_mu (the wake-up), never held
-// with tick_mu; the sweeper takes sweeper_mu only to wait and releases it before Tick. The callbacks
-// (authn/authz, on quack's request threads) never take tick_mu, so quack holding statement.lock
-// around a callback cannot deadlock with Terminate.
 class QuackOauthHost {
 public:
 	// Requires quack to be LOADed already (the gateway LOADs its pinned file first) at the build this
@@ -85,6 +114,9 @@ public:
 	// locks the configuration, starts quack with quack_serve on the host's own connection (token as a
 	// bound parameter, never in the SQL text; profiling off), plants the instance sentinel and starts
 	// the sweeper. Throws GW-A020 if anything is not ours.
+	// One host per DatabaseInstance: a second Start while a host serves on the same database is
+	// refused with GW-A020. A Start that fails stops whatever it started (quack's server included). The
+	// configuration lock it sets stays: start a new DatabaseInstance for a new attempt.
 	static unique_ptr<QuackOauthHost> Start(DatabaseInstance &db, QuackOauthHostOptions options);
 	~QuackOauthHost();
 
@@ -99,8 +131,9 @@ public:
 	// Runs one sweeper tick now (admin and tests). The background sweeper keeps running.
 	void SweepNow();
 	// The only way to stop quack's server while the host runs (F4): quack_stop under the tick lock, so
-	// it never races a sweeper tick. Stops serving and audits `reason`. Returns whether quack still had
-	// the server. quack_stop is denied to every session by I4.
+	// it never races a sweeper tick. Stops serving, audits `reason` and calls on_serving_stopped.
+	// Returns whether quack still had the server; false, and nothing is touched, when the host no longer
+	// serves. quack_stop is denied to every session by I4.
 	bool StopQuackServer(const string &reason);
 	// Client sessions quack lists for this server (quack_active_connections() minus the sentinel).
 	idx_t QuackSessionCount();
@@ -108,7 +141,9 @@ public:
 	void RegisterAuthorizationHook(QuackOauthAuthorizationHook hook);
 	// The gateway's own connection, marked as gw_host_context (I4).
 	Connection &HostConnection();
+#ifdef QUACK_OAUTH_TEST_HOOKS
 	QuackOauthServerState &State();
+#endif
 	// The quack commit this host was compiled against; Start refuses any other loaded build.
 	static const char *QuackCommit();
 
@@ -124,15 +159,19 @@ private:
 	void SweeperLoop();
 	void Tick();
 	// Under tick_mu. Sessions to end go to `out`; their messages are sent after tick_mu (F8).
-	void TickLocked(vector<Termination> &out);
+	// Audit records go to `audit` and are written after tick_mu (F2); `stopped_reason` is set when this
+	// tick stopped serving.
+	void TickLocked(vector<Termination> &out, QuackOauthAuditBuffer &audit, string &stopped_reason);
 	bool CallbacksAreOurs(string &which);
 	bool RandomSourceIsOurs();
 	void RequireLoadedQuack();
 	void PlantSentinel();
 	// Under tick_mu. quack_stop on our URI; true when quack had the server.
 	bool QuackStopLocked();
-	// Under tick_mu.
-	void StopServingLocked(const string &reason);
+	// Under tick_mu. Returns whether quack still had the server on our URI.
+	bool StopServingLocked(const string &reason, QuackOauthAuditBuffer &audit);
+	// No host lock held.
+	void NotifyServingStopped(const string &reason);
 	// Hands a session to the cleanup worker, or sends its messages on this thread when the queue is
 	// full. A session already queued or in flight is skipped. Never called under tick_mu (F8).
 	void Dispose(Termination termination);
@@ -182,7 +221,9 @@ private:
 };
 
 // Execution-time guard (I5, I6): gw_invoke and every policy check hold one of these around each SAP
-// call. It reads the session id from the executing ClientContext's QuackSessionState (never from
+// call. A TERMINATING session is erased only once every guard on it is gone, and until then it counts
+// toward max_sessions and max_sessions_per_principal: every SAP call made under a guard must have an
+// RFC timeout (connect and receive), or one hung call keeps a slot taken for good. It reads the session id from the executing ClientContext's QuackSessionState (never from
 // SQL arguments) and requires the registry entry to be BOUND and unexpired: GW-A008/GW-A003
 // otherwise. While it lives, the sweeper keeps the entry (TERMINATING entries drain first).
 class QuackOauthLiveSession {

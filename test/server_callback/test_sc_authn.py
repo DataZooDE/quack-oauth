@@ -693,8 +693,16 @@ def test_forged_tokens_never_take_a_slot_and_a_jwks_fetch_blocks_nobody_for_long
     assert max(waits) < 6, waits
     assert h.sessions() == []
     h.ok("release jwks.fetch")
-    assert_gw(stuck()["error"], "GW-A002", "unauthenticated")  # the stuck fetch ends; the forgery fails
-    c, r = connect(client, h, keycloak.token("alice"))
+    # F10: one deadline per connect: the stuck connect's jwks_wait_ms ran out while its fetch was held,
+    # so its HTTP call is not even made (was: the fetch ran late and the forgery failed with GW-A002)
+    assert_gw(stuck()["error"], "GW-A015", "unavailable")
+    deadline = time.time() + 10
+    while True:  # the JWKS fetch budget (one per 2 s) may refuse the very next fetch
+        c, r = connect(client, h, keycloak.token("alice"))
+        if r["ok"] or time.time() > deadline:
+            break
+        assert_gw(r["error"], "GW-A015", "unavailable")
+        time.sleep(0.5)
     assert r["ok"], r
     assert [s["state"] for s in h.sessions()] == ["BOUND"]
 
@@ -922,11 +930,16 @@ def test_signature_verification_runs_outside_the_issuer_lock(host, client, keycl
     h = host()
     c, r = connect(client, h, keycloak.token("alice"))  # warms the JWKS cache
     assert r["ok"], r
-    h.ok("arm jwks.verify 2")  # releases once two connects are inside verification together
+    # The point releases itself only once two connects are inside verification together: with the
+    # issuer lock held across verification, the second never gets there and neither connect returns.
+    h.ok("arm jwks.verify 2")
     a, b = client(), client()
     wa = a.send_async({"op": "attach", "uri": h.uri, "token": keycloak.token("alice"), "alias": "gw"})
     wb = b.send_async({"op": "attach", "uri": h.uri, "token": keycloak.token("bob"), "alias": "gw"})
-    together = h.cmd("wait jwks.verify 2 10000") == "OK"
+    try:
+        ra, rb = wa(timeout=15), wb(timeout=15)
+    except TimeoutError:
+        ra = rb = None
     h.ok("release jwks.verify")  # never leave a connect parked, whatever happened
-    assert together, "the second connect could not verify while the first was verifying"
-    assert wa()["ok"] and wb()["ok"]
+    assert ra is not None, "the second connect could not verify while the first was verifying"
+    assert ra["ok"] and rb["ok"], (ra, rb)

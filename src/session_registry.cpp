@@ -182,6 +182,8 @@ int64_t SessionRegistry::RevokedAt(const std::string &principal) const {
 SweepPlan SessionRegistry::Plan(const SweepInput &in) {
 	std::lock_guard<std::mutex> guard(mu_);
 	SweepPlan plan;
+	const int64_t bind_grace_ms =
+	    in.bind_grace_ms > 0 ? in.bind_grace_ms : std::max<int64_t>(2 * in.interval_ms, 5000);
 	for (auto it = entries_.begin(); it != entries_.end();) {
 		auto &id = it->first;
 		auto &entry = it->second;
@@ -189,7 +191,7 @@ SweepPlan SessionRegistry::Plan(const SweepInput &in) {
 		if (entry.state == SessionState::Bound) {
 			if (!live) {
 				// authn binds before quack inserts the session, so a fresh BOUND entry may not be live yet
-				if (in.now_ms - entry.bound_ms > in.interval_ms) {
+				if (in.now_ms - entry.bound_ms > bind_grace_ms) {
 					plan.reaped.emplace_back(id, entry);
 					it = entries_.erase(it);
 					continue;
@@ -232,6 +234,18 @@ bool SessionRegistry::EraseIfDrained(const std::string &id) {
 		return false;
 	}
 	entries_.erase(it);
+	return true;
+}
+
+bool SessionRegistry::Lookup(const std::string &id, SessionEntry *out) const {
+	std::lock_guard<std::mutex> guard(mu_);
+	auto it = entries_.find(id);
+	if (it == entries_.end()) {
+		return false;
+	}
+	if (out) {
+		*out = it->second;
+	}
 	return true;
 }
 
