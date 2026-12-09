@@ -61,5 +61,7 @@ bool IsReservedObjectName(const std::string &name);
 // the I4 deny list or named quack_*, or "" when there is none. `allow_callbacks` lets the two
 // quack_oauth_server_* callbacks through (quack's own callback connection calls them).
 std::string FindDeniedInPlan(duckdb::LogicalOperator &plan, bool allow_callbacks);
+// What the client is told for a denied function `name` (the catalogue's <what> when empty).
+std::string DeniedFunctionClientWhat(const std::string &name);
 
 } // namespace quack_oauth

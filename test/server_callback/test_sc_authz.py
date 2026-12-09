@@ -529,3 +529,11 @@ def test_the_callbacks_still_work_with_the_bound_guard(host, client, keycloak):
     r = raw(c, "SELECT 42")
     assert r["ok"] and r["rows"] == [["42"]], r
     assert [a for a in h.audit() if a["event"] == "plan_denied"] == []
+
+
+def test_histogram_aggregate_is_not_reserved(host, client, keycloak):
+    """Only the histogram table macros (they call query_table) are reserved, not the aggregate."""
+    h = with_packs(host)
+    c = connect(client, h, keycloak.token("gwadmin"))
+    r = raw(c, "SELECT histogram(p) FROM main.private")
+    assert r["ok"], r

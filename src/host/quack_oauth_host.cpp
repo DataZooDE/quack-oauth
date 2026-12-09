@@ -18,6 +18,7 @@
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/planner/extension_callback.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 
 #include "quack_fetch_collector.hpp"
 #include "quack_server.hpp"
@@ -26,6 +27,7 @@
 #include "quack_uri.hpp"
 
 #include "gw_errors.hpp"
+#include "server_sql_guard.hpp"
 #include "test_hooks.hpp"
 #include "secure_scrub.hpp"
 #include "mbedtls_wrapper.hpp"
@@ -53,6 +55,43 @@ using quack_oauth::GwError;
 using quack_oauth::GwErrorText;
 
 namespace {
+
+// IDENTITY-CONTRACT I4, second layer (second security crew, item 3): runs on every bound plan of
+// every connection, right after binding and before any optimizer (so no optimizer setting turns it
+// off). On any context but the gateway's own (gw_host_context) it refuses a plan that reads a table
+// function or calls a function on the I4 deny list or named quack_*. quack's callback connection
+// (no quack session) may call exactly the two quack_oauth_server_* callbacks.
+void BoundPlanGuard(PlannerExtensionInput &input, BoundStatement &statement) {
+	auto &context = input.context;
+	if (!statement.plan || IsGatewayHostContext(context)) {
+		return;
+	}
+	auto state = GetQuackOauthServer(*context.db);
+	if (!state) {
+		return;
+	}
+	auto session = QuackSessionState::Get(context);
+	auto denied = quack_oauth::FindDeniedInPlan(*statement.plan, !session);
+	if (denied.empty()) {
+		return;
+	}
+	QuackOauthAuditRecord record;
+	record.event = "plan_denied";
+	record.error_id = quack_oauth::GwErrorId(GwError::A011);
+	record.code = quack_oauth::GwErrorCode(GwError::A011);
+	record.detail = "reserved function " + denied;
+	string connection_id;
+	if (session) {
+		connection_id = session->ConnectionId();
+		for (auto &entry : QuackOauthRegistry(*state).Snapshot()) {
+			if (entry.first == connection_id) {
+				record.principal = entry.second.principal;
+			}
+		}
+	}
+	QuackOauthAudit(*state, record, connection_id);
+	throw InvalidInputException(GwErrorText(GwError::A011, quack_oauth::DeniedFunctionClientWhat(denied)));
+}
 
 // The sentinel never heartbeats; only our sweeper checks leases, and it skips the sentinel.
 constexpr idx_t kSentinelHeartbeatS = 10ull * 365 * 24 * 3600;
@@ -192,6 +231,10 @@ void QuackOauthHost::StartInternal() {
 		db_config.encryption_util = make_shared_ptr<CsprngEncryptionUtil>();
 	}
 	db_config.GetCallbackManager().Register(make_shared_ptr<ProfilingOffForEveryConnection>());
+	// I4 second layer, before quack can accept a connection. A no-op until this host serves.
+	PlannerExtension plan_guard;
+	plan_guard.post_bind_function = BoundPlanGuard;
+	PlannerExtension::Register(db_config, plan_guard);
 	auto token = RandomHexToken();
 	try {
 		state = ConfigureQuackOauthServer(db, options.identity, token);

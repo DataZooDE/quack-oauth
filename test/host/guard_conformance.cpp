@@ -4,8 +4,8 @@
 // reaching quack_active_connections() (or, where only a name can sit, a reserved name). Every one
 // must be refused by BOTH I4 layers on their own:
 //   - the parser walk (CheckDenyByKind): GW-A011, for every statement;
-//   - the bound-plan guard (FindDeniedInPlan, run where the gateway runs it: as a pre-optimizer
-//     extension): finds the reserved leaf, for every statement that gets a plan. Where DuckDB's
+//   - the bound-plan guard (FindDeniedInPlan, run where the gateway runs it: a planner extension's
+//     post_bind, before any optimizer): finds the reserved leaf, for every statement that gets a plan. Where DuckDB's
 //     binder refuses the statement itself (no subqueries in AT/USING KEY/PIVOT IN), that refusal is
 //     pinned instead, so a bump that starts accepting them turns this test red.
 //
@@ -24,7 +24,7 @@
 #include "duckdb.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
-#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "server_sql_guard.hpp"
 
 using namespace duckdb;
@@ -34,6 +34,8 @@ namespace {
 const std::string Q = "(SELECT max(connection_id) FROM quack_active_connections())";
 const std::string N = "(SELECT count(*) FROM quack_active_connections())";
 const std::string F = "quack_some_future_function()";
+// a quack scalar that exists, for slots where DuckDB's binder refuses subqueries
+const std::string S = "quack_nop_authorization('a', 'b')";
 
 enum class Bound {
 	Deny,           // planned: the bound guard must find the reserved leaf
@@ -71,7 +73,8 @@ std::vector<Case> Cases() {
 	    {"between", "SELECT 1 BETWEEN 0 AND length(" + Q + ")", Bound::Deny},
 	    {"cast", "SELECT CAST(" + Q + " AS VARCHAR)", Bound::Deny},
 	    {"collate", "SELECT " + Q + " COLLATE nocase", Bound::Deny},
-	    {"lambda", "SELECT list_transform([1], x -> " + Q + ")", Bound::Deny},
+	    {"lambda", "SELECT list_transform([1], lambda x: " + Q + ")", Bound::BinderRefuses},
+	    {"lambda_scalar", "SELECT list_transform([1], lambda x: " + S + ")", Bound::Deny},
 	    {"star_replace", "SELECT * REPLACE (" + Q + " AS x) FROM (SELECT 1 x)", Bound::Deny},
 	    {"in_subquery", "SELECT 1 IN (SELECT 1 FROM quack_active_connections())", Bound::Deny},
 	    {"exists", "SELECT EXISTS (SELECT 1 FROM quack_active_connections())", Bound::Deny},
@@ -85,13 +88,14 @@ std::vector<Case> Cases() {
 	    {"join_nearest_ranking", "SELECT * FROM (SELECT 1 y) a JOIN (SELECT 1 y) b NEAREST BY DISTANCE (" + Q + ")",
 	     Bound::Deny},
 	    {"pivot_for", "SELECT * FROM (SELECT 1 x) PIVOT (count(*) FOR (" + Q + ") IN ('a'))", Bound::Deny},
-	    {"pivot_aggregate", "SELECT * FROM (SELECT 1 x) PIVOT (max(" + Q + ") FOR x IN (1))", Bound::Deny},
+	    {"pivot_aggregate", "SELECT * FROM (SELECT 1 x) PIVOT (max(" + Q + ") FOR x IN (1))", Bound::BinderRefuses},
+	    {"pivot_aggregate_scalar", "SELECT * FROM (SELECT 1 x) PIVOT (max(" + S + ") FOR x IN (1))", Bound::Deny},
 	    {"pivot_source", "SELECT * FROM (SELECT * FROM quack_active_connections()) PIVOT (count(*) FOR state IN ('a'))",
 	     Bound::Deny},
 	    {"pivot_in_entry", "SELECT * FROM (SELECT 'a' x) PIVOT (count(*) FOR x IN ('a', " + Q + "))",
 	     Bound::BinderRefuses},
 	    {"base_table_at", "SELECT * FROM t AT (VERSION => " + Q + ")", Bound::BinderRefuses},
-	    {"base_table_at_scalar", "SELECT * FROM t AT (VERSION => " + F + ")", Bound::BinderRefuses},
+	    {"base_table_at_scalar", "SELECT * FROM t AT (VERSION => " + S + ")", Bound::BinderRefuses},
 	    {"values", "SELECT * FROM (VALUES (" + Q + "))", Bound::Deny},
 	    {"table_function_subquery", "SELECT * FROM summary((SELECT connection_id FROM quack_active_connections()))",
 	     Bound::Deny},
@@ -114,18 +118,25 @@ std::vector<Case> Cases() {
 	    // DML
 	    {"insert_select", "INSERT INTO t SELECT connection_id FROM quack_active_connections()", Bound::Deny},
 	    {"insert_values", "INSERT INTO t VALUES (" + Q + ")", Bound::Deny},
-	    {"insert_returning", "INSERT INTO t VALUES ('a') RETURNING " + Q, Bound::Deny},
-	    {"insert_on_conflict_set", "INSERT INTO tk VALUES ('a', 'b') ON CONFLICT (k) DO UPDATE SET v = " + Q, Bound::Deny},
+	    {"insert_returning", "INSERT INTO t VALUES ('a') RETURNING " + Q, Bound::BinderRefuses},
+	    {"insert_returning_scalar", "INSERT INTO t VALUES ('a') RETURNING " + S, Bound::Deny},
+	    {"insert_on_conflict_set", "INSERT INTO tk VALUES ('a', 'b') ON CONFLICT (k) DO UPDATE SET v = " + Q, Bound::BinderRefuses},
+	    {"insert_on_conflict_set_scalar", "INSERT INTO tk VALUES ('a', 'b') ON CONFLICT (k) DO UPDATE SET v = " + S, Bound::Deny},
 	    {"insert_on_conflict_where",
 	     "INSERT INTO tk VALUES ('a', 'b') ON CONFLICT (k) DO UPDATE SET v = 'x' WHERE " + Q + " IS NOT NULL",
+	     Bound::BinderRefuses},
+	    {"insert_on_conflict_where_scalar",
+	     "INSERT INTO tk VALUES ('a', 'b') ON CONFLICT (k) DO UPDATE SET v = 'x' WHERE " + S + " IS NOT NULL",
 	     Bound::Deny},
 	    {"update_set", "UPDATE t SET p = " + Q, Bound::Deny},
 	    {"update_where", "UPDATE t SET p = 'x' WHERE " + Q + " IS NOT NULL", Bound::Deny},
 	    {"update_from", "UPDATE t SET p = c.connection_id FROM quack_active_connections() c", Bound::Deny},
-	    {"update_returning", "UPDATE t SET p = 'x' RETURNING " + Q, Bound::Deny},
+	    {"update_returning", "UPDATE t SET p = 'x' RETURNING " + Q, Bound::BinderRefuses},
+	    {"update_returning_scalar", "UPDATE t SET p = 'x' RETURNING " + S, Bound::Deny},
 	    {"delete_where", "DELETE FROM t WHERE p = " + Q, Bound::Deny},
 	    {"delete_using", "DELETE FROM t USING quack_active_connections() c WHERE t.p = c.connection_id", Bound::Deny},
-	    {"delete_returning", "DELETE FROM t RETURNING " + Q, Bound::Deny},
+	    {"delete_returning", "DELETE FROM t RETURNING " + Q, Bound::BinderRefuses},
+	    {"delete_returning_scalar", "DELETE FROM t RETURNING " + S, Bound::Deny},
 	    {"merge_source",
 	     "MERGE INTO t USING (SELECT connection_id AS p FROM quack_active_connections()) s ON t.p = s.p "
 	     "WHEN NOT MATCHED THEN INSERT VALUES (s.p)",
@@ -157,7 +168,7 @@ std::vector<Case> Cases() {
 	    {"alter_set_default", "ALTER TABLE t ALTER COLUMN p SET DEFAULT " + F, Bound::NotPlanned},
 	    {"alter_type_using", "ALTER TABLE t ALTER p TYPE VARCHAR USING " + F, Bound::NotPlanned},
 	    {"create_type_enum_query", "CREATE TYPE e AS ENUM (SELECT connection_id FROM quack_active_connections())",
-	     Bound::NotPlanned},
+	     Bound::Deny},
 	    {"create_secret_option", "CREATE SECRET s (TYPE http, BEARER_TOKEN " + F + ")", Bound::NotPlanned},
 	    // names in FROM (F6)
 	    {"log_view", "SELECT * FROM duckdb_logs", Bound::Deny},
@@ -174,9 +185,9 @@ std::vector<Case> Cases() {
 std::string g_found;
 bool g_planned = false;
 
-void Capture(OptimizerExtensionInput &, unique_ptr<LogicalOperator> &plan) {
+void Capture(PlannerExtensionInput &, BoundStatement &statement) {
 	g_planned = true;
-	g_found = quack_oauth::FindDeniedInPlan(*plan, false);
+	g_found = statement.plan ? quack_oauth::FindDeniedInPlan(*statement.plan, false) : std::string();
 }
 
 } // namespace
@@ -192,9 +203,9 @@ TEST_CASE("every parser slot is refused by the parser walk (I4, layer 1)", "[con
 
 TEST_CASE("every planned slot is refused by the bound-plan guard on its own (I4, layer 2)", "[conformance]") {
 	DBConfig config;
-	OptimizerExtension capture;
-	capture.pre_optimize_function = Capture;
-	OptimizerExtension::Register(config, capture);
+	PlannerExtension capture;
+	capture.post_bind_function = Capture;
+	PlannerExtension::Register(config, capture);
 	DuckDB db(nullptr, &config);
 	Connection con(db);
 	REQUIRE(!con.Query("CREATE TABLE t (p VARCHAR); CREATE TABLE tk (k VARCHAR PRIMARY KEY, v VARCHAR)")->HasError());
@@ -209,6 +220,7 @@ TEST_CASE("every planned slot is refused by the bound-plan guard on its own (I4,
 			error = ErrorData(ex).RawMessage();
 		}
 		INFO("error: " << error);
+		INFO("bound guard found: " << g_found);
 		switch (c.bound) {
 		case Bound::Deny:
 			CHECK(error.empty());
