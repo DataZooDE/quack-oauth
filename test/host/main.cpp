@@ -168,6 +168,9 @@ struct Args {
 	// SQL contains text; "pack.tool=<sql>" rewrites to sql; "pack.tool" throws.
 	vector<std::pair<string, string>> hook_limit, hook_deny, hook_rewrite;
 	vector<string> hook_throw;
+	// "--hook-reenter <method>": on demo.orders the hook calls a host method (F8 re-entry test):
+	// sweep, stop-quack, stop or register.
+	vector<string> hook_reenter;
 	// G4 stand-in: "pack.tool" -> roles allowed to call it (empty: registered, nobody but admins).
 	std::map<string, std::set<string>> tools;
 };
@@ -207,6 +210,8 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 			list.emplace_back(spec.substr(0, eq), eq == string::npos ? string() : spec.substr(eq + 1));
 		} else if (a == "--hook-throw") {
 			args.hook_throw.push_back(next());
+		} else if (a == "--hook-reenter") {
+			args.hook_reenter.push_back(next());
 		} else if (a == "--tool") {
 			// pack.tool=role1,role2
 			auto spec = next();
@@ -433,6 +438,29 @@ int main(int argc, char **argv) {
 			host->RegisterAuthorizationHook([kv, tool_of](const QuackOauthAuthzContext &ctx) {
 				return tool_of(ctx) == kv.first ? QuackOauthAuthzDecision::Rewrite(kv.second)
 				                                : QuackOauthAuthzDecision::Allow();
+			});
+		}
+		for (auto &method : args.hook_reenter) {
+			auto *h = host.get();
+			host->RegisterAuthorizationHook([method, tool_of, h](const QuackOauthAuthzContext &ctx) {
+				if (tool_of(ctx) != "demo.orders") {
+					return QuackOauthAuthzDecision::Allow();
+				}
+				try {
+					if (method == "sweep") {
+						h->SweepNow();
+					} else if (method == "stop-quack") {
+						h->StopQuackServer("stopped from a hook (test)");
+					} else if (method == "stop") {
+						h->Stop();
+					} else if (method == "register") {
+						h->RegisterAuthorizationHook(
+						    [](const QuackOauthAuthzContext &) { return QuackOauthAuthzDecision::Allow(); });
+					}
+				} catch (std::exception &) {
+					// swallowed on purpose: the re-entry must be refused even if the hook ignores the error
+				}
+				return QuackOauthAuthzDecision::Allow();
 			});
 		}
 		for (auto &name : args.hook_throw) {

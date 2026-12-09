@@ -88,3 +88,19 @@ def test_introspection_is_not_passed_to_hooks(host, client, keycloak):
     h = with_packs(host, "--hook-deny", "duckdb_=A005")
     c = connect(client, h, keycloak.token("alice"))
     assert c.query("SELECT * FROM gw.demo.orders(1)")["ok"]
+
+
+@pytest.mark.parametrize("method", ["sweep", "stop-quack", "stop", "register"])
+def test_a_hook_cannot_reenter_the_host(host, client, keycloak, method):
+    """F8: a hook runs on quack's request thread; calling host lifecycle or sweep methods from it
+    could deadlock (tick_mu vs statement locks) or stop the server under the request. The host
+    refuses the call, and the statement fails closed even if the hook swallows the error."""
+    h = with_packs(host, "--hook-reenter", method)
+    c = connect(client, h, keycloak.token("alice"))
+    r = c.query("SELECT * FROM gw.demo.orders(2)")
+    assert_gw(r["error"], "GW-A005", "forbidden")
+    assert audit_detail(h, "GW-A005") == ["authorization hook re-entered the host"]
+    assert sapcalls(h) == 0
+    assert h.ok("serving") == "true"
+    h.ok("sweep")  # not wedged
+    connect(client, h, keycloak.token("bob"))  # authn still works
