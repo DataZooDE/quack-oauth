@@ -171,7 +171,7 @@ QuackOauthHost::QuackOauthHost(DatabaseInstance &db_p, QuackOauthHostOptions opt
 }
 
 QuackOauthHost::~QuackOauthHost() {
-	Stop();
+	StopInternal(); // never throws the hook re-entry error from a destructor
 }
 
 const char *QuackOauthHost::QuackCommit() {
@@ -341,6 +341,11 @@ void QuackOauthHost::Dispose(shared_ptr<QuackConnection> connection) {
 }
 
 void QuackOauthHost::Stop() {
+	QuackOauthRefuseFromHook("QuackOauthHost::Stop");
+	StopInternal();
+}
+
+void QuackOauthHost::StopInternal() {
 	{
 		std::lock_guard<std::mutex> guard(sweeper_mu);
 		sweeper_stop = true;
@@ -371,6 +376,7 @@ void QuackOauthHost::Stop() {
 }
 
 bool QuackOauthHost::StopQuackServer(const string &reason) {
+	QuackOauthRefuseFromHook("QuackOauthHost::StopQuackServer");
 	std::lock_guard<std::mutex> guard(tick_mu);
 	if (!host_connection) {
 		return false;
@@ -423,6 +429,7 @@ void QuackOauthHost::SweeperLoop() {
 }
 
 void QuackOauthHost::SweepNow() {
+	QuackOauthRefuseFromHook("QuackOauthHost::SweepNow");
 	Tick();
 }
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdexcept>
+
 // Server-callback mode (erpl-gateway IDENTITY-CONTRACT v3, I0-I8).
 //
 // quack 3bc63c0 runs `SELECT <quack_authentication_function>(id, auth, server_token)` when a client
@@ -180,7 +182,26 @@ struct QuackOauthAuthzDecision {
 // Called on quack's request threads, concurrently; must be thread-safe. A rewrite is checked again
 // exactly like client SQL (I4 deny by kind; for non-admins one statement in the §3 grammar calling
 // the same pack.tool); a rewrite that fails is refused with GW-A006, a hook that throws with GW-A005.
+// A hook must not call back into the host (F8): QuackOauthHost::Stop, StopQuackServer, SweepNow and
+// RegisterAuthorizationHook throw QuackOauthHookReentry when called from a hook on its thread, and
+// the statement is refused with GW-A005 even if the hook swallows that error. A hook must not run SQL
+// that reaches the callbacks either (that cannot be detected per thread).
+//
+// A hook must also not block on anything the gateway's own connection or the sweeper may hold.
 using QuackOauthAuthorizationHook = std::function<QuackOauthAuthzDecision(const QuackOauthAuthzContext &)>;
+
+// Thrown by the host methods a hook must not call (see above).
+class QuackOauthHookReentry : public std::runtime_error {
+public:
+	explicit QuackOauthHookReentry(const string &method)
+	    : std::runtime_error("quack_oauth: " + method + " must not be called from an authorization hook") {
+	}
+};
+
+// True while an authorization hook runs on this thread. Host methods call RefuseFromHook first.
+bool QuackOauthInAuthorizationHook();
+// Throws QuackOauthHookReentry (and marks the running hook's statement refused) when called from a hook.
+void QuackOauthRefuseFromHook(const char *method);
 
 // Appends `hook`; hooks run in registration order, each on the previous one's rewrite. Safe while
 // serving: a statement uses the hook list as it was when its authorization started.

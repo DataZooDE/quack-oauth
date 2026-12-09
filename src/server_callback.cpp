@@ -126,7 +126,35 @@ public:
 	shared_ptr<const vector<QuackOauthAuthorizationHook>> hooks = make_shared_ptr<vector<QuackOauthAuthorizationHook>>();
 };
 
+namespace {
+thread_local bool tl_in_hook = false;
+thread_local bool tl_hook_reentered = false;
+
+// Marks this thread as running a hook for the hook call's lifetime (exception-safe).
+struct InHookScope {
+	InHookScope() {
+		tl_in_hook = true;
+		tl_hook_reentered = false;
+	}
+	~InHookScope() {
+		tl_in_hook = false;
+	}
+};
+} // namespace
+
+bool QuackOauthInAuthorizationHook() {
+	return tl_in_hook;
+}
+
+void QuackOauthRefuseFromHook(const char *method) {
+	if (tl_in_hook) {
+		tl_hook_reentered = true;
+		throw QuackOauthHookReentry(method);
+	}
+}
+
 void RegisterAuthorizationHook(QuackOauthServerState &state, QuackOauthAuthorizationHook hook) {
+	QuackOauthRefuseFromHook("RegisterAuthorizationHook");
 	if (!hook) {
 		throw InvalidInputException("quack_oauth: an authorization hook must be callable");
 	}
@@ -495,11 +523,19 @@ string RunAuthorizationHooks(QuackOauthServerState &state, const QuackOauthPrinc
 	for (auto &hook : *hooks) {
 		QuackOauthAuthzDecision decision;
 		bool failed = false;
-		try {
-			QuackOauthAuthzContext ctx {who, admin, effective, grammar.pack, grammar.tool};
-			decision = hook(ctx);
-		} catch (...) {
-			failed = true;
+		bool reentered = false;
+		{
+			InHookScope scope;
+			try {
+				QuackOauthAuthzContext ctx {who, admin, effective, grammar.pack, grammar.tool};
+				decision = hook(ctx);
+			} catch (...) {
+				failed = true;
+			}
+			reentered = tl_hook_reentered; // also when the hook swallowed the QuackOauthHookReentry
+		}
+		if (reentered) {
+			deny(GwError::A005, "authorization hook re-entered the host");
 		}
 		if (failed) {
 			deny(GwError::A005, "authorization hook failed");
