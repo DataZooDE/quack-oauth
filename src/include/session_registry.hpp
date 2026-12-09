@@ -86,7 +86,8 @@ public:
 	explicit SessionRegistry(RegistryLimits limits);
 
 	// Admits a verified session in one step under the registry mutex (I3, I6, I7): refuses a token
-	// issued at or before its principal's last revocation (verified iat), one that has expired by now,
+	// issued before min_iat_s or at or before its principal's last revocation (verified iat, both
+	// widened by clock_skew_s), one that has expired by now,
 	// a duplicate id (first write wins), a full revocation list, and the global and per-principal caps
 	// (BOUND and TERMINATING entries count; nothing is evicted). Only verified tokens get here, so an
 	// unauthenticated peer can never hold a slot.

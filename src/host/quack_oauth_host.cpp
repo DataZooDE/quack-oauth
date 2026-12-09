@@ -54,6 +54,9 @@ using quack_oauth::GwErrorText;
 
 namespace {
 
+// The sentinel never heartbeats; only our sweeper checks leases, and it skips the sentinel.
+constexpr idx_t kSentinelHeartbeatS = 10ull * 365 * 24 * 3600;
+
 string RandomHexToken() {
 	unsigned char bytes[32];
 	if (RAND_bytes(bytes, sizeof(bytes)) != 1) {
@@ -242,6 +245,11 @@ void QuackOauthHost::StartInternal() {
 		server = &created;
 		listen_uri = created.ListenUri().Uri();
 		canonical_uri = created.ListenUri().CanonicalUri();
+		// F3: quack exposes no instance identity, so we plant one. The sentinel is a quack connection
+		// with a random id nobody else knows (a PREPARE on it would still get GW-A012); only this
+		// QuackServer instance lists it, so a server re-created at the same URI is told apart.
+		sentinel_id = RandomHexToken();
+		created.CreateNewConnection(sentinel_id, QUACK_OAUTH_HOST_SENTINEL_CLIENT, kSentinelHeartbeatS);
 		serving = true;
 	} catch (...) {
 		quack_oauth::SecureScrub(token);
@@ -268,6 +276,7 @@ void QuackOauthHost::CleanupLoop() {
 		auto next = std::move(doomed.front());
 		doomed.pop_front();
 		lock.unlock();
+		QUACK_OAUTH_PAUSE("cleanup.before_destroy");
 		next.reset(); // may block until the interrupted statement's producer ends
 		lock.lock();
 	}
@@ -282,7 +291,10 @@ void QuackOauthHost::Dispose(shared_ptr<QuackConnection> connection) {
 			return;
 		}
 	}
-	connection.reset(); // backpressure: the sweeper waits instead of piling up teardown work
+	// Backpressure: the sweeper waits instead of piling up teardown work. Never under tick_mu (F8):
+	// Tick hands its connections over only after releasing it.
+	QUACK_OAUTH_PAUSE("teardown.inline");
+	connection.reset();
 }
 
 void QuackOauthHost::Stop() {
@@ -380,7 +392,8 @@ void QuackOauthHost::StopServingLocked(const string &reason) {
 	QuackStorageExtensionInfo::GetState(db).StopServer(*host_connection->context, QuackUri(listen_uri));
 }
 
-void QuackOauthHost::Terminate(QuackServer &quack, const string &connection_id, quack_oauth::TerminateReason reason) {
+void QuackOauthHost::Terminate(QuackServer &quack, const string &connection_id, quack_oauth::TerminateReason reason,
+                               vector<shared_ptr<QuackConnection>> &doomed_out) {
 	// Step 1 (TERMINATING) is done by the registry before we get here.
 	auto connection = quack.GetConnection(connection_id);
 	if (connection) {
@@ -409,13 +422,25 @@ void QuackOauthHost::Terminate(QuackServer &quack, const string &connection_id, 
 	record.detail = quack_oauth::TerminateReasonName(reason);
 	QuackOauthAudit(*state, record, connection_id);
 	if (connection) {
-		// ~QuackConnection joins the statement's producer; the cleanup worker takes that wait.
-		Dispose(std::move(connection));
+		// ~QuackConnection joins the statement's producer: released by the caller after tick_mu (F8).
+		doomed_out.push_back(std::move(connection));
 	}
 }
 
 void QuackOauthHost::Tick() {
-	std::lock_guard<std::mutex> guard(tick_mu);
+	vector<shared_ptr<QuackConnection>> doomed_here;
+	{
+		std::lock_guard<std::mutex> guard(tick_mu);
+		TickLocked(doomed_here);
+	}
+	// F8: no QuackConnection is ever destroyed under tick_mu (~QuackConnection may wait for a producer
+	// in a long SAP call); the cleanup worker takes them, or this thread once its queue is full.
+	for (auto &connection : doomed_here) {
+		Dispose(std::move(connection));
+	}
+}
+
+void QuackOauthHost::TickLocked(vector<shared_ptr<QuackConnection>> &doomed_here) {
 	if (!serving) {
 		return;
 	}
@@ -424,9 +449,11 @@ void QuackOauthHost::Tick() {
 		StopServingLocked(which + " drifted");
 		return;
 	}
-	// Re-resolve the server on every tick. quack exposes no lookup by URI, so the pointer from
-	// CreateServer is trusted only while quack still lists our URI (quack_stop, denied by I4, is the
-	// only other way to remove it).
+	// Re-resolve the server on every tick, by instance (F3). quack exposes no lookup by URI and no
+	// instance id, so the pointer from CreateServer is trusted only while quack still lists our
+	// sentinel connection on our URI: a server stopped and re-created at the same URI does not have
+	// it. Every stop through the host holds tick_mu; quack_stop is denied by I4 (parser walk and the
+	// bound-plan guard), the only other way to remove the server.
 	auto &info = QuackStorageExtensionInfo::GetState(db);
 	bool present = false;
 	for (auto &snapshot : info.ListServers()) {
@@ -446,6 +473,18 @@ void QuackOauthHost::Tick() {
 		server = nullptr;
 		return;
 	}
+	auto snapshots = info.GetActiveConnectionSnaps();
+	bool ours = false;
+	for (auto &snapshot : snapshots) {
+		if (snapshot.server_id == canonical_uri && snapshot.connection_id == sentinel_id) {
+			ours = true;
+		}
+	}
+	if (!ours) {
+		// fail closed: stop whatever now listens on our URI, never touch the old pointer
+		StopServingLocked("the quack server was replaced");
+		return;
+	}
 	auto &quack = *server;
 
 	quack_oauth::SweepInput input;
@@ -454,8 +493,8 @@ void QuackOauthHost::Tick() {
 	input.interval_ms = QuackOauthConfig(*state).sweep_interval_ms;
 	input.idle_timeout_ms = QuackOauthConfig(*state).idle_timeout_s * 1000;
 	const auto now = steady_clock::now();
-	for (auto &snapshot : info.GetActiveConnectionSnaps()) {
-		if (snapshot.server_id != canonical_uri) {
+	for (auto &snapshot : snapshots) {
+		if (snapshot.server_id != canonical_uri || snapshot.connection_id == sentinel_id) {
 			continue;
 		}
 		input.live_ids.insert(snapshot.connection_id);
@@ -469,10 +508,10 @@ void QuackOauthHost::Tick() {
 	}
 	auto plan = QuackOauthRegistry(*state).Plan(input);
 	for (auto &item : plan.terminate) {
-		Terminate(quack, item.first, item.second);
+		Terminate(quack, item.first, item.second, doomed_here);
 	}
 	for (auto &id : plan.orphans) {
-		Terminate(quack, id, quack_oauth::TerminateReason::Orphan);
+		Terminate(quack, id, quack_oauth::TerminateReason::Orphan, doomed_here);
 	}
 	for (auto &id : plan.finish) {
 		QuackOauthRegistry(*state).EraseIfDrained(id);

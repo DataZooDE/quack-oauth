@@ -22,6 +22,10 @@ namespace duckdb {
 class QuackServer;
 class QuackConnection;
 
+// client_id_hash of the host's instance sentinel (F3), a quack connection that is never a client
+// session. It shows up in quack_active_connections(); tooling that counts sessions skips it.
+constexpr const char *QUACK_OAUTH_HOST_SENTINEL_CLIENT = "quack-oauth-instance-sentinel";
+
 struct QuackOauthHostOptions {
 	// `quack:<host>:<port>`; port 0 binds any free port (see QuackOauthHost::ListenUri).
 	string listen_uri = "quack:localhost:9494";
@@ -50,6 +54,9 @@ struct QuackOauthSessionInfo {
 //      IssuerRuntime::mu (released across the JWKS fetch), QuackOauthHost::cleanup_mu (released before a
 //      connection is destroyed), the audit sink's lock, the hooks snapshot lock, the per-database
 //      state map lock.
+// No QuackConnection is destroyed under tick_mu (F8): Tick collects them and releases them after
+// unlocking. StopServer under tick_mu is cheap: quack closes the listener and destroys the server
+// on a detached thread.
 // Separately: QuackOauthServerState::wake_mu -> QuackOauthHost::sweeper_mu (the wake-up), never held
 // with tick_mu; the sweeper takes sweeper_mu only to wait and releases it before Tick. The callbacks
 // (authn/authz, on quack's request threads) never take tick_mu, so quack holding statement.lock
@@ -88,14 +95,18 @@ private:
 	void StartInternal();
 	void SweeperLoop();
 	void Tick();
+	// Under tick_mu. Connections to tear down go to `doomed_here`, released after tick_mu (F8).
+	void TickLocked(vector<shared_ptr<QuackConnection>> &doomed_here);
 	bool CallbacksAreOurs(string &which);
 	bool RandomSourceIsOurs();
 	// Under tick_mu.
 	void StopServingLocked(const string &reason);
-	// Hands a disconnected session to the cleanup worker (~QuackConnection joins its producer).
+	// Hands a disconnected session to the cleanup worker (~QuackConnection joins its producer), or
+	// destroys it on this thread when the queue is full. Never called under tick_mu (F8).
 	void Dispose(shared_ptr<QuackConnection> connection);
 	void CleanupLoop();
-	void Terminate(QuackServer &server, const string &connection_id, quack_oauth::TerminateReason reason);
+	void Terminate(QuackServer &server, const string &connection_id, quack_oauth::TerminateReason reason,
+	               vector<shared_ptr<QuackConnection>> &doomed_out);
 
 	DatabaseInstance &db;
 	QuackOauthHostOptions options;
@@ -105,6 +116,8 @@ private:
 	QuackServer *server = nullptr;
 	string listen_uri;
 	string canonical_uri;
+	// F3: the id of a connection only our QuackServer instance holds (see TickLocked).
+	string sentinel_id;
 
 	std::atomic<bool> serving {false};
 	std::mutex tick_mu;

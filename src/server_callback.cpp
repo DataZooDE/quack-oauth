@@ -105,7 +105,8 @@ public:
 	QuackOauthServerState(QuackOauthServerConfig config_p, const string &token)
 	    : config(std::move(config_p)), server_token(token),
 	      registry(quack_oauth::RegistryLimits {config.max_sessions, config.max_sessions_per_principal,
-                                            config.max_token_lifetime_s, config.max_revocations}) {
+                                            config.max_token_lifetime_s, config.max_revocations,
+                                            config.clock_skew_s, config.min_iat_s}) {
 	}
 	~QuackOauthServerState() {
 		quack_oauth::SecureScrub(server_token);
@@ -402,9 +403,6 @@ void Authenticate(QuackOauthServerState &state, const string &connection_id, con
 	if (parsed->iat > now_s + std::min<int64_t>(state.config.clock_skew_s, 60)) {
 		DenyAuthn(state, GwError::A014, principal, connection_id, "token issued in the future");
 	}
-	if (state.config.min_iat_s > 0 && parsed->iat < state.config.min_iat_s) {
-		DenyAuthn(state, GwError::A003, principal, connection_id, "token issued before the gateway started");
-	}
 	quack_oauth::SessionEntry verified;
 	verified.principal = principal;
 	verified.issuer = parsed->issuer;
@@ -432,6 +430,8 @@ void Authenticate(QuackOauthServerState &state, const string &connection_id, con
 		DenyAuthn(state, GwError::A009, principal, connection_id, "max_sessions_per_principal");
 	case quack_oauth::AdmitStatus::RevocationsFull:
 		DenyAuthn(state, GwError::A009, principal, connection_id, "revocation list full");
+	case quack_oauth::AdmitStatus::BeforeStart:
+		DenyAuthn(state, GwError::A003, principal, connection_id, "token issued before the gateway started");
 	}
 	QUACK_OAUTH_PAUSE("authn.after_bind");
 	QuackOauthAuditRecord ok;
@@ -450,8 +450,12 @@ string Authorize(QuackOauthServerState &state, const string &connection_id, cons
 		AuditDenied(state, "authz_denied", GwError::A003, string(), connection_id);
 		QuackOauthRequestSweep(state);
 		Deny(GwError::A003);
+	case quack_oauth::LookupStatus::Terminating:
+		AuditDenied(state, "authz_denied", GwError::A012, string(), connection_id, "session terminating");
+		Deny(GwError::A012);
 	default:
-		AuditDenied(state, "authz_denied", GwError::A012, string(), connection_id);
+		// F7: quack only asks for ids it holds, so an unknown one is a probe (or the orphan window, I3).
+		AuditDenied(state, "authz_denied", GwError::A012, string(), connection_id, "unknown connection id");
 		Deny(GwError::A012);
 	}
 	auto verdict = quack_oauth::CheckDenyByKind(sql);

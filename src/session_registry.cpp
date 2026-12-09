@@ -46,10 +46,11 @@ std::size_t SessionRegistry::CountPrincipalLocked(const std::string &principal) 
 }
 
 void SessionRegistry::PruneRevocationsLocked(int64_t now_s) {
-	// A token issued at or before a revocation has exp <= iat + horizon <= revoked_at + horizon, so it
-	// has expired once the horizon has passed: forgetting the revocation then is safe.
+	// A token issued at or before a revocation has exp <= iat + horizon <= revoked_at + skew + horizon
+	// (its iat may run up to the skew ahead of our clock), so it has expired once horizon + skew has
+	// passed: forgetting the revocation then is safe (F4).
 	for (auto it = revoked_at_.begin(); it != revoked_at_.end();) {
-		if (now_s - it->second > limits_.revocation_horizon_s) {
+		if (now_s - it->second > limits_.revocation_horizon_s + limits_.clock_skew_s) {
 			it = revoked_at_.erase(it);
 		} else {
 			++it;
@@ -66,8 +67,13 @@ AdmitStatus SessionRegistry::ReserveAndBind(const std::string &id, const Session
 			return AdmitStatus::RevocationsFull;
 		}
 	}
+	// Every "issued before" comparison widens by the skew authn accepts on iat (F4): a token from an IdP
+	// clock running up to clock_skew_s ahead carries an iat up to that much past its real issue time.
+	if (limits_.min_iat_s > 0 && verified.iat_s < limits_.min_iat_s + limits_.clock_skew_s) {
+		return AdmitStatus::BeforeStart;
+	}
 	auto revoked = revoked_at_.find(verified.principal);
-	if (revoked != revoked_at_.end() && verified.iat_s <= revoked->second) {
+	if (revoked != revoked_at_.end() && verified.iat_s <= revoked->second + limits_.clock_skew_s) {
 		return AdmitStatus::Revoked;
 	}
 	if (verified.exp_s <= now_s) {
