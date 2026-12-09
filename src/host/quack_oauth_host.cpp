@@ -448,6 +448,7 @@ void QuackOauthHost::StartInternal() {
 		if (!served.error.empty() || served.rows.size() != 1) {
 			throw InvalidInputException(GwErrorText(GwError::A020, "the gateway could not start quack"));
 		}
+		QUACK_OAUTH_FAIL_POINT("start.after_serve");
 		listen_uri = served.rows[0][0].ToString();
 		auto port_rows = Run(*host_connection, "SELECT (quack_uri_parser($1, $2)).port",
 		                     {Value(listen_uri), Value::BOOLEAN(options.tls)});

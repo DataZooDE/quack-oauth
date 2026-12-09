@@ -104,6 +104,20 @@ target_include_directories(quack_oauth_wire_test PRIVATE
   ${QUACK_OAUTH_ROOT}/src/include)
 target_link_libraries(quack_oauth_wire_test PRIVATE duckdb_static)
 duckdb_link_extensions(quack_oauth_wire_test PRIVATE ${TEST_HOST_EXTENSIONS})
+
+# Host lifecycle and concurrency (concurrency/API crew): real hosts on a LOADed quack, no identity
+# provider needed.
+add_executable(quack_oauth_host_test host_test.cpp host_api_test.cpp)
+target_include_directories(quack_oauth_host_test PRIVATE
+  ${CMAKE_CURRENT_BINARY_DIR}/generated
+  ${DUCKDB_SOURCE_DIR}/src/include
+  ${DUCKDB_SOURCE_DIR}/third_party/catch
+  ${DUCKDB_SOURCE_DIR}/third_party/mbedtls/include
+  ${QUACK_OAUTH_ROOT}/src/include)
+target_compile_definitions(quack_oauth_host_test PRIVATE QUACK_OAUTH_TEST_HOOKS)
+target_link_libraries(quack_oauth_host_test PRIVATE duckdb_static)
+duckdb_link_extensions(quack_oauth_host_test PRIVATE ${TEST_HOST_EXTENSIONS} ${TEST_HOST_CAPABILITIES})
 if(WIN32)
-  set_property(TARGET quack_oauth_guard_conformance quack_oauth_wire_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+  set_property(TARGET quack_oauth_guard_conformance quack_oauth_wire_test quack_oauth_host_test
+               PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()

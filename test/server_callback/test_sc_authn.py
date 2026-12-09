@@ -586,7 +586,9 @@ def test_sweep_during_authn_after_bind_leaves_no_unbound_live_session(host, clie
     c = client()
     wait = c.send_async({"op": "attach", "uri": h.uri, "token": keycloak.token("alice"), "alias": "gw"})
     assert h.ok("wait authn.after_bind 1 30000") == ""
-    time.sleep(1.0)  # the BOUND entry is not live in quack yet; once older than an interval it is reaped
+    # the BOUND entry is not live in quack yet; once older than the bind grace (max(2 x interval, 5 s),
+    # crew F4) it is reaped
+    time.sleep(5.6)
     h.ok("release authn.after_bind")
     r = wait()
     # quack then inserts a session with no registry entry: any statement gets A012, and the next sweep
@@ -596,6 +598,25 @@ def test_sweep_during_authn_after_bind_leaves_no_unbound_live_session(host, clie
         assert not q["ok"]
     assert h.wait_for(lambda: h.live_quack_sessions() == 0, timeout=10)
     assert h.sessions() == []
+
+
+def test_a_session_whose_authn_was_slow_is_not_reaped_before_quack_lists_it(host, client, keycloak):
+    """Crew F4: authn binds before quack inserts the session. A slow audit sink or a busy scheduler can
+    hold authn past one sweep interval; the session must survive that and work."""
+    h = host()  # default sweep interval, 1 s
+    h.ok("arm authn.after_bind 0")
+    c = client()
+    wait = c.send_async({"op": "attach", "uri": h.uri, "token": keycloak.token("alice"), "alias": "gw"})
+    assert h.ok("wait authn.after_bind 1 30000") == ""
+    time.sleep(2.5)  # past two sweep intervals, so a tick surely sees the entry older than one
+    h.ok("release authn.after_bind")
+    r = wait()
+    assert r["ok"], r
+    assert whoami(c).endswith("#" + claims(keycloak.token("alice"))["sub"])
+    time.sleep(1.5)  # more sweeps: still one live, BOUND session
+    assert [s["state"] for s in h.sessions()] == ["BOUND"]
+    assert h.live_quack_sessions() == 1
+    assert whoami(c)
 
 
 def test_statement_on_a_session_revoked_during_authn_gets_a008(host, client, keycloak):
@@ -845,3 +866,67 @@ def test_the_sentinel_is_no_client_session(host, client, keycloak):
     c, _ = connect(client, h, keycloak.token("alice"))
     assert h.live_quack_sessions() == 1
     assert len(h.sessions()) == 1
+
+
+# --- concurrency crew F10: one JWKS deadline, verification outside the issuer lock -------------------
+
+
+class Blackhole:
+    """A JWKS endpoint that accepts connections and never answers."""
+
+    def __init__(self):
+        import socket
+
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.conns = []
+        self.closed = False
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while not self.closed:
+            try:
+                conn, _ = self.sock.accept()
+                self.conns.append(conn)
+            except OSError:
+                return
+
+    def close(self):
+        self.closed = True
+        for c in self.conns:
+            c.close()
+        self.sock.close()
+
+
+def test_a_stuck_jwks_endpoint_costs_a_connect_at_most_jwks_wait_ms(host, client, keycloak):
+    """F10: one deadline for the whole connect: the JWKS HTTP call is bounded by jwks_wait_ms too, not
+    only the wait for someone else's fetch."""
+    hole = Blackhole()
+    try:
+        issuer = f"{claims(keycloak.token('alice'))['iss']}|{AUDIENCE}|http://127.0.0.1:{hole.port}/jwks"
+        h = host("--issuer", issuer, "--jwks-wait-ms", "2000", issuer=False)
+        t0 = time.time()
+        r = client().attach(h.uri, keycloak.token("alice"))
+        took = time.time() - t0
+        assert_gw(r["error"], "GW-A015", "unavailable")
+        assert took < 4.5, took
+        assert h.sessions() == []
+    finally:
+        hole.close()
+
+
+def test_signature_verification_runs_outside_the_issuer_lock(host, client, keycloak):
+    """F10: with the issuer's keys cached, two connects verify their signatures at the same time."""
+    h = host()
+    c, r = connect(client, h, keycloak.token("alice"))  # warms the JWKS cache
+    assert r["ok"], r
+    h.ok("arm jwks.verify 2")  # releases once two connects are inside verification together
+    a, b = client(), client()
+    wa = a.send_async({"op": "attach", "uri": h.uri, "token": keycloak.token("alice"), "alias": "gw"})
+    wb = b.send_async({"op": "attach", "uri": h.uri, "token": keycloak.token("bob"), "alias": "gw"})
+    together = h.cmd("wait jwks.verify 2 10000") == "OK"
+    h.ok("release jwks.verify")  # never leave a connect parked, whatever happened
+    assert together, "the second connect could not verify while the first was verifying"
+    assert wa()["ok"] and wb()["ok"]

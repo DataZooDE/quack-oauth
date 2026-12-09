@@ -176,6 +176,9 @@ struct Args {
 	// "--hook-reenter <method>": on demo.orders the hook calls a host method (F8 re-entry test):
 	// sweep, stop-quack, stop or register.
 	vector<string> hook_reenter;
+	// "--policy-admin throw|sweep": the G4 is_admin policy call throws, or calls host->SweepNow()
+	// (concurrency crew F5: policy call-outs follow the hook rules).
+	string policy_admin;
 	// G4 stand-in: "pack.tool" -> roles allowed to call it (empty: registered, nobody but admins).
 	std::map<string, std::set<string>> tools;
 };
@@ -221,6 +224,8 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 			args.hook_throw.push_back(next());
 		} else if (a == "--hook-reenter") {
 			args.hook_reenter.push_back(next());
+		} else if (a == "--policy-admin") {
+			args.policy_admin = next();
 		} else if (a == "--tool") {
 			// pack.tool=role1,role2
 			auto spec = next();
@@ -423,6 +428,24 @@ int main(int argc, char **argv) {
 		return vector<string>(packs.begin(), packs.end());
 	};
 
+	std::atomic<QuackOauthHost *> policy_host {nullptr};
+	if (!args.policy_admin.empty()) {
+		auto mode = args.policy_admin;
+		options.identity.policy.is_admin = [mode, &policy_host](const QuackOauthPrincipal &) -> bool {
+			if (mode == "throw") {
+				throw std::runtime_error("policy store unavailable (test)");
+			}
+			try {
+				if (auto h = policy_host.load()) {
+					h->SweepNow();
+				}
+			} catch (std::exception &) {
+				// swallowed on purpose: the re-entry must be refused even if the policy ignores the error
+			}
+			return false;
+		};
+	}
+
 	unique_ptr<QuackOauthHost> host;
 	try {
 		host = QuackOauthHost::Start(*db.instance, options);
@@ -432,6 +455,7 @@ int main(int argc, char **argv) {
 		Reply("FAILED " + Json(error.RawMessage()));
 		return 3;
 	}
+	policy_host = host.get();
 	{
 		// B7: the gateway's kind of hook, as a test stand-in.
 		auto tool_of = [](const QuackOauthAuthzContext &ctx) {
@@ -635,6 +659,7 @@ int main(int argc, char **argv) {
 		force_stopper.join();
 	}
 	host->Stop();
+	policy_host = nullptr;
 	host.reset();
 	return 0;
 }

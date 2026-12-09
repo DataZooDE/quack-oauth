@@ -36,7 +36,7 @@ SweepInput Input(int64_t now_s, int64_t now_ms, std::set<std::string> live) {
 	in.now_s = now_s;
 	in.now_ms = now_ms;
 	in.live_ids = std::move(live);
-	in.interval_ms = 5000;
+	in.interval_ms = 2000; // bind grace: max(2 * interval, 5000) = 5000 ms
 	return in;
 }
 
@@ -252,4 +252,37 @@ TEST_CASE("sweep plan: expiry, idle, lease, stale and orphan handling (I6, I7)",
 		left.insert(kv.first);
 	}
 	CHECK(left == std::set<std::string> {"ok", "fresh"});
+}
+
+TEST_CASE("a BOUND session quack has not listed yet survives a slow authn for the bind grace (crew F4)", "[registry]") {
+	SessionRegistry reg(RegistryLimits {});
+	reg.ReserveAndBind("slow", Verified("a", 10000), 0, 1000);
+	SweepInput in;
+	in.now_s = 10;
+	in.interval_ms = 1000; // the default sweep interval
+	in.now_ms = 1000 + 1500; // an audit sink or a busy scheduler held authn 1.5 s past the bind
+	CHECK(reg.Plan(in).reaped.empty());
+	in.now_ms = 1000 + 4999; // grace = max(2 * interval, 5000)
+	CHECK(reg.Plan(in).reaped.empty());
+	in.now_ms = 1000 + 5001;
+	auto plan = reg.Plan(in);
+	REQUIRE(plan.reaped.size() == 1);
+	CHECK(plan.reaped[0].first == "slow");
+
+	SessionRegistry slow_sweeps(RegistryLimits {});
+	slow_sweeps.ReserveAndBind("x", Verified("a", 10000), 0, 0);
+	in.interval_ms = 4000; // a long interval widens the grace to two intervals
+	in.now_ms = 7000;
+	CHECK(slow_sweeps.Plan(in).reaped.empty());
+	in.now_ms = 8001;
+	CHECK(slow_sweeps.Plan(in).reaped.size() == 1);
+}
+
+TEST_CASE("Lookup reads one entry without copying the registry (crew F7)", "[registry]") {
+	SessionRegistry reg(RegistryLimits {});
+	reg.ReserveAndBind("id-1", Verified("alice", 10000), 0, 0);
+	SessionEntry out;
+	CHECK(reg.Lookup("id-1", &out));
+	CHECK(out.principal == "alice");
+	CHECK_FALSE(reg.Lookup("id-2", &out));
 }

@@ -121,11 +121,13 @@ test_host: quack_release
 	cmake -G Ninja -S test/host -B build/test_host -DCMAKE_BUILD_TYPE=$(or $(TEST_HOST_BUILD_TYPE),Release) \
 		-DCMAKE_TOOLCHAIN_FILE=$(VCPKG_TOOLCHAIN_PATH) -DVCPKG_MANIFEST_DIR=$(PROJ_DIR) \
 		$(if $(QUACK_SOURCE_DIR),-DQUACK_SOURCE_DIR=$(QUACK_SOURCE_DIR),) $(TEST_HOST_CMAKE_FLAGS)
-	cmake --build build/test_host --target quack_oauth_test_host quack_oauth_guard_conformance quack_oauth_wire_test -j $(TEST_HOST_JOBS)
+	cmake --build build/test_host --target quack_oauth_test_host quack_oauth_guard_conformance quack_oauth_wire_test quack_oauth_host_test -j $(TEST_HOST_JOBS)
 
 .PHONY: server_callback_test
 server_callback_test: test_host
 	./build/test_host/quack_oauth_wire_test
 	QUACK_OAUTH_QUACK_EXTENSION=$(or $(QUACK_OAUTH_QUACK_EXTENSION),$(PROJ_DIR)build/quack_release/linux_amd64/quack.duckdb_extension) \
 		./build/test_host/quack_oauth_guard_conformance
+	QUACK_OAUTH_QUACK_EXTENSION=$(or $(QUACK_OAUTH_QUACK_EXTENSION),$(PROJ_DIR)build/quack_release/linux_amd64/quack.duckdb_extension) \
+		./build/test_host/quack_oauth_host_test
 	cd test/server_callback && uv run --frozen pytest $(PYTEST_ARGS)

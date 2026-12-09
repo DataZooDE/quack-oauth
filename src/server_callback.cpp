@@ -227,6 +227,7 @@ shared_ptr<QuackOauthServerState> ConfigureQuackOauthServer(DatabaseInstance &db
 }
 
 shared_ptr<QuackOauthServerState> GetQuackOauthServer(DatabaseInstance &db) {
+	QUACK_OAUTH_COUNT("states_lock");
 	std::lock_guard<std::mutex> guard(StatesMutex());
 	auto it = States().find(&db);
 	if (it == States().end()) {
@@ -297,6 +298,7 @@ void QuackOauthRequestSweep(QuackOauthServerState &state) {
 		wakeup = state.wakeup;
 	}
 	if (wakeup) {
+		QUACK_OAUTH_PAUSE("sweep.wakeup");
 		wakeup();
 	}
 }
@@ -412,6 +414,7 @@ quack_oauth::VerifyResult VerifyWithIssuer(QuackOauthServerState &state, IssuerR
 			return quack_oauth::VerifyResult::JwksFetchFailed;
 		}
 	}
+	QUACK_OAUTH_PAUSE("jwks.verify");
 	SingleFlightJwksClient single_flight(http, issuer, lock, wait);
 	quack_oauth::ValidateContext vctx {single_flight, issuer.jwks, issuer.config.jwks_uri};
 	return quack_oauth::ValidateToken(token, opts, vctx);

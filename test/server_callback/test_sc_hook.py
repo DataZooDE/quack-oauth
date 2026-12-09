@@ -104,3 +104,22 @@ def test_a_hook_cannot_reenter_the_host(host, client, keycloak, method):
     assert h.ok("serving") == "true"
     h.ok("sweep")  # not wedged
     connect(client, h, keycloak.token("bob"))  # authn still works
+
+
+# --- concurrency crew F5: G4 policy call-outs follow the hook rules ---------------------------------
+
+
+def test_a_policy_call_that_throws_is_refused_with_a005(host, client, keycloak):
+    h = with_packs(host, "--policy-admin", "throw")
+    r = client().attach(h.uri, keycloak.token("alice"))
+    assert_gw(r["error"], "GW-A005", "forbidden")
+    assert "policy store unavailable" not in r["error"]  # the failure stays server-side
+    assert "policy call failed" in audit_detail(h, "GW-A005")
+    assert sapcalls(h) == 0
+
+
+def test_a_policy_call_that_re_enters_the_host_is_refused_with_a005(host, client, keycloak):
+    h = with_packs(host, "--policy-admin", "sweep")
+    r = client().attach(h.uri, keycloak.token("alice"))
+    assert_gw(r["error"], "GW-A005", "forbidden")
+    assert "policy call re-entered the host" in audit_detail(h, "GW-A005")
