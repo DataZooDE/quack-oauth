@@ -113,8 +113,8 @@ struct QuackOauthServerConfig {
 // weak reference, so dropping it makes both callbacks fail closed.
 class QuackOauthServerState;
 
-// Install server-callback mode for `db`. `server_token` is the token the host hands to
-// CreateServer; it is kept only in memory and scrubbed on destruction. Replaces any earlier state.
+// Install server-callback mode for `db`. `server_token` is the token the host hands to quack_serve;
+// it is kept only in memory and scrubbed on destruction. Replaces any earlier state.
 shared_ptr<QuackOauthServerState> ConfigureQuackOauthServer(DatabaseInstance &db, QuackOauthServerConfig config,
                                                             const string &server_token);
 // Null when the mode is not configured (or the host dropped it).
@@ -125,6 +125,13 @@ const QuackOauthServerConfig &QuackOauthConfig(QuackOauthServerState &state);
 // Writes an audit record (fills ts, key id and the session HMAC from `connection_id` if given).
 void QuackOauthAudit(QuackOauthServerState &state, QuackOauthAuditRecord record, const string &connection_id);
 string QuackOauthSessionHmac(QuackOauthServerState &state, const string &connection_id);
+// §8 instance sentinel (F3). Before it sends its own CONNECTION_REQUEST the host arms a one-time
+// secret; the authentication callback admits exactly one connection presenting it (after the
+// server-token check, so only quack's own callback gets there), records the id quack gave it and
+// disarms. That connection never enters the registry: its statements get GW-A012.
+void QuackOauthArmSentinel(QuackOauthServerState &state, const string &secret);
+// The id the callback saw for the sentinel (empty if none arrived); disarms and scrubs the secret.
+string QuackOauthTakeSentinelId(QuackOauthServerState &state);
 // The sweeper's wake-up: authz/revoke ask for an early tick.
 void QuackOauthSetWakeup(QuackOauthServerState &state, std::function<void()> wakeup);
 void QuackOauthRequestSweep(QuackOauthServerState &state);

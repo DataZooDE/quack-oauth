@@ -6,7 +6,6 @@
 
 #include <chrono>
 #include <set>
-#include <type_traits>
 
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
@@ -15,18 +14,23 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/query_parameters.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 
-#include "quack_fetch_collector.hpp"
-#include "quack_server.hpp"
+// quack's header, for QuackSessionState only: inline, read through the ClientContext. No quack symbol
+// is linked (P27, §8).
 #include "quack_session_state.hpp"
-#include "quack_storage.hpp"
-#include "quack_uri.hpp"
+
+#include "httplib.hpp"
+
+// DuckDB's bundled httplib, OpenSSL flavour (CPPHTTPLIB_OPENSSL_SUPPORT).
+namespace host_http = duckdb_httplib_openssl;
 
 #include "gw_errors.hpp"
+#include "quack_oauth_wire.hpp"
 #include "server_sql_guard.hpp"
 #include "test_hooks.hpp"
 #include "secure_scrub.hpp"
@@ -37,19 +41,6 @@
 #endif
 
 namespace duckdb {
-
-// I6 termination relies on these quack 3bc63c0 members, public but not an API. A quack bump that
-// changes them fails to compile here, before any test runs.
-static_assert(std::is_same<decltype(QuackConnection::statement), QuackStatementState>::value,
-              "quack bump: QuackConnection::statement changed; re-review IDENTITY-CONTRACT I6 step 2");
-static_assert(std::is_same<decltype(QuackStatementState::stream), shared_ptr<QuackResultStream>>::value,
-              "quack bump: QuackStatementState::stream changed; re-review I6 step 2");
-static_assert(std::is_same<decltype(QuackStatementState::lock), annotated_mutex>::value,
-              "quack bump: QuackStatementState::lock changed; re-review I6 step 2");
-static_assert(std::is_same<decltype(QuackConnection::duckdb_connection), unique_ptr<Connection>>::value,
-              "quack bump: QuackConnection::duckdb_connection changed; re-review I6 step 3");
-static_assert(std::is_same<decltype(QuackConnection::lease_lock), annotated_mutex>::value,
-              "quack bump: QuackConnection::lease_lock changed; re-review the lease-dead sweep");
 
 using quack_oauth::GwError;
 using quack_oauth::GwErrorText;
@@ -93,7 +84,8 @@ void BoundPlanGuard(PlannerExtensionInput &input, BoundStatement &statement) {
 	throw InvalidInputException(GwErrorText(GwError::A011, quack_oauth::DeniedFunctionClientWhat(denied)));
 }
 
-// The sentinel never heartbeats; only our sweeper checks leases, and it skips the sentinel.
+// The sentinel never heartbeats: quack checks a lease only when a message for it arrives, and no
+// message ever does.
 constexpr idx_t kSentinelHeartbeatS = 10ull * 365 * 24 * 3600;
 
 string RandomHexToken() {
@@ -164,6 +156,69 @@ void RunHostSql(Connection &connection, const string &sql) {
 	}
 }
 
+// A result drained into rows (DuckDB 2.0 results stream). `error` is set instead of throwing.
+struct Rows {
+	string error;
+	vector<vector<Value>> rows;
+};
+
+Rows Drain(unique_ptr<QueryResult> result) {
+	Rows out;
+	if (result->HasError()) {
+		out.error = result->GetError();
+		return out;
+	}
+	while (auto chunk = result->Fetch()) {
+		if (chunk->size() == 0) {
+			break;
+		}
+		for (idx_t r = 0; r < chunk->size(); r++) {
+			vector<Value> row;
+			for (idx_t c = 0; c < chunk->ColumnCount(); c++) {
+				row.push_back(chunk->GetValue(c, r));
+			}
+			out.rows.push_back(std::move(row));
+		}
+	}
+	if (result->HasError()) {
+		out.error = result->GetError();
+	}
+	return out;
+}
+
+Rows Run(Connection &connection, const string &sql) {
+	return Drain(connection.Query(sql));
+}
+
+// With bound parameters $1, $2, ...: values never enter the SQL text (I1: the query log).
+Rows Run(Connection &connection, const string &sql, vector<Value> values) {
+	// What Connection::Query(sql, args...) does, for a runtime-sized list.
+	identifier_map_t<BoundParameterData> named;
+	for (idx_t i = 0; i < values.size(); i++) {
+		named[Identifier(std::to_string(i + 1))] = BoundParameterData(values[i]);
+	}
+	QueryParameters parameters;
+	parameters.statement_args = named;
+	auto result = Drain(connection.context->Query(sql, parameters));
+	for (auto &value : values) {
+		value = Value();
+	}
+	named.clear();
+	return result;
+}
+
+[[noreturn]] void RefuseToServe(QuackOauthServerState *state, const string &detail, const string &client_what) {
+	if (state) {
+		QuackOauthAuditRecord record;
+		record.event = "serving_refused";
+		record.error_id = quack_oauth::GwErrorId(GwError::A020);
+		record.code = quack_oauth::GwErrorCode(GwError::A020);
+		record.detail = detail;
+		QuackOauthAudit(*state, record, string());
+	}
+	throw InvalidInputException(GwErrorText(GwError::A020, client_what));
+}
+
 } // namespace
 
 QuackOauthHost::QuackOauthHost(DatabaseInstance &db_p, QuackOauthHostOptions options_p)
@@ -218,12 +273,92 @@ bool QuackOauthHost::CallbacksAreOurs(string &which) {
 	return true;
 }
 
-void QuackOauthHost::StartInternal() {
-	QuackUri uri(options.listen_uri, options.tls);
-	if (!options.tls && !uri.IsLocal()) {
-		throw InvalidInputException(GwErrorText(
-		    GwError::A020, "quack may listen on a non-loopback address only with TLS (listen.quack.tls)"));
+void QuackOauthHost::RequireLoadedQuack() {
+	// §8 / P27: quack is the gateway's pinned, LOADed release file. The wire messages and the header
+	// this host uses are verified against one quack build; refuse any other.
+	auto rows = Run(*host_connection, "SELECT extension_version FROM duckdb_extensions() "
+	                                  "WHERE extension_name = 'quack' AND loaded");
+	if (!rows.error.empty() || rows.rows.empty()) {
+		RefuseToServe(state.get(), "quack is not loaded", "quack is not loaded");
 	}
+	auto version = rows.rows[0][0].IsNull() ? string() : rows.rows[0][0].ToString();
+	string expected = QuackCommit();
+	if (expected != "unknown" && version.compare(0, expected.size(), expected) != 0) {
+		RefuseToServe(state.get(), "quack build " + version + " is not " + expected,
+		              "the loaded quack is not the build this gateway was made for");
+	}
+}
+
+QuackOauthHost::SelfAnswer QuackOauthHost::SendToSelf(const string &body) {
+	SelfAnswer answer;
+	auto post = [&](host_http::Client &client) {
+		client.set_connection_timeout(5, 0);
+		client.set_read_timeout(static_cast<time_t>(options.self_message_timeout_s), 0);
+		client.set_write_timeout(5, 0);
+		return client.Post("/quack", body.data(), body.size(), "application/vnd.duckdb");
+	};
+	host_http::Result result;
+	if (options.tls) {
+		// The host's own listener. With the operator's certificate, verify it; quack's self-signed pair
+		// has nothing to verify against (the target is our own listen address).
+		host_http::Client client("https://" + self_host + ":" + std::to_string(self_port));
+		if (options.ssl_cert_file.empty()) {
+			client.enable_server_certificate_verification(false);
+		} else {
+			client.set_ca_cert_path(options.ssl_cert_file.c_str());
+		}
+		result = post(client);
+	} else {
+		host_http::Client client(self_host, self_port);
+		result = post(client);
+	}
+	if (!result) {
+		answer.error = "transport: " + host_http::to_string(result.error());
+		return answer;
+	}
+	if (result->status != 200) {
+		answer.error = "http " + std::to_string(result->status);
+		return answer;
+	}
+	try {
+		auto decoded = quack_oauth::wire::DecodeResponse(result->body);
+		answer.delivered = true;
+		answer.type = decoded.type;
+		answer.error = decoded.error;
+	} catch (std::exception &ex) {
+		answer.error = "undecodable answer";
+	}
+	return answer;
+}
+
+void QuackOauthHost::PlantSentinel() {
+	// F3: quack exposes no instance identity, so we plant one through its own protocol. The sentinel is
+	// a quack connection admitted by our authn callback for a one-time secret, with an id nobody else
+	// knows (a PREPARE on it gets GW-A012); only this quack server instance lists it, so a server
+	// re-created at the same URI is told apart.
+	auto secret = RandomHexToken();
+	QuackOauthArmSentinel(*state, secret);
+	auto request = quack_oauth::wire::EncodeConnectionRequest(secret, DuckDB::LibraryVersion(), DuckDB::Platform(),
+	                                                          QUACK_OAUTH_HOST_SENTINEL_CLIENT, kSentinelHeartbeatS);
+	quack_oauth::SecureScrub(secret);
+	auto answer = SendToSelf(request);
+	quack_oauth::SecureScrub(request);
+	sentinel_id = QuackOauthTakeSentinelId(*state);
+	if (!answer.delivered ||
+	    answer.type != static_cast<uint8_t>(quack_oauth::wire::MessageType::CONNECTION_RESPONSE) || sentinel_id.empty()) {
+		RefuseToServe(state.get(), "the instance sentinel could not connect: " + answer.error,
+		              "the gateway could not verify its quack server");
+	}
+	auto rows = Run(*sweeper_connection, "SELECT server_id FROM quack_active_connections() WHERE connection_id = $1",
+	                {Value(sentinel_id)});
+	if (!rows.error.empty() || rows.rows.size() != 1 || rows.rows[0][0].IsNull()) {
+		RefuseToServe(state.get(), "quack does not list the instance sentinel",
+		              "the gateway could not verify its quack server");
+	}
+	server_id = rows.rows[0][0].ToString();
+}
+
+void QuackOauthHost::StartInternal() {
 	auto &db_config = DBConfig::GetConfig(db);
 	// Installed only where DuckDB has no random source yet; one that is there already, or the
 	// force_mbedtls_unsafe switch, makes the start fail below (RandomSourceIsOurs).
@@ -238,18 +373,37 @@ void QuackOauthHost::StartInternal() {
 	auto token = RandomHexToken();
 	try {
 		state = ConfigureQuackOauthServer(db, options.identity, token);
-		if (!RandomSourceIsOurs()) {
-			QuackOauthAuditRecord record;
-			record.event = "serving_refused";
-			record.error_id = quack_oauth::GwErrorId(GwError::A020);
-			record.code = quack_oauth::GwErrorCode(GwError::A020);
-			record.detail = "random source is not the OpenSSL CSPRNG";
-			QuackOauthAudit(*state, record, string());
-			throw InvalidInputException(
-			    GwErrorText(GwError::A020, "DuckDB's random source is not the gateway's OpenSSL CSPRNG"));
-		}
 		host_connection = make_uniq<Connection>(db);
 		MarkGatewayHostContext(*host_connection->context);
+		sweeper_connection = make_uniq<Connection>(db);
+		MarkGatewayHostContext(*sweeper_connection->context);
+		RequireLoadedQuack();
+		if (!RandomSourceIsOurs()) {
+			RefuseToServe(state.get(), "random source is not the OpenSSL CSPRNG",
+			              "DuckDB's random source is not the gateway's OpenSSL CSPRNG");
+		}
+
+		// quack parses the URI; I8: plain text only on loopback.
+		auto parsed = Run(*host_connection, "SELECT u.host, u.port, u.ipv6 FROM (SELECT quack_uri_parser($1, $2) AS u)",
+		                  {Value(options.listen_uri), Value::BOOLEAN(options.tls)});
+		if (!parsed.error.empty() || parsed.rows.size() != 1) {
+			throw InvalidInputException(GwErrorText(GwError::A020, "the quack listen URI is not valid"));
+		}
+		auto host = parsed.rows[0][0].ToString();
+		auto lower = StringUtil::Lower(host);
+		bool local = lower == "localhost" || host == "127.0.0.1" || host == "::1";
+		if (!options.tls && !local) {
+			throw InvalidInputException(GwErrorText(
+			    GwError::A020, "quack may listen on a non-loopback address only with TLS (listen.quack.tls)"));
+		}
+		bool ipv6 = parsed.rows[0][2].GetValue<bool>();
+		if (host == "0.0.0.0" || host.empty()) {
+			self_host = "127.0.0.1";
+		} else if (host == "::") {
+			self_host = "[::1]";
+		} else {
+			self_host = ipv6 ? "[" + host + "]" : host;
+		}
 
 		// I0: ours, set once. I6: no reconnect cache, short result TTL. I7: the HTTP pool outgrows the
 		// session cap, so slow FETCHes cannot starve new connects.
@@ -273,29 +427,42 @@ void QuackOauthHost::StartInternal() {
 
 		string which;
 		if (!CallbacksAreOurs(which)) {
-			QuackOauthAuditRecord record;
-			record.event = "serving_refused";
-			record.error_id = quack_oauth::GwErrorId(GwError::A020);
-			record.code = quack_oauth::GwErrorCode(GwError::A020);
-			record.detail = which + " is not the gateway's at start";
-			QuackOauthAudit(*state, record, string());
-			throw InvalidInputException(GwErrorText(GwError::A020));
+			RefuseToServe(state.get(), which + " is not the gateway's at start", string());
 		}
 
-		auto &info = QuackStorageExtensionInfo::GetState(db);
-		auto &created =
-		    info.CreateServer(*host_connection->context, uri, token, options.ssl_cert_file, options.ssl_key_file);
-		server = &created;
-		listen_uri = created.ListenUri().Uri();
-		canonical_uri = created.ListenUri().CanonicalUri();
-		// F3: quack exposes no instance identity, so we plant one. The sentinel is a quack connection
-		// with a random id nobody else knows (a PREPARE on it would still get GW-A012); only this
-		// QuackServer instance lists it, so a server re-created at the same URI is told apart.
-		sentinel_id = RandomHexToken();
-		created.CreateNewConnection(sentinel_id, QUACK_OAUTH_HOST_SENTINEL_CLIENT, kSentinelHeartbeatS);
+		// I1 (§8): the token reaches quack as a bound parameter of quack_serve on the host's own
+		// connection: never in the SQL text (the query log), and profiling is off on every connection
+		// the host did not switch on itself. The result row echoes the token: only listen_uri is read,
+		// and the drained rows are scrubbed.
+		string serve_sql = "SELECT listen_uri FROM quack_serve($1, token = $2, disable_ssl = $3, "
+		                   "allow_other_hostname = $4";
+		vector<Value> args {Value(options.listen_uri), Value(token), Value::BOOLEAN(!options.tls),
+		                    Value::BOOLEAN(!local)};
+		if (!options.ssl_cert_file.empty() || !options.ssl_key_file.empty()) {
+			serve_sql += ", ssl_cert_file = $5, ssl_key_file = $6";
+			args.push_back(Value(options.ssl_cert_file));
+			args.push_back(Value(options.ssl_key_file));
+		}
+		serve_sql += ")";
+		auto served = Run(*host_connection, serve_sql, std::move(args));
+		if (!served.error.empty() || served.rows.size() != 1) {
+			throw InvalidInputException(GwErrorText(GwError::A020, "the gateway could not start quack"));
+		}
+		listen_uri = served.rows[0][0].ToString();
+		auto port_rows = Run(*host_connection, "SELECT (quack_uri_parser($1, $2)).port",
+		                     {Value(listen_uri), Value::BOOLEAN(options.tls)});
+		if (!port_rows.error.empty() || port_rows.rows.size() != 1) {
+			throw InvalidInputException(GwErrorText(GwError::A020, "the gateway could not start quack"));
+		}
+		self_port = port_rows.rows[0][0].GetValue<int32_t>();
 		serving = true;
+		PlantSentinel();
 	} catch (...) {
 		quack_oauth::SecureScrub(token);
+		if (serving && sweeper_connection) {
+			serving = false;
+			QuackStopLocked(); // no sweeper yet: nothing else holds tick_mu
+		}
 		throw;
 	}
 	quack_oauth::SecureScrub(token);
@@ -320,29 +487,45 @@ void QuackOauthHost::CleanupLoop() {
 		doomed.pop_front();
 		lock.unlock();
 		QUACK_OAUTH_PAUSE("cleanup.before_destroy");
-		next.reset(); // may block until the interrupted statement's producer ends
+		Terminate(next); // may block until the interrupted statement's producer ends
 		lock.lock();
+		terminating.erase(next.connection_id);
 	}
 }
 
-void QuackOauthHost::Dispose(shared_ptr<QuackConnection> connection) {
+void QuackOauthHost::Dispose(Termination termination) {
 	{
 		std::lock_guard<std::mutex> guard(cleanup_mu);
-		if (!cleanup_stop && doomed.size() < QuackOauthConfig(*state).max_sessions) {
-			doomed.push_back(std::move(connection));
+		if (!terminating.insert(termination.connection_id).second) {
+			return; // queued or in flight already
+		}
+		auto queue_max = options.teardown_queue_max ? options.teardown_queue_max : QuackOauthConfig(*state).max_sessions;
+		if (!cleanup_stop && doomed.size() < queue_max) {
+			doomed.push_back(std::move(termination));
 			cleanup_cv.notify_one();
 			return;
 		}
 	}
 	// Backpressure: the sweeper waits instead of piling up teardown work. Never under tick_mu (F8):
-	// Tick hands its connections over only after releasing it.
+	// Tick hands its sessions over only after releasing it.
 	QUACK_OAUTH_PAUSE("teardown.inline");
-	connection.reset();
+	Terminate(termination);
+	std::lock_guard<std::mutex> guard(cleanup_mu);
+	terminating.erase(termination.connection_id);
 }
 
 void QuackOauthHost::Stop() {
 	QuackOauthRefuseFromHook("QuackOauthHost::Stop");
 	StopInternal();
+}
+
+bool QuackOauthHost::QuackStopLocked() {
+	if (!sweeper_connection || listen_uri.empty()) {
+		return false;
+	}
+	auto rows = Run(*sweeper_connection, "SELECT status FROM quack_stop($1)", {Value(listen_uri)});
+	return rows.error.empty() && !rows.rows.empty() &&
+	       StringUtil::StartsWith(rows.rows[0][0].ToString(), "Stopped listening");
 }
 
 void QuackOauthHost::StopInternal() {
@@ -359,10 +542,9 @@ void QuackOauthHost::StopInternal() {
 	}
 	{
 		std::lock_guard<std::mutex> guard(tick_mu);
-		if (serving && host_connection) {
+		if (serving) {
 			serving = false;
-			server = nullptr;
-			QuackStorageExtensionInfo::GetState(db).StopServer(*host_connection->context, QuackUri(listen_uri));
+			QuackStopLocked();
 		}
 	}
 	{
@@ -378,11 +560,7 @@ void QuackOauthHost::StopInternal() {
 bool QuackOauthHost::StopQuackServer(const string &reason) {
 	QuackOauthRefuseFromHook("QuackOauthHost::StopQuackServer");
 	std::lock_guard<std::mutex> guard(tick_mu);
-	if (!host_connection) {
-		return false;
-	}
-	auto stopped =
-	    QuackStorageExtensionInfo::GetState(db).StopServer(*host_connection->context, QuackUri(listen_uri));
+	auto stopped = QuackStopLocked();
 	if (serving) {
 		StopServingLocked(reason);
 	}
@@ -407,6 +585,19 @@ void QuackOauthHost::RegisterAuthorizationHook(QuackOauthAuthorizationHook hook)
 
 QuackOauthServerState &QuackOauthHost::State() {
 	return *state;
+}
+
+idx_t QuackOauthHost::QuackSessionCount() {
+	Connection connection(db);
+	MarkGatewayHostContext(*connection.context);
+	auto rows = Run(connection,
+	                "SELECT count(*) FROM quack_active_connections() WHERE server_id = $1 AND "
+	                "connection_id IS DISTINCT FROM $2",
+	                {Value(server_id), Value(sentinel_id)});
+	if (!rows.error.empty() || rows.rows.empty()) {
+		throw InvalidInputException(GwErrorText(GwError::A020, "quack's session list is not readable"));
+	}
+	return rows.rows[0][0].GetValue<idx_t>();
 }
 
 void QuackOauthHost::SweeperLoop() {
@@ -441,60 +632,60 @@ void QuackOauthHost::StopServingLocked(const string &reason) {
 	record.detail = reason;
 	QuackOauthAudit(*state, record, string());
 	serving = false;
-	server = nullptr;
-	// Removes quack's server if it is still registered; never touches a pointer we no longer trust.
-	QuackStorageExtensionInfo::GetState(db).StopServer(*host_connection->context, QuackUri(listen_uri));
+	// Removes whatever quack serves on our URI now (ours, or one that replaced it).
+	QuackStopLocked();
 }
 
-void QuackOauthHost::Terminate(QuackServer &quack, const string &connection_id, quack_oauth::TerminateReason reason,
-                               vector<shared_ptr<QuackConnection>> &doomed_out) {
-	// Step 1 (TERMINATING) is done by the registry before we get here.
-	auto connection = quack.GetConnection(connection_id);
-	if (connection) {
-		// Step 2: a FETCH waiting on, or arriving at, this stream gets GW-A008.
-		{
-			annotated_lock_guard<annotated_mutex> guard(connection->statement.lock);
-			if (connection->statement.stream) {
-				connection->statement.stream->buffer.SetError(
-				    ErrorData(ExceptionType::INVALID_INPUT, GwErrorText(GwError::A008)));
-			}
-		}
-		// Step 3.
-		if (connection->duckdb_connection) {
-			connection->duckdb_connection->Interrupt();
-		}
-	}
+void QuackOauthHost::Terminate(const Termination &termination) {
+	auto &id = termination.connection_id;
+	// Step 1 (TERMINATING) is done by the registry before we get here: from then on authz refuses
+	// every statement on this id with GW-A008, whatever quack does (fail closed).
+	// Steps 2+3: quack's own CANCEL ends the running statement (AbortStatement + Interrupt; the client
+	// sees "Interrupted: query was cancelled"). It returns once the producer has stopped.
+	auto cancel = SendToSelf(quack_oauth::wire::EncodeCancel(id));
 	QUACK_OAUTH_PAUSE("sweeper.after_interrupt");
-	// Step 4.
-	quack.DisconnectConnection(connection_id);
+	// Step 4: quack drops the connection.
+	auto disconnect = SendToSelf(quack_oauth::wire::EncodeDisconnect(id));
+	using quack_oauth::wire::MessageType;
+	bool gone = disconnect.delivered && (disconnect.type == static_cast<uint8_t>(MessageType::SUCCESS_RESPONSE) ||
+	                                     disconnect.error == "Invalid connection id" ||
+	                                     disconnect.error == "Connection heartbeat lease expired" ||
+	                                     disconnect.error == "Connection does not exist / already disconnected");
+	if (!gone && serving) {
+		// quack may still hold it: the next tick sees it live and TERMINATING and tries again.
+		QuackOauthAuditRecord record;
+		record.event = "session_termination_retry";
+		record.error_id = quack_oauth::GwErrorId(GwError::A008);
+		record.code = quack_oauth::GwErrorCode(GwError::A008);
+		record.detail = quack_oauth::TerminateReasonName(termination.reason) + string("; cancel ") +
+		                (cancel.delivered ? "answered" : cancel.error) + "; disconnect " + disconnect.error;
+		QuackOauthAudit(*state, record, id);
+		return;
+	}
 	// Step 5, once in-flight statement handlers have drained (else on a later tick).
-	QuackOauthRegistry(*state).EraseIfDrained(connection_id);
+	QuackOauthRegistry(*state).EraseIfDrained(id);
 	QuackOauthAuditRecord record;
 	record.event = "session_terminated";
 	record.error_id = quack_oauth::GwErrorId(GwError::A008);
 	record.code = quack_oauth::GwErrorCode(GwError::A008);
-	record.detail = quack_oauth::TerminateReasonName(reason);
-	QuackOauthAudit(*state, record, connection_id);
-	if (connection) {
-		// ~QuackConnection joins the statement's producer: released by the caller after tick_mu (F8).
-		doomed_out.push_back(std::move(connection));
-	}
+	record.detail = quack_oauth::TerminateReasonName(termination.reason);
+	QuackOauthAudit(*state, record, id);
 }
 
 void QuackOauthHost::Tick() {
-	vector<shared_ptr<QuackConnection>> doomed_here;
+	vector<Termination> work;
 	{
 		std::lock_guard<std::mutex> guard(tick_mu);
-		TickLocked(doomed_here);
+		TickLocked(work);
 	}
-	// F8: no QuackConnection is ever destroyed under tick_mu (~QuackConnection may wait for a producer
-	// in a long SAP call); the cleanup worker takes them, or this thread once its queue is full.
-	for (auto &connection : doomed_here) {
-		Dispose(std::move(connection));
+	// F8: no termination message is sent under tick_mu (quack's CANCEL may wait for a producer in a
+	// long SAP call); the cleanup worker takes them, or this thread once its queue is full.
+	for (auto &termination : work) {
+		Dispose(std::move(termination));
 	}
 }
 
-void QuackOauthHost::TickLocked(vector<shared_ptr<QuackConnection>> &doomed_here) {
+void QuackOauthHost::TickLocked(vector<Termination> &out) {
 	if (!serving) {
 		return;
 	}
@@ -503,15 +694,17 @@ void QuackOauthHost::TickLocked(vector<shared_ptr<QuackConnection>> &doomed_here
 		StopServingLocked(which + " drifted");
 		return;
 	}
-	// Re-resolve the server on every tick, by instance (F3). quack exposes no lookup by URI and no
-	// instance id, so the pointer from CreateServer is trusted only while quack still lists our
-	// sentinel connection on our URI: a server stopped and re-created at the same URI does not have
-	// it. Every stop through the host holds tick_mu; quack_stop is denied by I4 (parser walk and the
-	// bound-plan guard), the only other way to remove the server.
-	auto &info = QuackStorageExtensionInfo::GetState(db);
+	// Re-resolve the server on every tick, by instance (F3). quack exposes no instance id, so our server
+	// is the one that still lists the sentinel connection: a server stopped and re-created at the same
+	// URI does not have it. Every stop through the host holds tick_mu; quack_stop is denied by I4
+	// (parser walk and the bound-plan guard) to every session.
+	auto servers = Run(*sweeper_connection, "SELECT listen_uri FROM quack_server_list()");
+	if (!servers.error.empty()) {
+		throw IOException("quack_server_list failed");
+	}
 	bool present = false;
-	for (auto &snapshot : info.ListServers()) {
-		if (snapshot.listen_uri == listen_uri) {
+	for (auto &row : servers.rows) {
+		if (row[0].ToString() == listen_uri) {
 			present = true;
 		}
 	}
@@ -524,48 +717,43 @@ void QuackOauthHost::TickLocked(vector<shared_ptr<QuackConnection>> &doomed_here
 		record.detail = "the quack server is gone";
 		QuackOauthAudit(*state, record, string());
 		serving = false;
-		server = nullptr;
 		return;
 	}
-	auto snapshots = info.GetActiveConnectionSnaps();
+	auto connections = Run(*sweeper_connection, "SELECT server_id, connection_id FROM quack_active_connections()");
+	if (!connections.error.empty()) {
+		throw IOException("quack_active_connections failed");
+	}
 	bool ours = false;
-	for (auto &snapshot : snapshots) {
-		if (snapshot.server_id == canonical_uri && snapshot.connection_id == sentinel_id) {
+	quack_oauth::SweepInput input;
+	for (auto &row : connections.rows) {
+		auto row_server = row[0].IsNull() ? string() : row[0].ToString();
+		auto row_id = row[1].IsNull() ? string() : row[1].ToString();
+		if (row_server != server_id) {
+			continue;
+		}
+		if (row_id == sentinel_id) {
 			ours = true;
+		} else {
+			input.live_ids.insert(row_id);
 		}
 	}
 	if (!ours) {
-		// fail closed: stop whatever now listens on our URI, never touch the old pointer
+		// fail closed: stop whatever now listens on our URI
 		StopServingLocked("the quack server was replaced");
 		return;
 	}
-	auto &quack = *server;
-
-	quack_oauth::SweepInput input;
+	// §8: a loaded quack exposes no lease state (it checks a lease only when a message arrives); a
+	// client that went silent is reaped by the idle timeout instead. input.lease_dead_ids stays empty.
 	input.now_s = QuackOauthNowS();
 	input.now_ms = QuackOauthNowMs();
 	input.interval_ms = QuackOauthConfig(*state).sweep_interval_ms;
 	input.idle_timeout_ms = QuackOauthConfig(*state).idle_timeout_s * 1000;
-	const auto now = steady_clock::now();
-	for (auto &snapshot : snapshots) {
-		if (snapshot.server_id != canonical_uri || snapshot.connection_id == sentinel_id) {
-			continue;
-		}
-		input.live_ids.insert(snapshot.connection_id);
-		auto connection = quack.GetConnection(snapshot.connection_id);
-		if (connection) {
-			annotated_lock_guard<annotated_mutex> lease_guard(connection->lease_lock);
-			if (connection->LeaseExpiredLocked(now)) {
-				input.lease_dead_ids.insert(snapshot.connection_id);
-			}
-		}
-	}
 	auto plan = QuackOauthRegistry(*state).Plan(input);
 	for (auto &item : plan.terminate) {
-		Terminate(quack, item.first, item.second, doomed_here);
+		out.push_back({item.first, item.second});
 	}
 	for (auto &id : plan.orphans) {
-		Terminate(quack, id, quack_oauth::TerminateReason::Orphan, doomed_here);
+		out.push_back({id, quack_oauth::TerminateReason::Orphan});
 	}
 	for (auto &id : plan.finish) {
 		QuackOauthRegistry(*state).EraseIfDrained(id);

@@ -112,6 +112,7 @@ public:
 	}
 	~QuackOauthServerState() {
 		quack_oauth::SecureScrub(server_token);
+		quack_oauth::SecureScrub(sentinel_secret);
 		quack_oauth::SecureScrub(config.audit_key);
 	}
 
@@ -121,6 +122,10 @@ public:
 	vector<unique_ptr<IssuerRuntime>> issuers;
 	std::mutex wake_mu;
 	std::function<void()> wakeup;
+	// §8 instance sentinel: one-time secret (armed only during Start) and the id it was admitted with.
+	std::mutex sentinel_mu;
+	string sentinel_secret;
+	string sentinel_id;
 	// B7 host hooks, copy-on-write: Authorize takes a snapshot.
 	std::mutex hooks_mu;
 	shared_ptr<const vector<QuackOauthAuthorizationHook>> hooks = make_shared_ptr<vector<QuackOauthAuthorizationHook>>();
@@ -266,6 +271,20 @@ void QuackOauthAudit(QuackOauthServerState &state, QuackOauthAuditRecord record,
 	}
 }
 
+void QuackOauthArmSentinel(QuackOauthServerState &state, const string &secret) {
+	std::lock_guard<std::mutex> guard(state.sentinel_mu);
+	quack_oauth::SecureScrub(state.sentinel_secret);
+	state.sentinel_secret = secret;
+	state.sentinel_id.clear();
+}
+
+string QuackOauthTakeSentinelId(QuackOauthServerState &state) {
+	std::lock_guard<std::mutex> guard(state.sentinel_mu);
+	quack_oauth::SecureScrub(state.sentinel_secret);
+	state.sentinel_secret.clear();
+	return state.sentinel_id;
+}
+
 void QuackOauthSetWakeup(QuackOauthServerState &state, std::function<void()> wakeup) {
 	std::lock_guard<std::mutex> guard(state.wake_mu);
 	state.wakeup = std::move(wakeup);
@@ -405,6 +424,17 @@ void Authenticate(QuackOauthServerState &state, const string &connection_id, con
 	if (!ConstantTimeEquals(server_token, state.server_token)) {
 		AuditDenied(state, "security", GwError::A010, string(), connection_id, "server token mismatch at authn");
 		Deny(GwError::A010);
+	}
+	{
+		// §8: the host's own sentinel connection, once (see QuackOauthArmSentinel).
+		std::lock_guard<std::mutex> guard(state.sentinel_mu);
+		if (!state.sentinel_secret.empty() && state.sentinel_id.empty() &&
+		    ConstantTimeEquals(auth, state.sentinel_secret)) {
+			state.sentinel_id = connection_id;
+			quack_oauth::SecureScrub(state.sentinel_secret);
+			state.sentinel_secret.clear();
+			return;
+		}
 	}
 	string bearer(quack_oauth::StripBearerPrefix(auth));
 	if (bearer.empty()) {
@@ -571,8 +601,10 @@ string Authorize(QuackOauthServerState &state, const string &connection_id, cons
 		QuackOauthRequestSweep(state);
 		Deny(GwError::A003);
 	case quack_oauth::LookupStatus::Terminating:
-		AuditDenied(state, "authz_denied", GwError::A012, string(), connection_id, "session terminating");
-		Deny(GwError::A012);
+		// §8: the host ends the session with quack's CANCEL + DISCONNECT; until quack has dropped it,
+		// every statement is refused here: the session ended (expired, revoked or idle).
+		AuditDenied(state, "authz_denied", GwError::A008, string(), connection_id, "session terminating");
+		Deny(GwError::A008);
 	default:
 		// F7: quack only asks for ids it holds, so an unknown one is a probe (or the orphan window, I3).
 		AuditDenied(state, "authz_denied", GwError::A012, string(), connection_id, "unknown connection id");
