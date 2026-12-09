@@ -6,7 +6,7 @@
 //
 // Test-only. Driven by the pytest suite in test/server_callback over stdin/stdout:
 //   stdout line 1: "LISTEN <uri>" once serving; then one reply line per command.
-//   commands: revoke <principal> | sessions | sweep | serving | sapcalls | force-stop | drift
+//   commands: revoke <principal> | sessions | live | sweep | serving | sapcalls | force-stop | drift
 //             | arm <point> <barrier> | wait <point> <count> <ms> | release <point>
 //             | query <sql> | quit
 // Audit records go to --audit-file as JSON lines. Nothing here prints a token.
@@ -168,6 +168,7 @@ struct Args {
 	int64_t max_token_lifetime_s = -1;
 	int64_t max_revocations = -1;
 	int64_t clock_skew_s = -1;
+	int64_t teardown_queue = -1;
 	// B7 host hooks, in this order: "pack.tool=N" adds LIMIT N; "text=A0nn" denies any statement whose
 	// SQL contains text; "pack.tool=<sql>" rewrites to sql; "pack.tool" throws.
 	vector<std::pair<string, string>> hook_limit, hook_deny, hook_rewrite;
@@ -257,6 +258,8 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 		} else if (a == "--test-disable-parser-walk") {
 			quack_oauth::test_hooks::DisableParserWalk();
 #endif
+		} else if (a == "--teardown-queue") {
+			args.teardown_queue = std::stoll(next());
 		} else if (a == "--clock-skew-s") {
 			args.clock_skew_s = std::stoll(next());
 		} else {
@@ -373,6 +376,9 @@ int main(int argc, char **argv) {
 	}
 	if (args.clock_skew_s >= 0) {
 		options.identity.clock_skew_s = args.clock_skew_s;
+	}
+	if (args.teardown_queue >= 0) {
+		options.teardown_queue_max = static_cast<idx_t>(args.teardown_queue);
 	}
 	options.identity.audit_key = "test-host-audit-key";
 	options.identity.audit_key_id = "test-k1";
@@ -544,6 +550,9 @@ int main(int argc, char **argv) {
 					       ",\"idle_ms\":" + std::to_string(s.idle_ms) + "}";
 				}
 				Reply(out + "]");
+			} else if (cmd == "live") {
+				// quack's own listing of this server's client sessions (the sentinel excluded)
+				Reply("OK " + std::to_string(host->QuackSessionCount()));
 			} else if (cmd == "sweep") {
 				host->SweepNow();
 				Reply("OK");

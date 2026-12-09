@@ -95,6 +95,15 @@ target_include_directories(quack_oauth_guard_conformance PRIVATE
 target_link_libraries(quack_oauth_guard_conformance PRIVATE duckdb_static)
 duckdb_link_extensions(quack_oauth_guard_conformance PRIVATE ${TEST_HOST_EXTENSIONS} ${TEST_HOST_CAPABILITIES})
 
+# The quack wire messages the host sends to its own server (I6 termination, the instance sentinel):
+# byte-exact encodings at quack 3bc63c0, replacing the static_asserts on quack's internals.
+add_executable(quack_oauth_wire_test quack_wire_test.cpp)
+target_include_directories(quack_oauth_wire_test PRIVATE
+  ${DUCKDB_SOURCE_DIR}/src/include
+  ${DUCKDB_SOURCE_DIR}/third_party/catch
+  ${QUACK_OAUTH_ROOT}/src/include)
+target_link_libraries(quack_oauth_wire_test PRIVATE duckdb_static)
+duckdb_link_extensions(quack_oauth_wire_test PRIVATE ${TEST_HOST_EXTENSIONS})
 if(WIN32)
-  set_property(TARGET quack_oauth_guard_conformance PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+  set_property(TARGET quack_oauth_guard_conformance quack_oauth_wire_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()

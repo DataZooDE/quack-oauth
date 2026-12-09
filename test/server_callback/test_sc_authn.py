@@ -1,17 +1,21 @@
 """B5: server-callback mode authentication, registry, sweeper (IDENTITY-CONTRACT I0-I3, I6-I8).
 
-Setup per §5: quack_oauth_test_host starts quack through QuackOauthHost::Start (CreateServer with a
-hex token, never quack_serve); Keycloak is real; every client is a separate stock DuckDB 2.0.1
-process with stock quack.
+Setup per §5 and §8: quack_oauth_test_host LOADs DuckDB's signed v2.0.1 quack release file (pinned,
+never linked) and starts serving through QuackOauthHost::Start (quack_serve on the host's own
+connection, with a hex token); Keycloak is real; every client is a separate stock DuckDB 2.0.1 process
+with stock quack.
 """
 
 import json
+import shutil
+import subprocess
+import sys
 import threading
 import time
 
 import pytest
 
-from conftest import AUDIENCE, assert_gw, b64url, claims
+from conftest import AUDIENCE, HOST_BIN, QUACK_EXTENSION, WINDOWS, assert_gw, b64url, claims
 
 
 def connect(client, h, token, **kw):
@@ -246,6 +250,39 @@ def test_start_refuses_when_callbacks_are_not_ours(host):
     assert any(a["event"] == "serving_refused" and a["error_id"] == "GW-A020" for a in h.audit())
 
 
+def test_start_refuses_when_quack_is_not_loaded(host):
+    """§8: quack is a LOADed extension; a host that did not load it refuses to serve (GW-A020)."""
+    h = host("--no-quack", expect_start=False)
+    assert h.start_line.startswith("FAILED "), h.start_line
+    assert_gw(json.loads(h.start_line[len("FAILED "):]), "GW-A020", "unavailable", what="quack is not loaded")
+
+
+def test_a_quack_file_that_does_not_match_its_pin_is_refused(host, tmp_path):
+    """P27 / I9: the test host LOADs only the release file whose SHA-256 is compiled in."""
+    tampered = tmp_path / "quack.duckdb_extension"
+    data = bytearray(QUACK_EXTENSION.read_bytes())
+    data[len(data) // 2] ^= 0x01
+    tampered.write_bytes(bytes(data))
+    h = host("--quack-extension", str(tampered), expect_start=False)
+    assert h.start_line.startswith("FAILED "), h.start_line
+    assert "does not match its pin" in json.loads(h.start_line[len("FAILED "):])
+
+
+def test_quack_is_loaded_from_the_release_file_not_linked(host, client, keycloak):
+    """P27: quack runs from DuckDB's signed release file; the host links none of quack's code."""
+    h = host()
+    rows = h.query("SELECT extension_version, install_mode FROM duckdb_extensions() WHERE extension_name = 'quack'")
+    assert rows and rows[0][0].startswith("3bc63c0"), rows
+    assert rows[0][1] != "STATICALLY_LINKED", rows
+    if not WINDOWS and shutil.which("nm"):
+        symbols = subprocess.run(["nm", "-C", str(HOST_BIN)], capture_output=True, text=True, check=True).stdout
+        for name in ("QuackServer::", "QuackStorageExtensionInfo::", "QuackConnection::", "QuackClient::"):
+            assert name not in symbols, f"{name} is linked into the host"
+    c, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+    assert whoami(c) == keycloak.principal(keycloak.token("alice"))
+
+
 @pytest.mark.parametrize("flag", ["--force-mbedtls-unsafe", "--preset-mbedtls-util"])
 def test_start_refuses_a_random_source_that_is_not_the_csprng(host, flag):
     """quack draws connection ids (bearer credentials, I8) and its keys from DuckDB's EncryptionUtil.
@@ -440,14 +477,18 @@ def test_long_stream_is_cut_after_exp(host, client, keycloak):
           f"({rows_after // 2048} client batches) read after exp, error={r['error'][:80]!r}")
     # exp has 1 s resolution; one sweep (1 s here); then the client drains what it had fetched ahead.
     assert window_s < 1.0 + 1.0 + 3.0, "cut within one sweep plus the client's fetch-ahead"
-    # GW-A008 while the stream exists; quack's generic error once the session is gone (§6).
-    assert "GW-A008" in r["error"] or "Invalid connection id" in r["error"], r["error"]
+    # §8: quack's own CANCEL ends the running statement ("Interrupted"); quack's generic error once the
+    # session is gone (§6).
+    assert "Interrupted: query was cancelled" in r["error"] or "Invalid connection id" in r["error"], r["error"]
     assert h.wait_for(lambda: h.sessions() == [], timeout=10)
     assert any(a["event"] == "session_terminated" and a["detail"] == "expired" for a in h.audit())
 
 
-def test_stream_sees_a008_while_it_exists_then_the_generic_error(host, client, keycloak):
-    """With the sweeper paused between Interrupt and Disconnect, the in-flight FETCH gets GW-A008."""
+def test_terminated_statement_is_interrupted_then_the_next_gets_a008_then_quack_drops_it(host, client, keycloak):
+    """§8 / I6: the host ends a session with quack's own CANCEL_REQUEST, then DISCONNECT_MESSAGE. The
+    running statement ends with quack's "Interrupted" text. With the teardown paused between the two
+    messages, the next statement is refused by authz with GW-A008 (the registry fails closed first).
+    After DISCONNECT quack no longer lists the session, and the client sees quack's generic error."""
     h = host("--sweep-ms", "600000")
     make_big(h)
     token = keycloak.token("gwadmin")  # raw SQL needs the admin role
@@ -459,12 +500,31 @@ def test_stream_sees_a008_while_it_exists_then_the_generic_error(host, client, k
     assert h.ok("wait sweeper.after_interrupt 1 10000") == ""
     r = wait(60)
     assert not r["ok"] and r["rows"] < BIG_ROWS, r
+    assert "Interrupted: query was cancelled" in r["error"], r["error"]
+    r = c.query("SELECT * FROM quack_query_by_name('gw', 'SELECT 1')")
     assert_gw(r["error"], "GW-A008", "unauthenticated")
+    assert h.live_quack_sessions() == 1, "DISCONNECT is not sent yet"
     h.ok("release sweeper.after_interrupt")
+    assert h.wait_for(lambda: h.live_quack_sessions() == 0, timeout=10)
     r = c.query("SELECT * FROM quack_query_by_name('gw', 'SELECT 1')")
     assert not r["ok"]
     assert "GW-A008" not in r["error"], "after removal the client sees quack's generic error (accepted, §6)"
     assert h.wait_for(lambda: h.sessions() == [], timeout=10)
+    assert any(a["event"] == "session_terminated" and a["detail"] == "revoked" for a in h.audit())
+
+
+def test_idle_terminated_session_disappears_from_quack(host, client, keycloak):
+    """§8 / I6: a session with no statement running is dropped by the same two messages."""
+    h = host()
+    token = keycloak.token("alice")
+    c, _ = connect(client, h, token)
+    whoami(c)
+    assert h.live_quack_sessions() == 1
+    h.ok("revoke " + keycloak.principal(token))
+    assert h.wait_for(lambda: h.live_quack_sessions() == 0, timeout=10)
+    assert h.wait_for(lambda: h.sessions() == [], timeout=10)
+    r = c.query("SELECT * FROM gw.gwtest.whoami()")
+    assert not r["ok"]
 
 
 def test_revoked_principal_cannot_reconnect_with_an_old_token(host, client, keycloak):
@@ -489,15 +549,18 @@ def test_idle_session_is_reaped(host, client, keycloak):
     assert any(a["event"] == "session_terminated" and a["detail"] == "idle" for a in h.audit())
 
 
-def test_lease_dead_session_is_reaped(host, client, keycloak):
-    h = host("--sweep-ms", "500")
+def test_a_client_that_stopped_heartbeating_is_reaped_by_the_idle_timeout(host, client, keycloak):
+    """§8: a loaded quack exposes no lease state (LeaseExpiredLocked is unreachable) and checks a lease
+    only when a message arrives, so a client that went silent is reaped by the registry's idle timeout
+    (no statement through authz for idle_timeout_s), and quack then drops it."""
+    h = host("--idle-timeout-s", "3", "--sweep-ms", "500")
     c, _ = connect(client, h, keycloak.token("alice"), heartbeat=2)
     whoami(c)
     c.pause()  # no more heartbeats from this client
     try:
         assert h.wait_for(lambda: h.sessions() == [], timeout=20)
-        assert h.live_quack_sessions() == 0
-        assert any(a["event"] == "session_terminated" and a["detail"] == "lease_dead" for a in h.audit())
+        assert h.wait_for(lambda: h.live_quack_sessions() == 0, timeout=10)
+        assert any(a["event"] == "session_terminated" and a["detail"] == "idle" for a in h.audit())
     finally:
         c.resume()
 
@@ -535,8 +598,9 @@ def test_sweep_during_authn_after_bind_leaves_no_unbound_live_session(host, clie
     assert h.sessions() == []
 
 
-def test_a012_statement_on_unbound_session(host, client, keycloak):
-    """A statement on a session the registry does not know is refused (orphan path, I3)."""
+def test_statement_on_a_session_revoked_during_authn_gets_a008(host, client, keycloak):
+    """A session revoked between bind and quack's insert is TERMINATING: its statements are refused with
+    GW-A008 (§8: a terminating session answers "the session ended", no longer GW-A012)."""
     h = host("--sweep-ms", "600000")
     h.ok("arm authn.after_bind 0")
     c = client()
@@ -547,7 +611,9 @@ def test_a012_statement_on_unbound_session(host, client, keycloak):
     r = wait()
     if r["ok"]:
         q = c.query("SELECT * FROM quack_query_by_name('gw', 'SELECT 1')")
-        assert_gw(q["error"], "GW-A012", "unauthenticated")
+        assert_gw(q["error"], "GW-A008", "unauthenticated")
+    else:
+        assert_gw(r["error"], "GW-A008", "unauthenticated")
 
 
 # --- I8: connection ids are bearer credentials -----------------------------------------------------
@@ -692,7 +758,7 @@ def test_revoke_racing_an_authorized_prepare_makes_no_sap_call(host, client, key
     h.ok("release authz.before_return")
     r = wait()
     assert not r["ok"], r
-    assert "GW-A008" in r["error"] or "Invalid connection id" in r["error"], r
+    assert "GW-A008" in r["error"] or "Interrupted" in r["error"] or "Invalid connection id" in r["error"], r
     assert h.ok("sapcalls") == "0"
 
 
@@ -715,14 +781,16 @@ def test_authn_refuses_to_run_with_profiling_on(host, client, keycloak, tmp_path
 
 
 def test_a_server_replaced_at_the_same_uri_is_noticed(host, client, keycloak):
-    """F3: the sweeper identifies its quack server by instance (a sentinel connection only that instance
-    has), not by URI, so a stop and re-create at the same URI never reuses the freed pointer."""
+    """F3 (§8): the sweeper identifies its quack server by instance, not by URI: a sentinel connection
+    the host opened through quack's protocol with a one-time secret, which only that server instance
+    lists. A stop and re-create at the same URI (quack's own SQL) is noticed and stopped."""
     h = host("--sweep-ms", "600000")
     _, r = connect(client, h, keycloak.token("alice"))
     assert r["ok"], r
     h.ok("replace-server")
     h.ok("sweep")
     assert h.ok("serving") == "false"
+    assert h.query("SELECT count(*) FROM quack_server_list()") == [["0"]], "the impostor is stopped too"
     assert any(a["event"] == "serving_stopped" and a["error_id"] == "GW-A020"
                and a["detail"] == "the quack server was replaced" for a in h.audit()), h.audit()
 
@@ -750,18 +818,30 @@ def test_authz_with_an_unknown_id_is_audited(host, keycloak):
     assert len(denied[0]["session_hmac"]) == 64
 
 
-def test_connection_teardown_never_holds_the_tick_lock(host, client, keycloak):
-    """F8: a session's teardown (~QuackConnection joins its producer, possibly mid SAP call) runs outside
-    tick_mu, even when the cleanup queue is full, so StopQuackServer is never stalled behind it."""
-    h = host("--max-sessions", "1", "--idle-timeout-s", "1", "--sweep-ms", "300")
+def test_session_teardown_never_holds_the_tick_lock(host, client, keycloak):
+    """F8 (§8): the termination messages (quack's CANCEL joins the statement's producer, possibly mid SAP
+    call) are sent outside tick_mu: by the cleanup worker, or inline by the sweeper once the worker's
+    queue is full. StopQuackServer is never stalled behind them."""
+    h = host("--max-sessions", "4", "--teardown-queue", "1", "--idle-timeout-s", "1", "--sweep-ms", "300")
     h.ok("arm cleanup.before_destroy 0")
     h.ok("arm teardown.inline 0")
-    for _ in range(3):  # 1: parked in the cleaner, 2: queued (the queue holds max_sessions), 3: inline
+    for n in range(1, 4):  # 1: parked in the worker, 2: queued (the queue holds 1), 3: inline
         _, r = connect(client, h, keycloak.token("alice"))
         assert r["ok"], r
-        assert h.wait_for(lambda: h.sessions() == [], timeout=15)
+        assert h.wait_for(lambda: [s["state"] for s in h.sessions()] == ["TERMINATING"] * n, timeout=15), h.sessions()
     assert h.ok("wait cleanup.before_destroy 1 30000") == ""
     assert h.ok("wait teardown.inline 1 30000") == ""
     assert h.cmd("force-stop", timeout=10) == "OK stopped"
     h.ok("release teardown.inline")
     h.ok("release cleanup.before_destroy")
+
+
+def test_the_sentinel_is_no_client_session(host, client, keycloak):
+    """F3 (§8): quack lists the sentinel, the registry does not, and it never counts as a session."""
+    h = host()
+    assert h.sessions() == []
+    assert h.live_quack_sessions() == 0
+    assert int(h.query("SELECT count(*) FROM quack_active_connections()")[0][0]) == 1
+    c, _ = connect(client, h, keycloak.token("alice"))
+    assert h.live_quack_sessions() == 1
+    assert len(h.sessions()) == 1
