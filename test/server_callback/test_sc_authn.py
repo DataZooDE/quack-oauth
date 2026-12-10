@@ -56,6 +56,17 @@ def test_host_starts_with_external_access_off(host, client, keycloak):
     assert whoami(c) == keycloak.principal(keycloak.token("alice"))
 
 
+@pytest.mark.parametrize("listen", ["quack:[::1]:0", "quack:127.0.0.1:0"])
+def test_host_listens_on_an_address_literal(host, client, keycloak, listen):
+    """erpl-gateway resolves listen.quack itself and passes the address it binds as a literal
+    (`localhost` is [::1] on most machines). The host's own sentinel connection must reach it."""
+    h = host("--listen", listen)
+    assert h.uri.startswith(listen.rsplit(":", 1)[0] + ":"), h.uri
+    c, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+    assert whoami(c) == keycloak.principal(keycloak.token("alice"))
+
+
 def test_es256_token_is_accepted(host, client, keycloak):
     h = host()
     token = keycloak.token("alice", client="erpl-gateway-es256")
