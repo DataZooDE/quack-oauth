@@ -317,6 +317,11 @@ int main(int argc, char **argv) {
 		// I1/I8 start-up test: DuckDB's non-cryptographic random source for quack's ids.
 		config.SetOptionByName("force_mbedtls_unsafe", Value::BOOLEAN(true));
 	}
+	if (args.external_access_off) {
+		// As erpl-gateway opens its database: with external access off, the persistent secret directory
+		// cannot be read, and quack_serve looks secrets up.
+		config.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	}
 	DuckDB db(nullptr, &config);
 	if (args.preset_mbedtls_util) {
 		// I1/I8 start-up test: a random source that is not the gateway's OpenSSL CSPRNG.

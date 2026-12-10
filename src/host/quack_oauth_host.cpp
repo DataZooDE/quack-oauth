@@ -18,6 +18,7 @@
 #include "duckdb/main/query_parameters.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/extension_callback_manager.hpp"
+#include "duckdb/main/extension_manager.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 
@@ -277,12 +278,20 @@ bool QuackOauthHost::CallbacksAreOurs(string &which) {
 void QuackOauthHost::RequireLoadedQuack() {
 	// §8 / P27: quack is the gateway's pinned, LOADed release file. The wire messages and the header
 	// this host uses are verified against one quack build; refuse any other.
-	auto rows = Run(*host_connection, "SELECT extension_version FROM duckdb_extensions() "
-	                                  "WHERE extension_name = 'quack' AND loaded");
-	if (!rows.error.empty() || rows.rows.empty()) {
+	// Read from the extension manager, not duckdb_extensions(): that function lists the extension
+	// directory, which erpl-gateway's enable_external_access=false (P29, set before Start) refuses.
+	string version;
+	bool loaded = false;
+	if (auto info = ExtensionManager::Get(db).GetExtensionInfo("quack")) {
+		std::lock_guard<std::mutex> guard(info->lock);
+		loaded = info->is_loaded;
+		if (loaded && info->install_info) {
+			version = info->install_info->version;
+		}
+	}
+	if (!loaded) {
 		RefuseToServe(state.get(), "quack is not loaded", "quack is not loaded");
 	}
-	auto version = rows.rows[0][0].IsNull() ? string() : rows.rows[0][0].ToString();
 	string expected = QuackCommit();
 	if (expected != "unknown" && version.compare(0, expected.size(), expected) != 0) {
 		RefuseToServe(state.get(), "quack build " + version + " is not " + expected,
