@@ -45,6 +45,17 @@ def test_valid_token_is_accepted_and_bound(host, client, keycloak):
     assert any(a["event"] == "authn_ok" for a in h.audit())
 
 
+def test_host_starts_with_external_access_off(host, client, keycloak):
+    """erpl-gateway switches external access off after its pinned LOADs (P29) and only then starts the
+    host (the host sets the configuration lock). Start must not depend on SQL that reads the
+    extension directory, such as duckdb_extensions(), which external access off refuses."""
+    h = host("--external-access-off")
+    assert h.query("SELECT current_setting('enable_external_access')") == [["false"]]
+    c, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+    assert whoami(c) == keycloak.principal(keycloak.token("alice"))
+
+
 def test_es256_token_is_accepted(host, client, keycloak):
     h = host()
     token = keycloak.token("alice", client="erpl-gateway-es256")

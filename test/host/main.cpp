@@ -155,6 +155,7 @@ struct Args {
 	string listen = "quack:localhost:0";
 	string quack_extension = quack_oauth_test::DefaultQuackPath();
 	bool no_quack = false; // start the host without LOADing quack (it must refuse)
+	bool external_access_off = false; // as erpl-gateway (P29): external access off before Start
 	vector<QuackOauthIssuer> issuers;
 	idx_t max_sessions = 256;
 	idx_t max_per_principal = 8;
@@ -199,6 +200,8 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 			args.quack_extension = next();
 		} else if (a == "--no-quack") {
 			args.no_quack = true;
+		} else if (a == "--external-access-off") {
+			args.external_access_off = true;
 		} else if (a == "--issuer") {
 			// issuer|audience|jwks_uri
 			auto spec = next();
@@ -329,6 +332,15 @@ int main(int argc, char **argv) {
 		} catch (std::exception &ex) {
 			std::cerr << "quack: " << ex.what() << "\n";
 			Reply("FAILED " + Json(ex.what()));
+			return 2;
+		}
+	}
+
+	if (args.external_access_off) {
+		Connection setup(db);
+		auto r = setup.Query("SET GLOBAL enable_external_access = false");
+		if (r->HasError()) {
+			std::cerr << "external access setup failed: " << r->GetError() << "\n";
 			return 2;
 		}
 	}
