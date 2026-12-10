@@ -319,7 +319,12 @@ QuackOauthHost::SelfAnswer QuackOauthHost::SendToSelf(const string &body) {
 		}
 		result = post(client);
 	} else {
-		host_http::Client client(self_host, self_port);
+		// Client(host, port) resolves `host` as a name: an IPv6 literal goes in without brackets.
+		auto plain_host = self_host;
+		if (plain_host.size() > 2 && plain_host.front() == '[' && plain_host.back() == ']') {
+			plain_host = plain_host.substr(1, plain_host.size() - 2);
+		}
+		host_http::Client client(plain_host, self_port);
 		result = post(client);
 	}
 	if (!result) {
