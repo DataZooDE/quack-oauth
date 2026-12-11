@@ -37,6 +37,19 @@ def test_hook_denies_with_an_a_code(host, client, keycloak, gw_id, code):
     assert c.query("SELECT * FROM gw.demo.orders(3)")["ok"]  # other statements unaffected
 
 
+@pytest.mark.parametrize("gw_id", ["A002", "A010", "A020"])
+def test_a_hook_deny_with_a_non_authorization_code_is_clamped_to_a005(host, client, keycloak, gw_id):
+    """Review F10: a hook can only deny with an authorization code (A005-A008, A011); anything else
+    (token, server-token, not-serving codes) reaches the client as GW-A005 and the audit notes it."""
+    h = with_packs(host, "--hook-deny", f"orders(7)={gw_id}")
+    c = connect(client, h, keycloak.token("alice"))
+    r = c.query("SELECT * FROM gw.demo.orders(7)")
+    assert_gw(r["error"], "GW-A005", "forbidden")
+    assert f"GW-{gw_id}" not in r["error"]
+    assert audit_detail(h, "GW-A005") == [f"host hook: orders(7) (hook denied with GW-{gw_id}, clamped)"]
+    assert sapcalls(h) == 0
+
+
 def test_hook_runs_for_admins_too(host, client, keycloak):
     h = with_packs(host, "--hook-deny", "main.private=A005")
     admin = connect(client, h, keycloak.token("gwadmin"))

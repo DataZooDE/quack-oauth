@@ -268,8 +268,54 @@ def test_callback_settings_are_ours_and_locked(host, client, keycloak):
 def test_start_refuses_when_callbacks_are_not_ours(host):
     h = host(env={"QUACK_OAUTH_TEST_SABOTAGE_START": "1"}, expect_start=False)
     assert h.start_line.startswith("FAILED ")
-    assert_gw(json.loads(h.start_line[len("FAILED "):]), "GW-A020", "unavailable")
+    # review F8: the operator learns which check failed
+    assert_gw(json.loads(h.start_line[len("FAILED "):]), "GW-A020", "unavailable",
+              what="quack_authorization_function is not the gateway's")
     assert any(a["event"] == "serving_refused" and a["error_id"] == "GW-A020" for a in h.audit())
+
+
+CONFIG_FIX = "Fix the gateway's quack listener settings (listen.quack) and start it again."
+
+
+def test_start_on_a_port_in_use_reports_quacks_error(host):
+    """Review F8: an ordinary 'port in use' is a configuration problem with quack's own reason, not an
+    'Internal' error; it goes through the same refusal path (audited)."""
+    import socket
+
+    # A plain listener (no SO_REUSEPORT) on both loopback families of one port. A second quack server
+    # would share the port with a first one: quack's httplib listener sets SO_REUSEPORT.
+    v4 = socket.socket(socket.AF_INET)
+    v4.bind(("127.0.0.1", 0))
+    port = v4.getsockname()[1]
+    v4.listen(1)
+    v6 = socket.socket(socket.AF_INET6)
+    try:
+        v6.bind(("::1", port))
+        v6.listen(1)
+    except OSError:
+        pass
+    try:
+        h = host("--listen", f"quack:localhost:{port}", expect_start=False)
+    finally:
+        v4.close()
+        v6.close()
+    assert h.start_line.startswith("FAILED "), h.start_line
+    text = json.loads(h.start_line[len("FAILED "):])
+    prefix = "GW-A020 unavailable: the gateway could not start quack: "
+    assert text.startswith(prefix), text
+    assert text.endswith(" - " + CONFIG_FIX), text
+    reason = text[len(prefix):-len(" - " + CONFIG_FIX)]
+    assert reason.strip(), text
+    refused = [a for a in h.audit() if a["event"] == "serving_refused"]
+    assert refused and refused[0]["detail"].startswith("quack_serve failed: "), h.audit()
+
+
+def test_start_without_tls_on_a_public_address_is_a_configuration_error(host):
+    h = host("--listen", "quack:0.0.0.0:0", expect_start=False)
+    assert h.start_line.startswith("FAILED "), h.start_line
+    assert_gw(json.loads(h.start_line[len("FAILED "):]), "GW-A020", "unavailable",
+              what="quack may listen on a non-loopback address only with TLS (listen.quack.tls)", fix=CONFIG_FIX)
+    assert any(a["event"] == "serving_refused" for a in h.audit()), h.audit()
 
 
 def test_start_refuses_when_quack_is_not_loaded(host):
@@ -454,7 +500,10 @@ def test_per_principal_cap(host, client, keycloak):
         _, r = connect(client, h, keycloak.token("alice"))
         assert r["ok"]
     _, r = connect(client, h, keycloak.token("alice"))
-    assert_gw(r["error"], "GW-A009", "unavailable")
+    # review F9: the fix names the setting that applies, not identity.max_sessions
+    assert_gw(r["error"], "GW-A009", "unavailable", what="this principal is at its session limit",
+              fix="Close one of your other sessions, or ask the admin to raise "
+                  "`identity.max_sessions_per_principal`.")
     _, r = connect(client, h, keycloak.token("bob"))
     assert r["ok"], "another principal is not affected"
 
@@ -773,7 +822,11 @@ def test_token_lifetime_is_capped(host, client, keycloak):
     """F3: exp - iat <= max_token_lifetime_s, so a revocation is remembered as long as a token lives."""
     h = host("--max-token-lifetime-s", "60")
     _, r = connect(client, h, keycloak.token("alice"))  # Keycloak's default: 300 s
-    assert_gw(r["error"], "GW-A002", "unauthenticated")
+    # review F9: not "an identity provider this gateway does not trust"
+    assert_gw(r["error"], "GW-A002", "unauthenticated",
+              what="the token lives longer than this gateway accepts",
+              fix="Ask the identity provider's admin to issue access tokens that live at most "
+                  "`identity.max_token_lifetime_s`.")
     _, r = connect(client, h, keycloak.token("alice", client="erpl-gateway-short"))  # 12 s
     assert r["ok"], r
 
@@ -784,7 +837,8 @@ def test_tokens_issued_before_the_gateway_started_are_refused(host, client, keyc
     time.sleep(1.1)
     h = host()
     _, r = connect(client, h, token)
-    assert_gw(r["error"], "GW-A003", "unauthenticated")
+    # past the restart window (skew 0 here): an old token needs a fresh sign-in
+    assert_gw(r["error"], "GW-A003", "unauthenticated", what="the token was issued before the gateway started")
     assert any(a["detail"] == "token issued before the gateway started" for a in h.audit()), h.audit()
     _, r = connect(client, h, keycloak.token("alice"))
     assert r["ok"], r
@@ -792,10 +846,12 @@ def test_tokens_issued_before_the_gateway_started_are_refused(host, client, keyc
 
 def test_a_full_revocation_list_refuses_authentication(host, client, keycloak):
     h = host("--max-revocations", "1")
-    h.ok("revoke someone#1")
-    h.ok("revoke someone#2")  # an admin's revoke is never refused
+    h.ok(f"revoke {keycloak.issuer}#someone-1")
+    h.ok(f"revoke {keycloak.issuer}#someone-2")  # an admin's revoke is never refused
     _, r = connect(client, h, keycloak.token("alice"))
-    assert_gw(r["error"], "GW-A009", "unavailable")
+    assert_gw(r["error"], "GW-A009", "unavailable", what="the gateway's revocation list is full",
+              fix="Try again later, or ask the gateway admin to check the revocations "
+                  "(`identity.max_revocations`).")
     assert any(a["detail"] == "revocation list full" for a in h.audit()), h.audit()
 
 
@@ -906,7 +962,7 @@ def test_clock_skew_widens_the_start_floor(host, client, keycloak):
     until its iat is past start + skew."""
     h = host("--clock-skew-s", "4")
     _, r = connect(client, h, keycloak.token("alice"))
-    assert_gw(r["error"], "GW-A003", "unauthenticated")
+    assert "GW-A016 unavailable: the gateway restarted recently" in r["error"], r
     assert any(a["detail"] == "token issued before the gateway started" for a in h.audit()), h.audit()
     time.sleep(5.2)
     _, r = connect(client, h, keycloak.token("alice"))
@@ -1073,3 +1129,38 @@ def test_a_trickling_jwks_endpoint_costs_a_connect_at_most_jwks_wait_ms(host, cl
         assert h.sessions() and [s["state"] for s in h.sessions()] == ["BOUND"]
     finally:
         stub.close()
+
+
+# --- second-opinion review F7 / owner decision 2026-12-11: the restart window ----------------------
+
+
+def test_the_restart_window_at_the_default_skew_says_when_to_retry(host, client, keycloak):
+    """F7: with the default clock_skew_s (5 s), a token issued just after the start counts as issued
+    before it. The client is told the gateway restarted and when a fresh sign-in will work (GW-A016),
+    not that its sign-in expired, and the announced time is right."""
+    h = host("--clock-skew-s", "-1")  # the library default
+    _, r = connect(client, h, keycloak.token("alice"))
+    err = r["error"]
+    prefix = "GW-A016 unavailable: the gateway restarted recently - Try again in "
+    assert prefix in err, err
+    seconds = int(err.split(prefix, 1)[1].split(" ", 1)[0])
+    assert 1 <= seconds <= 6, err
+    assert f"Try again in {seconds} seconds with a fresh sign-in: run `erpl-gateway login <gateway>` and " \
+           "ATTACH again." in err, err
+    assert any(a["event"] == "authn_denied" and a["error_id"] == "GW-A016" for a in h.audit()), h.audit()
+    time.sleep(seconds)
+    _, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+
+
+# --- second-opinion review F9: revocations of principals no issuer could have ----------------------
+
+
+def test_revoking_a_principal_of_no_configured_issuer_is_refused(host, keycloak):
+    """F9: a typo must not take a revocation slot (enough of them lock out every sign-in)."""
+    h = host("--max-revocations", "1")
+    for bad in ["alice", "https://typo.example/realms/x#alice", f"{keycloak.issuer}#", "#alice"]:
+        reply = h.cmd("revoke " + bad)
+        assert reply.startswith("ERR ") and "is not a principal of a configured issuer" in reply, (bad, reply)
+    assert h.ok(f"revoke {keycloak.issuer}#nobody") == "0"
+    assert not any(a["event"] == "identity_revoked" and a["principal"] in ("alice", "#alice") for a in h.audit())

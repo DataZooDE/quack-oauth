@@ -126,8 +126,9 @@ class Host:
             cmd += ["--issuer", keycloak.issuer_arg()]
         cmd += list(args)
         if "--clock-skew-s" not in args:
-            # Keycloak shares this machine's clock. With the default 60 s skew every token issued in the
-            # first minute after start would count as issued before it (F4); tests opt in explicitly.
+            # Keycloak shares this machine's clock. With a skew every token issued in the first
+            # clock_skew_s after start counts as issued before it (F4); tests opt in explicitly, and
+            # `--clock-skew-s -1` keeps the library default.
             cmd += ["--clock-skew-s", "0"]
         self.stdout_lines = []
         self.proc = subprocess.Popen(
@@ -344,20 +345,22 @@ CATALOGUE = {
                 "Your clock or the identity provider's clock is off. Check the time on this machine."),
     "GW-A015": ("unavailable", "the identity provider's signing keys could not be fetched",
                 "Try again in a minute. If it persists, ask the gateway admin to run `erpl-gateway doctor`."),
+    "GW-A016": ("unavailable", "the gateway restarted recently",
+                f"Try again in a few seconds with a fresh sign-in: run `{LOGIN}` and ATTACH again."),
     "GW-A020": ("unavailable", "the quack callback settings are not the gateway's",
                 "Internal: the gateway refuses to serve. Report it and check the audit log."),
 }
 
 
-def gw_text(gw_id, what=None):
-    code, default_what, fix = CATALOGUE[gw_id]
-    return f"{gw_id} {code}: {what or default_what} - {fix}"
+def gw_text(gw_id, what=None, fix=None):
+    code, default_what, default_fix = CATALOGUE[gw_id]
+    return f"{gw_id} {code}: {what or default_what} - {fix or default_fix}"
 
 
-def assert_gw(text, gw_id, code, what=None):
+def assert_gw(text, gw_id, code, what=None, fix=None):
     """Every user-visible denial carries its GW id and HLD stable code (IDENTITY-CONTRACT §4); the
-    whole catalogue text is asserted too."""
+    whole catalogue text is asserted too (`what` and `fix` where a denial replaces them)."""
     assert text is not None, "expected an error"
     assert f"{gw_id} {code}:" in text, f"expected '{gw_id} {code}:' in {text!r}"
     assert CATALOGUE[gw_id][0] == code
-    assert gw_text(gw_id, what) in text, f"expected {gw_text(gw_id, what)!r} in {text!r}"
+    assert gw_text(gw_id, what, fix) in text, f"expected {gw_text(gw_id, what, fix)!r} in {text!r}"
