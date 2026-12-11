@@ -176,6 +176,7 @@ struct Args {
 	int64_t max_revocations = -1;
 	int64_t clock_skew_s = -1;
 	int64_t teardown_queue = -1;
+	int64_t self_message_timeout_s = -1;
 	// B7 host hooks, in this order: "pack.tool=N" adds LIMIT N; "text=A0nn" denies any statement whose
 	// SQL contains text; "pack.tool=<sql>" rewrites to sql; "pack.tool" throws.
 	vector<std::pair<string, string>> hook_limit, hook_deny, hook_rewrite;
@@ -272,6 +273,8 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 		} else if (a == "--test-disable-parser-walk") {
 			quack_oauth::test_hooks::DisableParserWalk();
 #endif
+		} else if (a == "--self-message-timeout-s") {
+			args.self_message_timeout_s = std::stoll(next());
 		} else if (a == "--teardown-queue") {
 			args.teardown_queue = std::stoll(next());
 		} else if (a == "--clock-skew-s") {
@@ -407,6 +410,9 @@ int main(int argc, char **argv) {
 	}
 	if (args.teardown_queue >= 0) {
 		options.teardown_queue_max = static_cast<idx_t>(args.teardown_queue);
+	}
+	if (args.self_message_timeout_s >= 0) {
+		options.self_message_timeout_s = args.self_message_timeout_s;
 	}
 	options.identity.audit_key = "test-host-audit-key";
 	options.identity.audit_key_id = "test-k1";

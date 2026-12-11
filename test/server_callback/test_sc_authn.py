@@ -1164,3 +1164,94 @@ def test_revoking_a_principal_of_no_configured_issuer_is_refused(host, keycloak)
         assert reply.startswith("ERR ") and "is not a principal of a configured issuer" in reply, (bad, reply)
     assert h.ok(f"revoke {keycloak.issuer}#nobody") == "0"
     assert not any(a["event"] == "identity_revoked" and a["principal"] in ("alice", "#alice") for a in h.audit())
+
+
+# --- second-opinion review F4 / owner decision 2026-12-11: termination that cannot be delivered -----
+
+
+class PoolFlood:
+    """Keeps quack's HTTP workers busy with half-sent requests (each holds a worker until quack's read
+    timeout), reopening every one quack drops, so the host's own termination messages find no worker."""
+
+    def __init__(self, port, sockets):
+        import socket
+
+        self.port, self.n, self.socket = port, sockets, socket
+        self.stop = False
+        self.conns = []
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _open(self):
+        s = self.socket.create_connection(("localhost", self.port), timeout=5)
+        s.sendall(b"POST /quack HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n")
+        s.setblocking(False)
+        return s
+
+    def _run(self):
+        while not self.stop:
+            alive = []
+            for s in self.conns:
+                try:
+                    if s.recv(1) == b"":
+                        s.close()
+                        continue
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    s.close()
+                    continue
+                alive.append(s)
+            self.conns = alive
+            while len(self.conns) < self.n and not self.stop:
+                try:
+                    self.conns.append(self._open())
+                except OSError:
+                    break
+            time.sleep(0.05)
+        for s in self.conns:
+            s.close()
+
+    def close(self):
+        self.stop = True
+        self.thread.join(10)
+
+
+def test_undeliverable_termination_alerts_and_keeps_retrying(host, client, keycloak):
+    """F4 (owner decision 2026-12-11: never stop serving for this). With quack's worker pool saturated,
+    the host cannot deliver CANCEL/DISCONNECT for a revoked session. The session stays TERMINATING
+    (authz refuses it, I6 fail closed), the host keeps retrying on every tick, and raises an alert: a
+    termination_undelivered audit event per failed attempt, escalating from warning to critical, and a
+    counter. Once workers are free again the session is terminated."""
+    h = host("--max-sessions", "1", "--sweep-ms", "300", "--self-message-timeout-s", "1")
+    token = keycloak.token("alice")
+    c, r = connect(client, h, token)
+    assert r["ok"], r
+    port = int(h.uri.rsplit(":", 1)[1])
+    flood = PoolFlood(port, 80)  # quack's pool is 2 x max_sessions + 32 = 34 workers
+    try:
+        time.sleep(1)
+        h.ok("revoke " + keycloak.principal(token))
+
+        def undelivered():
+            return [a for a in h.audit() if a["event"] == "termination_undelivered"]
+
+        assert h.wait_for(lambda: any(a.get("severity") == "critical" for a in undelivered()), timeout=60), \
+            undelivered()
+        events = undelivered()
+        assert events[0]["severity"] == "warning", events
+        assert all(a["error_id"] == "GW-A008" and a["principal"] for a in events), events
+        assert "attempt 1;" in events[0]["detail"], events
+        metrics = json.loads(h.ok("metrics"))
+        assert metrics["termination_undelivered_total"] >= 3, metrics
+        assert metrics["sessions_undelivered"] == 1, metrics
+        assert h.ok("serving") == "true", "the owner decided: keep serving, alert instead"
+        assert [s["state"] for s in h.sessions()] == ["TERMINATING"]
+        n = len(events)
+        assert h.wait_for(lambda: len(undelivered()) > n, timeout=30), "retries continue on every tick"
+    finally:
+        flood.close()
+    assert h.wait_for(lambda: h.sessions() == [], timeout=60), h.sessions()
+    assert h.wait_for(lambda: h.live_quack_sessions() == 0, timeout=30)
+    assert json.loads(h.ok("metrics"))["sessions_undelivered"] == 0
+    assert any(a["event"] == "session_terminated" and a["detail"] == "revoked" for a in h.audit())
