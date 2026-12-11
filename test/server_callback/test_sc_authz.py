@@ -260,7 +260,10 @@ def test_session_functions_refused_on_an_unmarked_connection(host):
     for sql in ["SELECT quack_oauth_check_token('x')", "SELECT * FROM quack_oauth_current_principal()"]:
         reply = h.cmd("query-unmarked " + sql)
         assert reply.startswith("ERR "), reply
-        assert_gw(json.loads(reply[4:]), "GW-A011", "forbidden")
+        # review F11: a host developer's unmarked connection is told what is missing
+        assert_gw(json.loads(reply[4:]), "GW-A011", "forbidden",
+                  what="this function runs only on a connection the gateway host marked as its own",
+                  fix="Host code: call MarkGatewayHostContext on the connection first.")
     # the host's own connection is marked and may call them
     h.query("SELECT * FROM quack_oauth_current_principal()")
 
