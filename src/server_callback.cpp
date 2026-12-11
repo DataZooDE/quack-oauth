@@ -795,6 +795,19 @@ string Authorize(QuackOauthServerState &state, const string &connection_id, cons
 		effective = RunAuthorizationHooks(state, who, admin, grammar, sql, deny);
 	}
 	QUACK_OAUTH_PAUSE("authz.before_return");
+	// Review F3: the policy and hook call-outs above may have blocked while the session was revoked or
+	// expired. Re-check before quack runs the statement (fail closed); the bound-plan guard checks
+	// again at plan time for the window after this.
+	switch (state.registry.Touch(connection_id, QuackOauthNowS(), QuackOauthNowMs(), nullptr)) {
+	case quack_oauth::LookupStatus::Ok:
+		break;
+	case quack_oauth::LookupStatus::Expired:
+		QuackOauthRequestSweep(state);
+		deny(GwError::A003, "session expired during authorization");
+	default:
+		deny(GwError::A008, "session ended during authorization");
+	}
+	QUACK_OAUTH_PAUSE("authz.after_recheck");
 	return effective;
 }
 

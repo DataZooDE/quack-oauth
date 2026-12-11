@@ -65,6 +65,29 @@ void BoundPlanGuard(PlannerExtensionInput &input, BoundStatement &statement) {
 		return;
 	}
 	auto session = QuackSessionState::Get(context);
+	if (session) {
+		// Review F3: every client statement, admin SQL included, plans only on a BOUND, unexpired
+		// session. Closes the window between authz's last check and the plan (a revoke, an expiry).
+		quack_oauth::SessionEntry entry;
+		auto &registry = QuackOauthRegistry(*state);
+		const bool known = registry.Lookup(session->ConnectionId(), &entry);
+		if (!known || entry.state != quack_oauth::SessionState::Bound || QuackOauthNowS() >= entry.exp_s) {
+			const auto error = !known ? GwError::A012 : entry.state == quack_oauth::SessionState::Bound
+			                                                ? GwError::A003
+			                                                : GwError::A008;
+			QuackOauthAuditRecord record;
+			record.event = "plan_denied";
+			record.error_id = quack_oauth::GwErrorId(error);
+			record.code = quack_oauth::GwErrorCode(error);
+			record.principal = entry.principal;
+			record.detail = !known ? "unknown connection id" : "session not live at plan time";
+			QuackOauthAudit(*state, record, session->ConnectionId());
+			if (error == GwError::A003) {
+				QuackOauthRequestSweep(*state);
+			}
+			throw InvalidInputException(GwErrorText(error));
+		}
+	}
 	auto denied = quack_oauth::FindDeniedInPlan(*statement.plan, !session);
 	if (denied.empty()) {
 		return;
