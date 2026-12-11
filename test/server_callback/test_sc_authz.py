@@ -1,6 +1,6 @@
 """B6: server-callback mode authorization (IDENTITY-CONTRACT I4, I5, §3).
 
-Setup per §5: quack_oauth_test_host (CreateServer, never quack_serve) with a G4 stand-in policy given
+Setup per §5 and §8: quack_oauth_test_host (quack LOADed from its pinned release file) with a G4 stand-in policy given
 as `--tool pack.tool=role,...`; Keycloak is real; every client is a separate stock DuckDB 2.0.1
 process with stock quack. alice/bob have gw-user, gwadmin has gw-admin.
 """
@@ -260,7 +260,10 @@ def test_session_functions_refused_on_an_unmarked_connection(host):
     for sql in ["SELECT quack_oauth_check_token('x')", "SELECT * FROM quack_oauth_current_principal()"]:
         reply = h.cmd("query-unmarked " + sql)
         assert reply.startswith("ERR "), reply
-        assert_gw(json.loads(reply[4:]), "GW-A011", "forbidden")
+        # review F11: a host developer's unmarked connection is told what is missing
+        assert_gw(json.loads(reply[4:]), "GW-A011", "forbidden",
+                  what="this function runs only on a connection the gateway host marked as its own",
+                  fix="Host code: call MarkGatewayHostContext on the connection first.")
     # the host's own connection is marked and may call them
     h.query("SELECT * FROM quack_oauth_current_principal()")
 

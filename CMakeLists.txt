@@ -172,19 +172,20 @@ build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
 target_compile_features(${EXTENSION_NAME} PRIVATE cxx_std_17)
 target_compile_features(${LOADABLE_EXTENSION_NAME} PRIVATE cxx_std_17)
 
-# The C++ host side of server-callback mode (src/host/): start quack with CreateServer, the
-# sweeper and the execution-time guard. It needs quack's headers, so it is compiled only into hosts
-# that link quack statically and say where quack is: the gateway and test/host. Never into the
-# loadable extension, which must not depend on quack.
-set(QUACK_OAUTH_HOST_QUACK_DIR "" CACHE PATH "duckdb-quack source dir; enables the C++ host library")
+# The C++ host side of server-callback mode (src/host/): start quack (quack_serve on the host's own
+# connection), the sweeper, the termination messages to quack's own /quack and the execution-time
+# guard. quack is a LOADed extension (P27, IDENTITY-CONTRACT §8): the host uses quack's headers for
+# QuackSessionState only and links no quack symbol. Compiled only into hosts that say where quack's
+# source is: the gateway and test/host. Never into the loadable extension.
+set(QUACK_OAUTH_HOST_QUACK_DIR "" CACHE PATH "duckdb-quack source dir (headers); enables the C++ host library")
 if(QUACK_OAUTH_HOST_QUACK_DIR AND QUACK_OAUTH_SERVER_CALLBACK)
   execute_process(COMMAND git rev-parse --short=7 HEAD WORKING_DIRECTORY ${QUACK_OAUTH_HOST_QUACK_DIR}
                   OUTPUT_VARIABLE QUACK_OAUTH_HOST_QUACK_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-  target_sources(${EXTENSION_NAME} PRIVATE src/host/quack_oauth_host.cpp)
+  target_sources(${EXTENSION_NAME} PRIVATE src/host/quack_oauth_host.cpp src/host/quack_oauth_wire.cpp)
   target_include_directories(${EXTENSION_NAME} PRIVATE
     ${QUACK_OAUTH_HOST_QUACK_DIR}/src/include
-    ${CMAKE_SOURCE_DIR}/third_party/httplib
-    ${CMAKE_SOURCE_DIR}/third_party/mbedtls/include)
+    ${QUACK_OAUTH_DUCKDB_DIR}/third_party/httplib
+    ${QUACK_OAUTH_DUCKDB_DIR}/third_party/mbedtls/include)
   target_compile_definitions(${EXTENSION_NAME} PRIVATE
     CPPHTTPLIB_OPENSSL_SUPPORT QUACK_OAUTH_HOST_QUACK_COMMIT="${QUACK_OAUTH_HOST_QUACK_COMMIT}")
 endif()

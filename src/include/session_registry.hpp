@@ -19,7 +19,8 @@ enum class SessionState { Bound, Terminating };
 
 const char *SessionStateName(SessionState s);
 
-enum class TerminateReason { None, Expired, Revoked, LeaseDead, Idle, Orphan };
+// Gone: quack no longer lists a BOUND session while a guarded call on it is still running (review F2).
+enum class TerminateReason { None, Expired, Revoked, LeaseDead, Idle, Orphan, Gone };
 
 const char *TerminateReasonName(TerminateReason r);
 
@@ -68,6 +69,10 @@ struct SweepInput {
 	std::set<std::string> lease_dead_ids;
 	int64_t idle_timeout_ms = 0; // 0 = no idle limit
 	int64_t interval_ms = 5000;
+	// How long a BOUND entry quack does not list yet is kept: authn binds before quack inserts the
+	// session, and a slow audit sink or a busy scheduler can stretch that past a sweep interval.
+	// 0 = max(2 * interval_ms, 5000).
+	int64_t bind_grace_ms = 0;
 };
 
 struct SweepPlan {
@@ -77,7 +82,8 @@ struct SweepPlan {
 	std::vector<std::string> finish;
 	// Ids quack serves with no registry entry at all: the host disconnects them.
 	std::vector<std::string> orphans;
-	// Entries removed by this plan (BOUND ids quack never served or no longer serves).
+	// Entries removed by this plan (BOUND ids quack never served or no longer serves, with nothing in
+	// flight). One with a guarded call in flight becomes TERMINATING (Gone) and goes to `finish`.
 	std::vector<std::pair<std::string, SessionEntry>> reaped;
 };
 
@@ -114,6 +120,8 @@ public:
 	// Erases a TERMINATING entry once no handler is in flight. Returns true when it was erased.
 	bool EraseIfDrained(const std::string &id);
 
+	// One entry, copied out under the lock; false if there is none.
+	bool Lookup(const std::string &id, SessionEntry *out) const;
 	std::vector<std::pair<std::string, SessionEntry>> Snapshot() const;
 	std::size_t Size() const;
 

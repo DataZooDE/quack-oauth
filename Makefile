@@ -102,23 +102,35 @@ ci_config_test:
 	@./scripts/test_wasm_guards.sh
 
 # ---------------------------------------------------------------------------
-# Server-callback mode (erpl-gateway, IDENTITY-CONTRACT): a test host that
-# links DuckDB v2.0.1 + quack 3bc63c0 + quack_oauth statically and starts quack
-# with CreateServer, then the E2E suite against a real Keycloak with stock
-# DuckDB 2.0.1 clients. QUACK_SOURCE_DIR may point at a local duckdb-quack
-# checkout at the pinned commit; empty means fetch it.
+# Server-callback mode (erpl-gateway, IDENTITY-CONTRACT §5, §8): a test host that
+# links DuckDB v2.0.1 + quack_oauth statically and LOADs quack from DuckDB's
+# signed v2.0.1 release file (pinned by SHA-256 in test/host/quack_release.lock,
+# never linked, as erpl-gateway runs it, P27), then the E2E suite against a real
+# Keycloak with stock DuckDB 2.0.1 clients. QUACK_SOURCE_DIR may point at a local
+# duckdb-quack checkout at the pinned commit (headers only); empty means fetch it.
 # ---------------------------------------------------------------------------
 QUACK_SOURCE_DIR ?=
 TEST_HOST_JOBS ?= 6
 
+# DuckDB's platform name for this machine: only its release file is fetched.
+QUACK_PLATFORM ?= $(shell uname -sm | awk '{os=tolower($$1); m=$$2; if (os ~ /mingw|msys|cygwin/) os="windows"; else if (os=="darwin") os="osx"; if (m=="x86_64") m="amd64"; else if (m=="aarch64") m="arm64"; print os "_" m}')
+
+.PHONY: quack_release
+quack_release:
+	uv run --no-project python scripts/fetch_quack_release.py --platform $(QUACK_PLATFORM)
+
 .PHONY: test_host
-test_host:
+test_host: quack_release
 	cmake -G Ninja -S test/host -B build/test_host -DCMAKE_BUILD_TYPE=$(or $(TEST_HOST_BUILD_TYPE),Release) \
 		-DCMAKE_TOOLCHAIN_FILE=$(VCPKG_TOOLCHAIN_PATH) -DVCPKG_MANIFEST_DIR=$(PROJ_DIR) \
 		$(if $(QUACK_SOURCE_DIR),-DQUACK_SOURCE_DIR=$(QUACK_SOURCE_DIR),) $(TEST_HOST_CMAKE_FLAGS)
-	cmake --build build/test_host --target quack_oauth_test_host quack_oauth_guard_conformance -j $(TEST_HOST_JOBS)
+	cmake --build build/test_host --target quack_oauth_test_host quack_oauth_guard_conformance quack_oauth_wire_test quack_oauth_host_test -j $(TEST_HOST_JOBS)
 
 .PHONY: server_callback_test
 server_callback_test: test_host
-	./build/test_host/quack_oauth_guard_conformance
+	./build/test_host/quack_oauth_wire_test
+	QUACK_OAUTH_QUACK_EXTENSION=$(or $(QUACK_OAUTH_QUACK_EXTENSION),$(PROJ_DIR)build/quack_release/$(QUACK_PLATFORM)/quack.duckdb_extension) \
+		./build/test_host/quack_oauth_guard_conformance
+	QUACK_OAUTH_QUACK_EXTENSION=$(or $(QUACK_OAUTH_QUACK_EXTENSION),$(PROJ_DIR)build/quack_release/$(QUACK_PLATFORM)/quack.duckdb_extension) \
+		./build/test_host/quack_oauth_host_test
 	cd test/server_callback && uv run --frozen pytest $(PYTEST_ARGS)

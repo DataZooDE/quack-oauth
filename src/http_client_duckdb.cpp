@@ -45,10 +45,28 @@ static bool ParseUrl(std::string_view url, UrlParts &out) {
 	return !out.host.empty();
 }
 
+// httplib's total request timeout (set_max_timeout) exists from cpp-httplib 0.16 on (DuckDB 1.5+); an
+// older bundled httplib has none, and only the per-operation timeouts apply there.
 template <typename Client>
-static std::optional<quack_oauth::IHttpClient::Response> DoGet(Client &client, const string &path) {
-	client.set_connection_timeout(std::chrono::seconds(5));
-	client.set_read_timeout(std::chrono::seconds(10));
+static auto SetMaxTimeout(Client &client, std::chrono::milliseconds total, int)
+    -> decltype(client.set_max_timeout(total), void()) {
+	client.set_max_timeout(total);
+}
+template <typename Client>
+static void SetMaxTimeout(Client &, std::chrono::milliseconds, long) {
+}
+
+template <typename Client>
+static std::optional<quack_oauth::IHttpClient::Response> DoGet(Client &client, const string &path,
+                                                               std::chrono::milliseconds connect_timeout,
+                                                               std::chrono::milliseconds read_timeout,
+                                                               std::chrono::milliseconds total_timeout) {
+	client.set_connection_timeout(connect_timeout);
+	client.set_read_timeout(read_timeout);
+	client.set_write_timeout(read_timeout);
+	if (total_timeout.count() > 0) {
+		SetMaxTimeout(client, total_timeout, 0);
+	}
 	auto result = client.Get(path.c_str());
 	if (!result) {
 		return std::nullopt;
@@ -61,9 +79,12 @@ static std::optional<quack_oauth::IHttpClient::Response> DoGet(Client &client, c
 
 template <typename Client>
 static std::optional<quack_oauth::IHttpClient::Response> DoPost(Client &client, const string &path,
-                                                                const quack_oauth::IHttpClient::PostRequest &req) {
-	client.set_connection_timeout(std::chrono::seconds(5));
-	client.set_read_timeout(std::chrono::seconds(10));
+                                                                const quack_oauth::IHttpClient::PostRequest &req,
+                                                                std::chrono::milliseconds connect_timeout,
+                                                                std::chrono::milliseconds read_timeout) {
+	client.set_connection_timeout(connect_timeout);
+	client.set_read_timeout(read_timeout);
+	client.set_write_timeout(read_timeout);
 	if (!req.basic_user.empty()) {
 		client.set_basic_auth(req.basic_user, req.basic_pass);
 	}
@@ -85,11 +106,11 @@ std::optional<quack_oauth::IHttpClient::Response> DuckdbHttpClient::Get(std::str
 	if (u.scheme == "https") {
 		duckdb_httplib_openssl::SSLClient client(u.host, u.port);
 		client.enable_server_certificate_verification(true);
-		return DoGet(client, u.path);
+		return DoGet(client, u.path, connect_timeout, read_timeout, total_timeout);
 	}
 	if (u.scheme == "http") {
 		duckdb_httplib_openssl::Client client(u.host, u.port);
-		return DoGet(client, u.path);
+		return DoGet(client, u.path, connect_timeout, read_timeout, total_timeout);
 	}
 	return std::nullopt;
 }
@@ -103,11 +124,11 @@ DuckdbHttpClient::Post(const quack_oauth::IHttpClient::PostRequest &req) {
 	if (u.scheme == "https") {
 		duckdb_httplib_openssl::SSLClient client(u.host, u.port);
 		client.enable_server_certificate_verification(true);
-		return DoPost(client, u.path, req);
+		return DoPost(client, u.path, req, connect_timeout, read_timeout);
 	}
 	if (u.scheme == "http") {
 		duckdb_httplib_openssl::Client client(u.host, u.port);
-		return DoPost(client, u.path, req);
+		return DoPost(client, u.path, req, connect_timeout, read_timeout);
 	}
 	return std::nullopt;
 }

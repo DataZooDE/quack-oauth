@@ -7,6 +7,8 @@
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <set>
+#include <stdexcept>
 
 namespace quack_oauth {
 namespace test_hooks {
@@ -75,6 +77,43 @@ bool WaitParked(const std::string &name, int count, int timeout_ms) {
 	std::unique_lock<std::mutex> lock(Mu());
 	return Cv().wait_for(lock, std::chrono::milliseconds(timeout_ms),
 	                     [&] { return Points()[name].parked >= count; });
+}
+
+namespace {
+std::set<std::string> &Failures() {
+	static std::set<std::string> failures;
+	return failures;
+}
+std::map<std::string, long long> &Counters() {
+	static std::map<std::string, long long> counters;
+	return counters;
+}
+} // namespace
+
+void ArmFailure(const std::string &name) {
+	std::lock_guard<std::mutex> lock(Mu());
+	Failures().insert(name);
+}
+
+void FailPoint(const char *name) {
+	{
+		std::lock_guard<std::mutex> lock(Mu());
+		if (Failures().erase(name) == 0) {
+			return;
+		}
+	}
+	throw std::runtime_error(std::string("test fail point: ") + name);
+}
+
+void Count(const char *name) {
+	std::lock_guard<std::mutex> lock(Mu());
+	Counters()[name]++;
+}
+
+long long Counted(const std::string &name) {
+	std::lock_guard<std::mutex> lock(Mu());
+	auto it = Counters().find(name);
+	return it == Counters().end() ? 0 : it->second;
 }
 
 namespace {

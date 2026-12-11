@@ -537,6 +537,34 @@ for C++ API changes.
   `scripts/test_ci_wasm_excluded.sh`, which today asserts the opposite.
   CI's build-green is not proof — that is the whole trap.
 
+### Server-callback mode (erpl-gateway host, `test/host`, `test/server_callback`)
+
+- **Test binaries find quack by platform.** `quack_oauth_guard_conformance`,
+  `quack_oauth_host_test` and the test host LOAD the pinned release file from
+  `$QUACK_OAUTH_QUACK_EXTENSION`, else `build/quack_release/<platform>/`
+  (`make quack_release`). CI once ran the conformance step without either and
+  failed with "cannot read the quack release file".
+- **A failed `QuackOauthHost::Start` leaves `lock_configuration` set.** A new
+  attempt needs a new `DatabaseInstance`.
+- **Restart window.** Tokens issued before `Start + clock_skew_s` are refused
+  (revocations live in memory). Inside the window the client gets GW-A016
+  "try again in N seconds"; afterwards an old token gets GW-A003. The E2E
+  conftest passes `--clock-skew-s 0` unless a test asks otherwise
+  (`--clock-skew-s -1` = the library default, 5 s).
+- **Undeliverable termination is alerted, not escalated.** When quack's worker
+  pool is saturated the host cannot send CANCEL/DISCONNECT. By owner decision
+  (2026-12-11) it keeps serving: the session stays TERMINATING (authz and the
+  bound-plan guard refuse it), every tick retries, and each failure is audited
+  as `termination_undelivered` (warning, then critical after
+  `termination_alert_after` attempts; counters in `QuackOauthHost::Metrics`).
+  **Residual risk:** quack 3bc63c0 authorizes PREPARE only, not FETCH, so a
+  client that already holds a result can keep fetching it until the CANCEL
+  gets through (bounded by `quack_result_ttl`). Closing this needs a FETCH
+  authorization hook upstream in quack.
+- **quack's listener sets SO_REUSEPORT.** A second quack server (same user) can
+  bind the port of a running one; "port in use" only shows against a listener
+  without SO_REUSEPORT.
+
 ## Pointers
 
 ### DuckDB upstream canonical extensions

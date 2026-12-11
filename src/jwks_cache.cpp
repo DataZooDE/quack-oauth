@@ -279,6 +279,22 @@ std::uint64_t JwksCache::TryReserveRefresh(const std::string &kid, std::int64_t 
 	return res_id;
 }
 
+bool JwksCache::CanReserveRefresh(const std::string &kid, std::int64_t now_s, const std::string &jwks_uri) const {
+	const auto hit = FindHit(jwks_uri, kid);
+	if (hit == hits_.end()) {
+		return false;
+	}
+	switch (RelateClock(now_s, hit->second.last_refresh_attempt_s)) {
+	case ClockRel::Reset:
+		return true;
+	case ClockRel::MinorRewind:
+		return false;
+	case ClockRel::Forward:
+		break;
+	}
+	return now_s - hit->second.last_refresh_attempt_s >= min_refresh_s_;
+}
+
 bool JwksCache::CommitRefresh(const std::string &kid, std::uint64_t reservation_id, const std::vector<Jwk> &keys,
                               std::int64_t now_s, const std::string &jwks_uri) {
 	if (reservation_id == 0 || keys.empty()) {

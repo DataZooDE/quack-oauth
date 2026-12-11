@@ -20,6 +20,13 @@ void Arm(const std::string &name, int barrier);
 void Release(const std::string &name);
 // Waits until at least `count` threads are parked at `name`. False on timeout.
 bool WaitParked(const std::string &name, int count, int timeout_ms);
+// Fail points: once armed, the next FailPoint(name) throws std::runtime_error("test fail point: <name>")
+// and disarms (start exception-safety tests).
+void ArmFailure(const std::string &name);
+void FailPoint(const char *name);
+// Event counters (e.g. how often a lock is taken on a hot path).
+void Count(const char *name);
+long long Counted(const std::string &name);
 // Test-only: switches the I4 parser walk off, so a test can prove the bound-plan guard alone refuses.
 void DisableParserWalk();
 bool ParserWalkDisabled();
@@ -27,10 +34,14 @@ bool ParserWalkDisabled();
 } // namespace test_hooks
 } // namespace quack_oauth
 
-#define QUACK_OAUTH_PAUSE(name) ::quack_oauth::test_hooks::Pause(name)
+#define QUACK_OAUTH_PAUSE(name)      ::quack_oauth::test_hooks::Pause(name)
+#define QUACK_OAUTH_FAIL_POINT(name) ::quack_oauth::test_hooks::FailPoint(name)
+#define QUACK_OAUTH_COUNT(name)      ::quack_oauth::test_hooks::Count(name)
 
 #else
 
-#define QUACK_OAUTH_PAUSE(name) ((void)0)
+#define QUACK_OAUTH_PAUSE(name)      ((void)0)
+#define QUACK_OAUTH_FAIL_POINT(name) ((void)0)
+#define QUACK_OAUTH_COUNT(name)      ((void)0)
 
 #endif

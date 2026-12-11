@@ -40,6 +40,48 @@ bool IsLoopbackHost(std::string_view host) {
 	return false;
 }
 
+bool JwksUriIsAllowed(std::string_view uri, std::string &why) {
+	const auto sep = uri.find("://");
+	if (sep == std::string_view::npos || sep == 0) {
+		why = "has no scheme";
+		return false;
+	}
+	const auto scheme = AsciiToLower(std::string(uri.substr(0, sep)));
+	const auto rest = uri.substr(sep + 3);
+	const auto authority = rest.substr(0, rest.find_first_of("/?#"));
+	if (authority.find('@') != std::string_view::npos) {
+		why = "carries user information";
+		return false;
+	}
+	std::string_view host;
+	if (!authority.empty() && authority.front() == '[') {
+		const auto close = authority.find(']');
+		if (close == std::string_view::npos) {
+			why = "has a malformed host";
+			return false;
+		}
+		host = authority.substr(0, close + 1);
+	} else {
+		host = authority.substr(0, authority.find(':'));
+	}
+	if (host.empty()) {
+		why = "has no host";
+		return false;
+	}
+	if (scheme == "https") {
+		return true;
+	}
+	if (scheme == "http") {
+		if (IsLoopbackHost(host)) {
+			return true;
+		}
+		why = "uses plain http to a host that is not loopback";
+		return false;
+	}
+	why = "uses the scheme " + scheme;
+	return false;
+}
+
 std::string HostFromQuackUri(std::string_view uri) {
 	if (uri.empty())
 		return {};

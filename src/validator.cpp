@@ -392,6 +392,35 @@ static std::optional<VerifyResult> TryRefreshRotatedKid(std::string_view token, 
 	return ReverifyAfterCommit(token, kid, token_alg, opts, ctx, verified_candidate);
 }
 
+std::size_t IngestJwksDocument(JwksCache &cache, std::string_view body, std::int64_t now_s,
+                               const std::string &jwks_uri, std::string &error) {
+	const auto keys = ParseJwksJson(body);
+	if (keys.empty()) {
+		error = "has no keys: it is not a JWKS document";
+		return 0;
+	}
+	std::size_t stored = 0;
+	for (const auto &[kid, kid_keys] : GroupSigningKeysByKid(keys)) {
+		if (kid.empty()) {
+			continue; // a token always names its key: a kid-less key is never looked up
+		}
+		const auto usable = ScreenUsableKeys(kid_keys);
+		if (usable.empty()) {
+			continue;
+		}
+		cache.OnPassiveFetchSuccess(kid, usable, now_s, jwks_uri);
+		stored++;
+	}
+	if (stored == 0) {
+		error = "holds no usable signing key";
+		return 0;
+	}
+	cache.RecordJwksFetch(now_s);
+	cache.RecordJwksFetchSuccess(now_s, jwks_uri);
+	error.clear();
+	return stored;
+}
+
 VerifyResult ValidateToken(std::string_view token, const VerifyOptions &opts, ValidateContext &ctx,
                            RefreshEvent *out_refresh) {
 	const auto parsed = ParseJwt(token);

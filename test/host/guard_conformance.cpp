@@ -25,6 +25,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "quack_release.hpp"
 #include "server_sql_guard.hpp"
 
 using namespace duckdb;
@@ -208,6 +209,8 @@ TEST_CASE("every planned slot is refused by the bound-plan guard on its own (I4,
 	PlannerExtension::Register(config, capture);
 	DuckDB db(nullptr, &config);
 	Connection con(db);
+	// quack's functions must exist to bind: the pinned release file, LOADed (P27), as in the gateway.
+	quack_oauth_test::LoadPinnedQuack(con, quack_oauth_test::DefaultQuackPath());
 	REQUIRE(!con.Query("CREATE TABLE t (p VARCHAR); CREATE TABLE tk (k VARCHAR PRIMARY KEY, v VARCHAR)")->HasError());
 	for (auto &c : Cases()) {
 		INFO("slot " << c.slot << ": " << c.sql);

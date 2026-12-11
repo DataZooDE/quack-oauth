@@ -1,10 +1,12 @@
 // quack_oauth_test_host: the production C++ startup path of server-callback mode, as the gateway
-// runs it (IDENTITY-CONTRACT §5 setup). DuckDB v2.0.1 + quack 3bc63c0 + quack_oauth, statically
-// linked; quack is started with CreateServer (never quack_serve) through QuackOauthHost::Start.
+// runs it (IDENTITY-CONTRACT §5 setup, §8). DuckDB v2.0.1 + quack_oauth, statically linked; quack is
+// NOT linked: like erpl-gateway (P27) the host LOADs DuckDB's signed v2.0.1 release file, checked
+// against its SHA-256 pin (--quack-extension, else $QUACK_OAUTH_QUACK_EXTENSION), then starts
+// serving through QuackOauthHost::Start.
 //
 // Test-only. Driven by the pytest suite in test/server_callback over stdin/stdout:
 //   stdout line 1: "LISTEN <uri>" once serving; then one reply line per command.
-//   commands: revoke <principal> | sessions | sweep | serving | sapcalls | force-stop | drift
+//   commands: revoke <principal> | sessions | live | sweep | serving | sapcalls | force-stop | drift
 //             | arm <point> <barrier> | wait <point> <count> <ms> | release <point>
 //             | query <sql> | quit
 // Audit records go to --audit-file as JSON lines. Nothing here prints a token.
@@ -31,9 +33,14 @@
 #include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 
+#define CPPHTTPLIB_OPENSSL_SUPPORT
+#include "httplib.hpp"
+
 #include "mbedtls_wrapper.hpp"
 #include "quack_oauth_host.hpp"
-#include "quack_storage.hpp"
+#include "quack_oauth_wire.hpp"
+#include "server_callback_internal.hpp"
+#include "quack_release.hpp"
 #include "test_hooks.hpp"
 
 using namespace duckdb;
@@ -92,6 +99,7 @@ void WhoamiFun(DataChunk &args, ExpressionState &state, Vector &result) {
 void SapCallFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	for (idx_t i = 0; i < args.size(); i++) {
 		auto live = RequireLiveQuackSession(state.GetContext());
+		QUACK_OAUTH_PAUSE("sap.call"); // a SAP call in progress, under the execution guard
 		g_sap_calls++;
 		result.SetValue(i, Value::BIGINT(args.GetValue(0, i).GetValue<int64_t>()));
 	}
@@ -150,6 +158,9 @@ private:
 
 struct Args {
 	string listen = "quack:localhost:0";
+	string quack_extension = quack_oauth_test::DefaultQuackPath();
+	bool no_quack = false; // start the host without LOADing quack (it must refuse)
+	bool external_access_off = false; // as erpl-gateway (P29): external access off before Start
 	vector<QuackOauthIssuer> issuers;
 	idx_t max_sessions = 256;
 	idx_t max_per_principal = 8;
@@ -164,6 +175,9 @@ struct Args {
 	int64_t max_token_lifetime_s = -1;
 	int64_t max_revocations = -1;
 	int64_t clock_skew_s = -1;
+	int64_t teardown_queue = -1;
+	int64_t self_message_timeout_s = -1;
+	bool jwks_allow_plain_http = false;
 	// B7 host hooks, in this order: "pack.tool=N" adds LIMIT N; "text=A0nn" denies any statement whose
 	// SQL contains text; "pack.tool=<sql>" rewrites to sql; "pack.tool" throws.
 	vector<std::pair<string, string>> hook_limit, hook_deny, hook_rewrite;
@@ -171,6 +185,9 @@ struct Args {
 	// "--hook-reenter <method>": on demo.orders the hook calls a host method (F8 re-entry test):
 	// sweep, stop-quack, stop or register.
 	vector<string> hook_reenter;
+	// "--policy-admin throw|sweep": the G4 is_admin policy call throws, or calls host->SweepNow()
+	// (concurrency crew F5: policy call-outs follow the hook rules).
+	string policy_admin;
 	// G4 stand-in: "pack.tool" -> roles allowed to call it (empty: registered, nobody but admins).
 	std::map<string, std::set<string>> tools;
 };
@@ -186,6 +203,12 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 		};
 		if (a == "--listen") {
 			args.listen = next();
+		} else if (a == "--quack-extension") {
+			args.quack_extension = next();
+		} else if (a == "--no-quack") {
+			args.no_quack = true;
+		} else if (a == "--external-access-off") {
+			args.external_access_off = true;
 		} else if (a == "--issuer") {
 			// issuer|audience|jwks_uri
 			auto spec = next();
@@ -212,6 +235,8 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 			args.hook_throw.push_back(next());
 		} else if (a == "--hook-reenter") {
 			args.hook_reenter.push_back(next());
+		} else if (a == "--policy-admin") {
+			args.policy_admin = next();
 		} else if (a == "--tool") {
 			// pack.tool=role1,role2
 			auto spec = next();
@@ -249,6 +274,12 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 		} else if (a == "--test-disable-parser-walk") {
 			quack_oauth::test_hooks::DisableParserWalk();
 #endif
+		} else if (a == "--jwks-allow-plain-http") {
+			args.jwks_allow_plain_http = true;
+		} else if (a == "--self-message-timeout-s") {
+			args.self_message_timeout_s = std::stoll(next());
+		} else if (a == "--teardown-queue") {
+			args.teardown_queue = std::stoll(next());
 		} else if (a == "--clock-skew-s") {
 			args.clock_skew_s = std::stoll(next());
 		} else {
@@ -261,10 +292,11 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 int Version() {
 	DuckDB db(nullptr);
 	Connection con(db);
+	quack_oauth_test::LoadPinnedQuack(con, quack_oauth_test::DefaultQuackPath());
 	std::cout << "quack_oauth_test_host DuckDB " << DuckDB::LibraryVersion() << " quack "
 	          << QuackOauthHost::QuackCommit() << "\n";
-	std::cout << QueryToJson(con, "SELECT extension_name, extension_version FROM duckdb_extensions() WHERE loaded "
-	                              "ORDER BY 1")
+	std::cout << QueryToJson(con, "SELECT extension_name, extension_version, install_mode FROM duckdb_extensions() "
+	                              "WHERE loaded ORDER BY 1")
 	          << "\n";
 	return 0;
 }
@@ -296,6 +328,11 @@ int main(int argc, char **argv) {
 		// I1/I8 start-up test: DuckDB's non-cryptographic random source for quack's ids.
 		config.SetOptionByName("force_mbedtls_unsafe", Value::BOOLEAN(true));
 	}
+	if (args.external_access_off) {
+		// As erpl-gateway opens its database: with external access off, the persistent secret directory
+		// cannot be read, and quack_serve looks secrets up.
+		config.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	}
 	DuckDB db(nullptr, &config);
 	if (args.preset_mbedtls_util) {
 		// I1/I8 start-up test: a random source that is not the gateway's OpenSSL CSPRNG.
@@ -303,6 +340,26 @@ int main(int argc, char **argv) {
 		    make_shared_ptr<duckdb_mbedtls::MbedTlsWrapper::AESStateMBEDTLSFactory>();
 	}
 	RegisterTestFunctions(*db.instance);
+	if (!args.no_quack) {
+		// P27: quack is a LOADed, pinned, signed release file (I9 in the gateway).
+		try {
+			Connection loader(db);
+			quack_oauth_test::LoadPinnedQuack(loader, args.quack_extension);
+		} catch (std::exception &ex) {
+			std::cerr << "quack: " << ex.what() << "\n";
+			Reply("FAILED " + Json(ex.what()));
+			return 2;
+		}
+	}
+
+	if (args.external_access_off) {
+		Connection setup(db);
+		auto r = setup.Query("SET GLOBAL enable_external_access = false");
+		if (r->HasError()) {
+			std::cerr << "external access setup failed: " << r->GetError() << "\n";
+			return 2;
+		}
+	}
 
 	if (!args.all_logging.empty()) {
 		// I1 test: every log type at trace level, and profiling on every connection, before the server
@@ -354,6 +411,15 @@ int main(int argc, char **argv) {
 	if (args.clock_skew_s >= 0) {
 		options.identity.clock_skew_s = args.clock_skew_s;
 	}
+	if (args.teardown_queue >= 0) {
+		options.teardown_queue_max = static_cast<idx_t>(args.teardown_queue);
+	}
+	if (args.jwks_allow_plain_http) {
+		options.identity.jwks_require_https = false;
+	}
+	if (args.self_message_timeout_s >= 0) {
+		options.self_message_timeout_s = args.self_message_timeout_s;
+	}
 	options.identity.audit_key = "test-host-audit-key";
 	options.identity.audit_key_id = "test-k1";
 	options.identity.audit_sink = [&](const QuackOauthAuditRecord &r) {
@@ -364,7 +430,7 @@ int main(int argc, char **argv) {
 		audit << "{\"ts\":" << r.ts_s << ",\"event\":" << Json(r.event) << ",\"error_id\":" << Json(r.error_id)
 		      << ",\"code\":" << Json(r.code) << ",\"principal\":" << Json(r.principal)
 		      << ",\"session_hmac\":" << Json(r.session_hmac) << ",\"key_id\":" << Json(r.key_id)
-		      << ",\"detail\":" << Json(r.detail) << "}" << std::endl;
+		      << ",\"detail\":" << Json(r.detail) << ",\"severity\":" << Json(r.severity) << "}" << std::endl;
 	};
 
 	for (auto tool : {"gwtest.whoami", "gwtest.sap"}) {
@@ -397,6 +463,24 @@ int main(int argc, char **argv) {
 		return vector<string>(packs.begin(), packs.end());
 	};
 
+	std::atomic<QuackOauthHost *> policy_host {nullptr};
+	if (!args.policy_admin.empty()) {
+		auto mode = args.policy_admin;
+		options.identity.policy.is_admin = [mode, &policy_host](const QuackOauthPrincipal &) -> bool {
+			if (mode == "throw") {
+				throw std::runtime_error("policy store unavailable (test)");
+			}
+			try {
+				if (auto h = policy_host.load()) {
+					h->SweepNow();
+				}
+			} catch (std::exception &) {
+				// swallowed on purpose: the re-entry must be refused even if the policy ignores the error
+			}
+			return false;
+		};
+	}
+
 	unique_ptr<QuackOauthHost> host;
 	try {
 		host = QuackOauthHost::Start(*db.instance, options);
@@ -406,6 +490,7 @@ int main(int argc, char **argv) {
 		Reply("FAILED " + Json(error.RawMessage()));
 		return 3;
 	}
+	policy_host = host.get();
 	{
 		// B7: the gateway's kind of hook, as a test stand-in.
 		auto tool_of = [](const QuackOauthAuthzContext &ctx) {
@@ -524,11 +609,30 @@ int main(int argc, char **argv) {
 					       ",\"idle_ms\":" + std::to_string(s.idle_ms) + "}";
 				}
 				Reply(out + "]");
+			} else if (cmd == "live") {
+				// quack's own listing of this server's client sessions (the sentinel excluded)
+				Reply("OK " + std::to_string(host->QuackSessionCount()));
 			} else if (cmd == "sweep") {
 				host->SweepNow();
 				Reply("OK");
 			} else if (cmd == "serving") {
 				Reply(string("OK ") + (host->Serving() ? "true" : "false"));
+			} else if (cmd == "prefetch") {
+				// QuackOauthHost::PrefetchJwks(<ms>): one JSON object per issuer
+				auto results = host->PrefetchJwks(std::chrono::milliseconds(std::stoll(rest.empty() ? "5000" : rest)));
+				string out = "OK [";
+				for (idx_t i = 0; i < results.size(); i++) {
+					auto &r = results[i];
+					out += string(i ? "," : "") + "{\"issuer\":" + Json(r.issuer) + ",\"jwks_uri\":" + Json(r.jwks_uri) +
+					       ",\"ok\":" + (r.ok ? "true" : "false") + ",\"kids\":" + std::to_string(r.kids) +
+					       ",\"error\":" + Json(r.error) + "}";
+				}
+				Reply(out + "]");
+			} else if (cmd == "metrics") {
+				auto m = host->Metrics();
+				Reply("OK {\"termination_undelivered_total\":" + std::to_string(m.termination_undelivered_total) +
+				      ",\"sessions_undelivered\":" + std::to_string(m.sessions_undelivered) +
+				      ",\"oldest_undelivered_ms\":" + std::to_string(m.oldest_undelivered_ms) + "}");
 			} else if (cmd == "sapcalls") {
 				Reply("OK " + std::to_string(g_sap_calls.load()));
 			} else if (cmd == "force-stop-async") {
@@ -549,12 +653,14 @@ int main(int argc, char **argv) {
 				Reply(string("OK ") + (stopped ? "stopped" : "absent"));
 			} else if (cmd == "replace-server") {
 				// Simulates a quack_stop + quack_serve at the same URI behind the host's back (F3): a new
-				// QuackServer instance, the old pointer freed.
-				auto &info = QuackStorageExtensionInfo::GetState(*db.instance);
-				auto &context = *host->HostConnection().context;
-				info.StopServer(context, QuackUri(host->ListenUri(), false));
-				info.CreateServer(context, QuackUri(host->ListenUri(), false), "replacement-server-token-0000");
-				Reply("OK");
+				// quack server instance, through quack's own SQL (the host links no quack symbol).
+				auto &con = host->HostConnection();
+				auto stop = con.Query("SELECT * FROM quack_stop('" + host->ListenUri() + "')");
+				auto serve = con.Query("SELECT * FROM quack_serve('" + host->ListenUri() +
+				                       "', token = 'replacement-server-token-0000', disable_ssl = true)");
+				Reply(stop->HasError() || serve->HasError() ? "ERR " + Json(stop->HasError() ? stop->GetError()
+				                                                                         : serve->GetError())
+				                                            : "OK");
 			} else if (cmd == "drift") {
 				// Simulates a callback setting changed behind the lock (C++ bypass).
 				DBConfig::GetConfig(*db.instance)
@@ -584,6 +690,29 @@ int main(int argc, char **argv) {
 				                                              std::stoi(rest.substr(sp1 + 1, sp2 - sp1 - 1)),
 				                                              std::stoi(rest.substr(sp2 + 1)));
 				Reply(ok ? "OK" : "ERR timeout");
+			} else if (cmd == "disconnect-sessions") {
+				// As if every client sent quack its DISCONNECT_MESSAGE now, whatever runs on the session
+				// (review F2: quack drops the connection while a guarded SAP call is still running).
+				auto uri = host->ListenUri();
+				auto port = std::stoi(uri.substr(uri.rfind(':') + 1));
+				string out;
+				for (auto &kv : QuackOauthRegistry(host->State()).Snapshot()) {
+					duckdb_httplib_openssl::Client http("localhost", port);
+					http.set_read_timeout(10, 0);
+					auto body = quack_oauth::wire::EncodeDisconnect(kv.first);
+					auto res = http.Post("/quack", body.data(), body.size(), "application/vnd.duckdb");
+					string answer;
+					if (!res) {
+						answer = "transport " + duckdb_httplib_openssl::to_string(res.error());
+					} else if (res->status != 200) {
+						answer = "http " + std::to_string(res->status);
+					} else {
+						auto decoded = quack_oauth::wire::DecodeResponse(res->body);
+						answer = decoded.Is(quack_oauth::wire::MessageType::SUCCESS_RESPONSE) ? "ok" : decoded.error;
+					}
+					out += (out.empty() ? "" : ",") + answer;
+				}
+				Reply("OK " + out);
 			} else if (cmd == "scan-token") {
 				std::ifstream in(rest, std::ios::binary);
 				string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -604,6 +733,7 @@ int main(int argc, char **argv) {
 		force_stopper.join();
 	}
 	host->Stop();
+	policy_host = nullptr;
 	host.reset();
 	return 0;
 }

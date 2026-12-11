@@ -36,7 +36,7 @@ SweepInput Input(int64_t now_s, int64_t now_ms, std::set<std::string> live) {
 	in.now_s = now_s;
 	in.now_ms = now_ms;
 	in.live_ids = std::move(live);
-	in.interval_ms = 5000;
+	in.interval_ms = 2000; // bind grace: max(2 * interval, 5000) = 5000 ms
 	return in;
 }
 
@@ -252,4 +252,75 @@ TEST_CASE("sweep plan: expiry, idle, lease, stale and orphan handling (I6, I7)",
 		left.insert(kv.first);
 	}
 	CHECK(left == std::set<std::string> {"ok", "fresh"});
+}
+
+TEST_CASE("a BOUND session quack has not listed yet survives a slow authn for the bind grace (crew F4)", "[registry]") {
+	SessionRegistry reg(RegistryLimits {});
+	reg.ReserveAndBind("slow", Verified("a", 10000), 0, 1000);
+	SweepInput in;
+	in.now_s = 10;
+	in.interval_ms = 1000; // the default sweep interval
+	in.now_ms = 1000 + 1500; // an audit sink or a busy scheduler held authn 1.5 s past the bind
+	CHECK(reg.Plan(in).reaped.empty());
+	in.now_ms = 1000 + 4999; // grace = max(2 * interval, 5000)
+	CHECK(reg.Plan(in).reaped.empty());
+	in.now_ms = 1000 + 5001;
+	auto plan = reg.Plan(in);
+	REQUIRE(plan.reaped.size() == 1);
+	CHECK(plan.reaped[0].first == "slow");
+
+	SessionRegistry slow_sweeps(RegistryLimits {});
+	slow_sweeps.ReserveAndBind("x", Verified("a", 10000), 0, 0);
+	in.interval_ms = 4000; // a long interval widens the grace to two intervals
+	in.now_ms = 7000;
+	CHECK(slow_sweeps.Plan(in).reaped.empty());
+	in.now_ms = 8001;
+	CHECK(slow_sweeps.Plan(in).reaped.size() == 1);
+}
+
+TEST_CASE("Lookup reads one entry without copying the registry (crew F7)", "[registry]") {
+	SessionRegistry reg(RegistryLimits {});
+	reg.ReserveAndBind("id-1", Verified("alice", 10000), 0, 0);
+	SessionEntry out;
+	CHECK(reg.Lookup("id-1", &out));
+	CHECK(out.principal == "alice");
+	CHECK_FALSE(reg.Lookup("id-2", &out));
+}
+
+TEST_CASE("a BOUND session quack dropped mid SAP call keeps its slot until the call drains (review F2)",
+          "[registry]") {
+	RegistryLimits limits;
+	limits.max_per_principal = 1;
+	SessionRegistry reg(limits);
+	REQUIRE(reg.ReserveAndBind("x", Verified("alice", 10000), 0, 0) == AdmitStatus::Ok);
+	REQUIRE(reg.Enter("x", 1, nullptr) == LookupStatus::Ok); // a guarded SAP call is running
+	// quack dropped the connection (client DISCONNECT, lease loss) while the call runs
+	auto plan = reg.Plan(Input(10, 10000, {}));
+	CHECK(plan.reaped.empty());
+	CHECK(plan.finish == std::vector<std::string> {"x"});
+	for (auto &id : plan.finish) {
+		CHECK_FALSE(reg.EraseIfDrained(id)); // still in flight
+	}
+	SessionEntry entry;
+	REQUIRE(reg.Lookup("x", &entry));
+	CHECK(entry.state == SessionState::Terminating);
+	CHECK(std::string(quack_oauth::TerminateReasonName(entry.reason)) == "gone");
+	// the slot still counts (I7): the principal cannot open another session meanwhile
+	CHECK(reg.ReserveAndBind("y", Verified("alice", 10000), 10, 10000) == AdmitStatus::PrincipalCap);
+	reg.Leave("x");
+	auto plan2 = reg.Plan(Input(10, 11000, {}));
+	CHECK(plan2.finish == std::vector<std::string> {"x"});
+	for (auto &id : plan2.finish) {
+		CHECK(reg.EraseIfDrained(id));
+	}
+	CHECK(reg.ReserveAndBind("y", Verified("alice", 10000), 10, 11000) == AdmitStatus::Ok);
+}
+
+TEST_CASE("a BOUND session quack dropped with nothing in flight is still reaped at once", "[registry]") {
+	SessionRegistry reg(RegistryLimits {});
+	reg.ReserveAndBind("x", Verified("alice", 10000), 0, 0);
+	auto plan = reg.Plan(Input(10, 10000, {}));
+	REQUIRE(plan.reaped.size() == 1);
+	CHECK(plan.reaped[0].first == "x");
+	CHECK(reg.Size() == 0);
 }

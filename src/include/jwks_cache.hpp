@@ -181,6 +181,9 @@ public:
 	// On clock rewinds or concurrent chunks with earlier now_s (now_s < last_attempt),
 	// the call fails closed (returns 0).
 	std::uint64_t TryReserveRefresh(const std::string &kid, std::int64_t now_s, const std::string &jwks_uri = "");
+	// Whether TryReserveRefresh would grant a reservation now, without taking one (review F5: lets a
+	// caller holding a snapshot decide whether the shared, throttled refresh path is worth taking).
+	bool CanReserveRefresh(const std::string &kid, std::int64_t now_s, const std::string &jwks_uri = "") const;
 
 	// Commit verified refreshed JWKs for the reserved kid.
 	// Succeeds only if `reservation_id` matches the active reservation for `kid`,

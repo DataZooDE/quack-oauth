@@ -63,3 +63,23 @@ TEST_CASE("HostFromQuackUri: malformed → empty", "[plaintext-guard]") {
 	CHECK(HostFromQuackUri("http://x.example/y").empty()); // wrong scheme
 	CHECK(HostFromQuackUri("quack:").empty());             // no host
 }
+
+TEST_CASE("JwksUriIsAllowed: https anywhere, http only to loopback (prefetch API)", "[plaintext-guard][jwks]") {
+	std::string why;
+	CHECK(quack_oauth::JwksUriIsAllowed("https://idp.example.com/realms/x/certs", why));
+	CHECK(quack_oauth::JwksUriIsAllowed("HTTPS://idp.example.com:8443/certs", why));
+	CHECK(quack_oauth::JwksUriIsAllowed("http://localhost:18080/realms/x/certs", why));
+	CHECK(quack_oauth::JwksUriIsAllowed("http://127.0.0.1:9/jwks", why));
+	CHECK(quack_oauth::JwksUriIsAllowed("http://127.1.2.3/jwks", why));
+	CHECK(quack_oauth::JwksUriIsAllowed("http://[::1]:8080/jwks", why));
+	CHECK(quack_oauth::JwksUriIsAllowed("http://LOCALHOST/jwks", why));
+	for (auto bad : {"http://idp.example.com/certs", "http://192.168.1.10/jwks", "http://0.0.0.0/jwks",
+	                 "http://[::]/jwks", "http://localhost.evil.com/jwks", "http://127.0.0.1.evil.com/jwks",
+	                 "http://localhost@evil.com/jwks", "ftp://localhost/jwks", "file:///etc/jwks.json",
+	                 "localhost/jwks", "https://", "http://", ""}) {
+		INFO(bad);
+		why.clear();
+		CHECK_FALSE(quack_oauth::JwksUriIsAllowed(bad, why));
+		CHECK_FALSE(why.empty());
+	}
+}

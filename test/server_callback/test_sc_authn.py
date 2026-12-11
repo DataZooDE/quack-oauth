@@ -1,17 +1,21 @@
 """B5: server-callback mode authentication, registry, sweeper (IDENTITY-CONTRACT I0-I3, I6-I8).
 
-Setup per §5: quack_oauth_test_host starts quack through QuackOauthHost::Start (CreateServer with a
-hex token, never quack_serve); Keycloak is real; every client is a separate stock DuckDB 2.0.1
-process with stock quack.
+Setup per §5 and §8: quack_oauth_test_host LOADs DuckDB's signed v2.0.1 quack release file (pinned,
+never linked) and starts serving through QuackOauthHost::Start (quack_serve on the host's own
+connection, with a hex token); Keycloak is real; every client is a separate stock DuckDB 2.0.1 process
+with stock quack.
 """
 
 import json
+import shutil
+import subprocess
+import sys
 import threading
 import time
 
 import pytest
 
-from conftest import AUDIENCE, assert_gw, b64url, claims
+from conftest import AUDIENCE, HOST_BIN, QUACK_EXTENSION, WINDOWS, assert_gw, b64url, claims
 
 
 def connect(client, h, token, **kw):
@@ -39,6 +43,28 @@ def test_valid_token_is_accepted_and_bound(host, client, keycloak):
     assert len(sessions) == 1 and sessions[0]["state"] == "BOUND"
     assert sessions[0]["principal"] == keycloak.principal(token)
     assert any(a["event"] == "authn_ok" for a in h.audit())
+
+
+def test_host_starts_with_external_access_off(host, client, keycloak):
+    """erpl-gateway switches external access off after its pinned LOADs (P29) and only then starts the
+    host (the host sets the configuration lock). Start must not depend on SQL that reads the
+    extension directory, such as duckdb_extensions(), which external access off refuses."""
+    h = host("--external-access-off")
+    assert h.query("SELECT current_setting('enable_external_access')") == [["false"]]
+    c, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+    assert whoami(c) == keycloak.principal(keycloak.token("alice"))
+
+
+@pytest.mark.parametrize("listen", ["quack:[::1]:0", "quack:127.0.0.1:0"])
+def test_host_listens_on_an_address_literal(host, client, keycloak, listen):
+    """erpl-gateway resolves listen.quack itself and passes the address it binds as a literal
+    (`localhost` is [::1] on most machines). The host's own sentinel connection must reach it."""
+    h = host("--listen", listen)
+    assert h.uri.startswith(listen.rsplit(":", 1)[0] + ":"), h.uri
+    c, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+    assert whoami(c) == keycloak.principal(keycloak.token("alice"))
 
 
 def test_es256_token_is_accepted(host, client, keycloak):
@@ -242,8 +268,87 @@ def test_callback_settings_are_ours_and_locked(host, client, keycloak):
 def test_start_refuses_when_callbacks_are_not_ours(host):
     h = host(env={"QUACK_OAUTH_TEST_SABOTAGE_START": "1"}, expect_start=False)
     assert h.start_line.startswith("FAILED ")
-    assert_gw(json.loads(h.start_line[len("FAILED "):]), "GW-A020", "unavailable")
+    # review F8: the operator learns which check failed
+    assert_gw(json.loads(h.start_line[len("FAILED "):]), "GW-A020", "unavailable",
+              what="quack_authorization_function is not the gateway's")
     assert any(a["event"] == "serving_refused" and a["error_id"] == "GW-A020" for a in h.audit())
+
+
+CONFIG_FIX = "Fix the gateway's quack listener settings (listen.quack) and start it again."
+
+
+def test_start_on_a_port_in_use_reports_quacks_error(host):
+    """Review F8: an ordinary 'port in use' is a configuration problem with quack's own reason, not an
+    'Internal' error; it goes through the same refusal path (audited)."""
+    import socket
+
+    # A plain listener (no SO_REUSEPORT) on both loopback families of one port. A second quack server
+    # would share the port with a first one: quack's httplib listener sets SO_REUSEPORT.
+    v4 = socket.socket(socket.AF_INET)
+    v4.bind(("127.0.0.1", 0))
+    port = v4.getsockname()[1]
+    v4.listen(1)
+    v6 = socket.socket(socket.AF_INET6)
+    try:
+        v6.bind(("::1", port))
+        v6.listen(1)
+    except OSError:
+        pass
+    try:
+        h = host("--listen", f"quack:localhost:{port}", expect_start=False)
+    finally:
+        v4.close()
+        v6.close()
+    assert h.start_line.startswith("FAILED "), h.start_line
+    text = json.loads(h.start_line[len("FAILED "):])
+    prefix = "GW-A020 unavailable: the gateway could not start quack: "
+    assert text.startswith(prefix), text
+    assert text.endswith(" - " + CONFIG_FIX), text
+    reason = text[len(prefix):-len(" - " + CONFIG_FIX)]
+    assert reason.strip(), text
+    refused = [a for a in h.audit() if a["event"] == "serving_refused"]
+    assert refused and refused[0]["detail"].startswith("quack_serve failed: "), h.audit()
+
+
+def test_start_without_tls_on_a_public_address_is_a_configuration_error(host):
+    h = host("--listen", "quack:0.0.0.0:0", expect_start=False)
+    assert h.start_line.startswith("FAILED "), h.start_line
+    assert_gw(json.loads(h.start_line[len("FAILED "):]), "GW-A020", "unavailable",
+              what="quack may listen on a non-loopback address only with TLS (listen.quack.tls)", fix=CONFIG_FIX)
+    assert any(a["event"] == "serving_refused" for a in h.audit()), h.audit()
+
+
+def test_start_refuses_when_quack_is_not_loaded(host):
+    """§8: quack is a LOADed extension; a host that did not load it refuses to serve (GW-A020)."""
+    h = host("--no-quack", expect_start=False)
+    assert h.start_line.startswith("FAILED "), h.start_line
+    assert_gw(json.loads(h.start_line[len("FAILED "):]), "GW-A020", "unavailable", what="quack is not loaded")
+
+
+def test_a_quack_file_that_does_not_match_its_pin_is_refused(host, tmp_path):
+    """P27 / I9: the test host LOADs only the release file whose SHA-256 is compiled in."""
+    tampered = tmp_path / "quack.duckdb_extension"
+    data = bytearray(QUACK_EXTENSION.read_bytes())
+    data[len(data) // 2] ^= 0x01
+    tampered.write_bytes(bytes(data))
+    h = host("--quack-extension", str(tampered), expect_start=False)
+    assert h.start_line.startswith("FAILED "), h.start_line
+    assert "does not match its pin" in json.loads(h.start_line[len("FAILED "):])
+
+
+def test_quack_is_loaded_from_the_release_file_not_linked(host, client, keycloak):
+    """P27: quack runs from DuckDB's signed release file; the host links none of quack's code."""
+    h = host()
+    rows = h.query("SELECT extension_version, install_mode FROM duckdb_extensions() WHERE extension_name = 'quack'")
+    assert rows and rows[0][0].startswith("3bc63c0"), rows
+    assert rows[0][1] != "STATICALLY_LINKED", rows
+    if not WINDOWS and shutil.which("nm"):
+        symbols = subprocess.run(["nm", "-C", str(HOST_BIN)], capture_output=True, text=True, check=True).stdout
+        for name in ("QuackServer::", "QuackStorageExtensionInfo::", "QuackConnection::", "QuackClient::"):
+            assert name not in symbols, f"{name} is linked into the host"
+    c, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+    assert whoami(c) == keycloak.principal(keycloak.token("alice"))
 
 
 @pytest.mark.parametrize("flag", ["--force-mbedtls-unsafe", "--preset-mbedtls-util"])
@@ -395,9 +500,36 @@ def test_per_principal_cap(host, client, keycloak):
         _, r = connect(client, h, keycloak.token("alice"))
         assert r["ok"]
     _, r = connect(client, h, keycloak.token("alice"))
-    assert_gw(r["error"], "GW-A009", "unavailable")
+    # review F9: the fix names the setting that applies, not identity.max_sessions
+    assert_gw(r["error"], "GW-A009", "unavailable", what="this principal is at its session limit",
+              fix="Close one of your other sessions, or ask the admin to raise "
+                  "`identity.max_sessions_per_principal`.")
     _, r = connect(client, h, keycloak.token("bob"))
     assert r["ok"], "another principal is not affected"
+
+
+def test_a_session_quack_dropped_mid_sap_call_keeps_its_slot_until_the_call_ends(host, client, keycloak):
+    """Review F2 (I6/I7): quack drops a connection (DISCONNECT, lease loss) while its statement, and so
+    the execution guard around a SAP call, still runs. The registry must keep counting the slot until
+    the call has drained, or repeated disconnects let one principal run more SAP calls than its cap."""
+    h = host("--max-per-principal", "1", "--sweep-ms", "200")
+    c, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+    h.ok("arm sap.call 0")
+    wait = c.send_async({"op": "query", "sql": "SELECT * FROM gw.gwtest.sap(1)"})
+    assert h.ok("wait sap.call 1 30000") == ""
+    assert h.ok("disconnect-sessions") == "ok"
+    assert h.wait_for(lambda: h.live_quack_sessions() == 0, timeout=10)
+    time.sleep(6)  # past the bind grace (max(2 x sweep interval, 5 s)): the sweeper has seen it gone
+    assert [s["state"] for s in h.sessions()] == ["TERMINATING"], h.sessions()
+    _, r = connect(client, h, keycloak.token("alice"))
+    assert not r["ok"], "the running SAP call still holds alice's only slot"
+    assert "GW-A009" in r["error"], r
+    h.ok("release sap.call")
+    wait(30)
+    assert h.wait_for(lambda: h.sessions() == [], timeout=10), h.sessions()
+    _, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
 
 
 # --- I6: expiry and termination -------------------------------------------------------------------
@@ -440,14 +572,18 @@ def test_long_stream_is_cut_after_exp(host, client, keycloak):
           f"({rows_after // 2048} client batches) read after exp, error={r['error'][:80]!r}")
     # exp has 1 s resolution; one sweep (1 s here); then the client drains what it had fetched ahead.
     assert window_s < 1.0 + 1.0 + 3.0, "cut within one sweep plus the client's fetch-ahead"
-    # GW-A008 while the stream exists; quack's generic error once the session is gone (§6).
-    assert "GW-A008" in r["error"] or "Invalid connection id" in r["error"], r["error"]
+    # §8: quack's own CANCEL ends the running statement ("Interrupted"); quack's generic error once the
+    # session is gone (§6).
+    assert "Interrupted: query was cancelled" in r["error"] or "Invalid connection id" in r["error"], r["error"]
     assert h.wait_for(lambda: h.sessions() == [], timeout=10)
     assert any(a["event"] == "session_terminated" and a["detail"] == "expired" for a in h.audit())
 
 
-def test_stream_sees_a008_while_it_exists_then_the_generic_error(host, client, keycloak):
-    """With the sweeper paused between Interrupt and Disconnect, the in-flight FETCH gets GW-A008."""
+def test_terminated_statement_is_interrupted_then_the_next_gets_a008_then_quack_drops_it(host, client, keycloak):
+    """§8 / I6: the host ends a session with quack's own CANCEL_REQUEST, then DISCONNECT_MESSAGE. The
+    running statement ends with quack's "Interrupted" text. With the teardown paused between the two
+    messages, the next statement is refused by authz with GW-A008 (the registry fails closed first).
+    After DISCONNECT quack no longer lists the session, and the client sees quack's generic error."""
     h = host("--sweep-ms", "600000")
     make_big(h)
     token = keycloak.token("gwadmin")  # raw SQL needs the admin role
@@ -459,12 +595,31 @@ def test_stream_sees_a008_while_it_exists_then_the_generic_error(host, client, k
     assert h.ok("wait sweeper.after_interrupt 1 10000") == ""
     r = wait(60)
     assert not r["ok"] and r["rows"] < BIG_ROWS, r
+    assert "Interrupted: query was cancelled" in r["error"], r["error"]
+    r = c.query("SELECT * FROM quack_query_by_name('gw', 'SELECT 1')")
     assert_gw(r["error"], "GW-A008", "unauthenticated")
+    assert h.live_quack_sessions() == 1, "DISCONNECT is not sent yet"
     h.ok("release sweeper.after_interrupt")
+    assert h.wait_for(lambda: h.live_quack_sessions() == 0, timeout=10)
     r = c.query("SELECT * FROM quack_query_by_name('gw', 'SELECT 1')")
     assert not r["ok"]
     assert "GW-A008" not in r["error"], "after removal the client sees quack's generic error (accepted, §6)"
     assert h.wait_for(lambda: h.sessions() == [], timeout=10)
+    assert any(a["event"] == "session_terminated" and a["detail"] == "revoked" for a in h.audit())
+
+
+def test_idle_terminated_session_disappears_from_quack(host, client, keycloak):
+    """§8 / I6: a session with no statement running is dropped by the same two messages."""
+    h = host()
+    token = keycloak.token("alice")
+    c, _ = connect(client, h, token)
+    whoami(c)
+    assert h.live_quack_sessions() == 1
+    h.ok("revoke " + keycloak.principal(token))
+    assert h.wait_for(lambda: h.live_quack_sessions() == 0, timeout=10)
+    assert h.wait_for(lambda: h.sessions() == [], timeout=10)
+    r = c.query("SELECT * FROM gw.gwtest.whoami()")
+    assert not r["ok"]
 
 
 def test_revoked_principal_cannot_reconnect_with_an_old_token(host, client, keycloak):
@@ -489,15 +644,18 @@ def test_idle_session_is_reaped(host, client, keycloak):
     assert any(a["event"] == "session_terminated" and a["detail"] == "idle" for a in h.audit())
 
 
-def test_lease_dead_session_is_reaped(host, client, keycloak):
-    h = host("--sweep-ms", "500")
+def test_a_client_that_stopped_heartbeating_is_reaped_by_the_idle_timeout(host, client, keycloak):
+    """§8: a loaded quack exposes no lease state (LeaseExpiredLocked is unreachable) and checks a lease
+    only when a message arrives, so a client that went silent is reaped by the registry's idle timeout
+    (no statement through authz for idle_timeout_s), and quack then drops it."""
+    h = host("--idle-timeout-s", "3", "--sweep-ms", "500")
     c, _ = connect(client, h, keycloak.token("alice"), heartbeat=2)
     whoami(c)
     c.pause()  # no more heartbeats from this client
     try:
         assert h.wait_for(lambda: h.sessions() == [], timeout=20)
-        assert h.live_quack_sessions() == 0
-        assert any(a["event"] == "session_terminated" and a["detail"] == "lease_dead" for a in h.audit())
+        assert h.wait_for(lambda: h.live_quack_sessions() == 0, timeout=10)
+        assert any(a["event"] == "session_terminated" and a["detail"] == "idle" for a in h.audit())
     finally:
         c.resume()
 
@@ -523,7 +681,9 @@ def test_sweep_during_authn_after_bind_leaves_no_unbound_live_session(host, clie
     c = client()
     wait = c.send_async({"op": "attach", "uri": h.uri, "token": keycloak.token("alice"), "alias": "gw"})
     assert h.ok("wait authn.after_bind 1 30000") == ""
-    time.sleep(1.0)  # the BOUND entry is not live in quack yet; once older than an interval it is reaped
+    # the BOUND entry is not live in quack yet; once older than the bind grace (max(2 x interval, 5 s),
+    # crew F4) it is reaped
+    time.sleep(5.6)
     h.ok("release authn.after_bind")
     r = wait()
     # quack then inserts a session with no registry entry: any statement gets A012, and the next sweep
@@ -535,8 +695,28 @@ def test_sweep_during_authn_after_bind_leaves_no_unbound_live_session(host, clie
     assert h.sessions() == []
 
 
-def test_a012_statement_on_unbound_session(host, client, keycloak):
-    """A statement on a session the registry does not know is refused (orphan path, I3)."""
+def test_a_session_whose_authn_was_slow_is_not_reaped_before_quack_lists_it(host, client, keycloak):
+    """Crew F4: authn binds before quack inserts the session. A slow audit sink or a busy scheduler can
+    hold authn past one sweep interval; the session must survive that and work."""
+    h = host()  # default sweep interval, 1 s
+    h.ok("arm authn.after_bind 0")
+    c = client()
+    wait = c.send_async({"op": "attach", "uri": h.uri, "token": keycloak.token("alice"), "alias": "gw"})
+    assert h.ok("wait authn.after_bind 1 30000") == ""
+    time.sleep(2.5)  # past two sweep intervals, so a tick surely sees the entry older than one
+    h.ok("release authn.after_bind")
+    r = wait()
+    assert r["ok"], r
+    assert whoami(c).endswith("#" + claims(keycloak.token("alice"))["sub"])
+    time.sleep(1.5)  # more sweeps: still one live, BOUND session
+    assert [s["state"] for s in h.sessions()] == ["BOUND"]
+    assert h.live_quack_sessions() == 1
+    assert whoami(c)
+
+
+def test_statement_on_a_session_revoked_during_authn_gets_a008(host, client, keycloak):
+    """A session revoked between bind and quack's insert is TERMINATING: its statements are refused with
+    GW-A008 (§8: a terminating session answers "the session ended", no longer GW-A012)."""
     h = host("--sweep-ms", "600000")
     h.ok("arm authn.after_bind 0")
     c = client()
@@ -547,7 +727,9 @@ def test_a012_statement_on_unbound_session(host, client, keycloak):
     r = wait()
     if r["ok"]:
         q = c.query("SELECT * FROM quack_query_by_name('gw', 'SELECT 1')")
-        assert_gw(q["error"], "GW-A012", "unauthenticated")
+        assert_gw(q["error"], "GW-A008", "unauthenticated")
+    else:
+        assert_gw(r["error"], "GW-A008", "unauthenticated")
 
 
 # --- I8: connection ids are bearer credentials -----------------------------------------------------
@@ -606,8 +788,16 @@ def test_forged_tokens_never_take_a_slot_and_a_jwks_fetch_blocks_nobody_for_long
     assert max(waits) < 6, waits
     assert h.sessions() == []
     h.ok("release jwks.fetch")
-    assert_gw(stuck()["error"], "GW-A002", "unauthenticated")  # the stuck fetch ends; the forgery fails
-    c, r = connect(client, h, keycloak.token("alice"))
+    # F10: one deadline per connect: the stuck connect's jwks_wait_ms ran out while its fetch was held,
+    # so its HTTP call is not even made (was: the fetch ran late and the forgery failed with GW-A002)
+    assert_gw(stuck()["error"], "GW-A015", "unavailable")
+    deadline = time.time() + 10
+    while True:  # the JWKS fetch budget (one per 2 s) may refuse the very next fetch
+        c, r = connect(client, h, keycloak.token("alice"))
+        if r["ok"] or time.time() > deadline:
+            break
+        assert_gw(r["error"], "GW-A015", "unavailable")
+        time.sleep(0.5)
     assert r["ok"], r
     assert [s["state"] for s in h.sessions()] == ["BOUND"]
 
@@ -632,7 +822,11 @@ def test_token_lifetime_is_capped(host, client, keycloak):
     """F3: exp - iat <= max_token_lifetime_s, so a revocation is remembered as long as a token lives."""
     h = host("--max-token-lifetime-s", "60")
     _, r = connect(client, h, keycloak.token("alice"))  # Keycloak's default: 300 s
-    assert_gw(r["error"], "GW-A002", "unauthenticated")
+    # review F9: not "an identity provider this gateway does not trust"
+    assert_gw(r["error"], "GW-A002", "unauthenticated",
+              what="the token lives longer than this gateway accepts",
+              fix="Ask the identity provider's admin to issue access tokens that live at most "
+                  "`identity.max_token_lifetime_s`.")
     _, r = connect(client, h, keycloak.token("alice", client="erpl-gateway-short"))  # 12 s
     assert r["ok"], r
 
@@ -643,7 +837,8 @@ def test_tokens_issued_before_the_gateway_started_are_refused(host, client, keyc
     time.sleep(1.1)
     h = host()
     _, r = connect(client, h, token)
-    assert_gw(r["error"], "GW-A003", "unauthenticated")
+    # past the restart window (skew 0 here): an old token needs a fresh sign-in
+    assert_gw(r["error"], "GW-A003", "unauthenticated", what="the token was issued before the gateway started")
     assert any(a["detail"] == "token issued before the gateway started" for a in h.audit()), h.audit()
     _, r = connect(client, h, keycloak.token("alice"))
     assert r["ok"], r
@@ -651,10 +846,12 @@ def test_tokens_issued_before_the_gateway_started_are_refused(host, client, keyc
 
 def test_a_full_revocation_list_refuses_authentication(host, client, keycloak):
     h = host("--max-revocations", "1")
-    h.ok("revoke someone#1")
-    h.ok("revoke someone#2")  # an admin's revoke is never refused
+    h.ok(f"revoke {keycloak.issuer}#someone-1")
+    h.ok(f"revoke {keycloak.issuer}#someone-2")  # an admin's revoke is never refused
     _, r = connect(client, h, keycloak.token("alice"))
-    assert_gw(r["error"], "GW-A009", "unavailable")
+    assert_gw(r["error"], "GW-A009", "unavailable", what="the gateway's revocation list is full",
+              fix="Try again later, or ask the gateway admin to check the revocations "
+                  "(`identity.max_revocations`).")
     assert any(a["detail"] == "revocation list full" for a in h.audit()), h.audit()
 
 
@@ -666,7 +863,7 @@ def test_forced_server_removal_waits_for_the_tick_and_is_noticed(host, client, k
     assert r["ok"], r
     h.ok("arm tick.after_list 0")
     # `sweep` would block the command loop; a revoke wakes the background sweeper instead.
-    h.ok("revoke nobody#0")
+    h.ok(f"revoke {keycloak.issuer}#nobody")
     assert h.ok("wait tick.after_list 1 30000") == ""
     h.ok("force-stop-async")
     time.sleep(0.5)
@@ -692,8 +889,39 @@ def test_revoke_racing_an_authorized_prepare_makes_no_sap_call(host, client, key
     h.ok("release authz.before_return")
     r = wait()
     assert not r["ok"], r
-    assert "GW-A008" in r["error"] or "Invalid connection id" in r["error"], r
+    assert "GW-A008" in r["error"] or "Interrupted" in r["error"] or "Invalid connection id" in r["error"], r
     assert h.ok("sapcalls") == "0"
+
+
+@pytest.mark.parametrize("point", ["authz.before_return", "authz.after_recheck"])
+@pytest.mark.parametrize("sql", [
+    "SELECT 42 AS answer",
+    "INSERT INTO race_target VALUES (1)",
+    "UPDATE race_target SET v = v + 1",
+])
+def test_revoke_racing_authorized_admin_sql_runs_nothing(host, client, keycloak, sql, point):
+    """Review F3 / I6: plain admin SQL calls no guarded function, so nothing at execution time saw the
+    revoke. Authz must re-check the session after its call-outs (revoke at authz.before_return), and the
+    bound-plan guard must refuse a plan on a session that is no longer BOUND (revoke after that
+    re-check, at authz.after_recheck). The termination messages are held back, so quack's CANCEL
+    cannot stop the statement first."""
+    h = host("--sweep-ms", "600000")
+    h.query("CREATE TABLE race_target AS SELECT 0 AS v")
+    token = keycloak.token("gwadmin")
+    c, r = connect(client, h, token)
+    assert r["ok"], r
+    h.ok("arm cleanup.before_destroy 0")
+    h.ok(f"arm {point} 0")
+    wait = c.send_async({"op": "query", "sql": "SELECT * FROM quack_query_by_name('gw', %s)"
+                         % ("'" + sql.replace("'", "''") + "'")})
+    assert h.ok(f"wait {point} 1 30000") == ""
+    h.ok("revoke " + keycloak.principal(token))
+    h.ok(f"release {point}")
+    r = wait()
+    h.ok("release cleanup.before_destroy")
+    assert not r["ok"], f"{sql} ran on a revoked session: {r}"
+    assert_gw(r["error"], "GW-A008", "unauthenticated")
+    assert h.query("SELECT count(*), sum(v) FROM race_target") == [["1", "0"]], "no mutation"
 
 
 def test_authn_refuses_to_run_with_profiling_on(host, client, keycloak, tmp_path):
@@ -715,14 +943,16 @@ def test_authn_refuses_to_run_with_profiling_on(host, client, keycloak, tmp_path
 
 
 def test_a_server_replaced_at_the_same_uri_is_noticed(host, client, keycloak):
-    """F3: the sweeper identifies its quack server by instance (a sentinel connection only that instance
-    has), not by URI, so a stop and re-create at the same URI never reuses the freed pointer."""
+    """F3 (§8): the sweeper identifies its quack server by instance, not by URI: a sentinel connection
+    the host opened through quack's protocol with a one-time secret, which only that server instance
+    lists. A stop and re-create at the same URI (quack's own SQL) is noticed and stopped."""
     h = host("--sweep-ms", "600000")
     _, r = connect(client, h, keycloak.token("alice"))
     assert r["ok"], r
     h.ok("replace-server")
     h.ok("sweep")
     assert h.ok("serving") == "false"
+    assert h.query("SELECT count(*) FROM quack_server_list()") == [["0"]], "the impostor is stopped too"
     assert any(a["event"] == "serving_stopped" and a["error_id"] == "GW-A020"
                and a["detail"] == "the quack server was replaced" for a in h.audit()), h.audit()
 
@@ -732,7 +962,7 @@ def test_clock_skew_widens_the_start_floor(host, client, keycloak):
     until its iat is past start + skew."""
     h = host("--clock-skew-s", "4")
     _, r = connect(client, h, keycloak.token("alice"))
-    assert_gw(r["error"], "GW-A003", "unauthenticated")
+    assert "GW-A016 unavailable: the gateway restarted recently" in r["error"], r
     assert any(a["detail"] == "token issued before the gateway started" for a in h.audit()), h.audit()
     time.sleep(5.2)
     _, r = connect(client, h, keycloak.token("alice"))
@@ -750,18 +980,382 @@ def test_authz_with_an_unknown_id_is_audited(host, keycloak):
     assert len(denied[0]["session_hmac"]) == 64
 
 
-def test_connection_teardown_never_holds_the_tick_lock(host, client, keycloak):
-    """F8: a session's teardown (~QuackConnection joins its producer, possibly mid SAP call) runs outside
-    tick_mu, even when the cleanup queue is full, so StopQuackServer is never stalled behind it."""
-    h = host("--max-sessions", "1", "--idle-timeout-s", "1", "--sweep-ms", "300")
+def test_session_teardown_never_holds_the_tick_lock(host, client, keycloak):
+    """F8 (§8): the termination messages (quack's CANCEL joins the statement's producer, possibly mid SAP
+    call) are sent outside tick_mu: by the cleanup worker, or inline by the sweeper once the worker's
+    queue is full. StopQuackServer is never stalled behind them."""
+    h = host("--max-sessions", "4", "--teardown-queue", "1", "--idle-timeout-s", "1", "--sweep-ms", "300")
     h.ok("arm cleanup.before_destroy 0")
     h.ok("arm teardown.inline 0")
-    for _ in range(3):  # 1: parked in the cleaner, 2: queued (the queue holds max_sessions), 3: inline
+    for n in range(1, 4):  # 1: parked in the worker, 2: queued (the queue holds 1), 3: inline
         _, r = connect(client, h, keycloak.token("alice"))
         assert r["ok"], r
-        assert h.wait_for(lambda: h.sessions() == [], timeout=15)
+        assert h.wait_for(lambda: [s["state"] for s in h.sessions()] == ["TERMINATING"] * n, timeout=15), h.sessions()
     assert h.ok("wait cleanup.before_destroy 1 30000") == ""
     assert h.ok("wait teardown.inline 1 30000") == ""
     assert h.cmd("force-stop", timeout=10) == "OK stopped"
     h.ok("release teardown.inline")
     h.ok("release cleanup.before_destroy")
+
+
+def test_the_sentinel_is_no_client_session(host, client, keycloak):
+    """F3 (§8): quack lists the sentinel, the registry does not, and it never counts as a session."""
+    h = host()
+    assert h.sessions() == []
+    assert h.live_quack_sessions() == 0
+    assert int(h.query("SELECT count(*) FROM quack_active_connections()")[0][0]) == 1
+    c, _ = connect(client, h, keycloak.token("alice"))
+    assert h.live_quack_sessions() == 1
+    assert len(h.sessions()) == 1
+
+
+# --- concurrency crew F10: one JWKS deadline, verification outside the issuer lock -------------------
+
+
+class Blackhole:
+    """A JWKS endpoint that accepts connections and never answers."""
+
+    def __init__(self):
+        import socket
+
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.conns = []
+        self.closed = False
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while not self.closed:
+            try:
+                conn, _ = self.sock.accept()
+                self.conns.append(conn)
+            except OSError:
+                return
+
+    def close(self):
+        self.closed = True
+        for c in self.conns:
+            c.close()
+        self.sock.close()
+
+
+def test_a_stuck_jwks_endpoint_costs_a_connect_at_most_jwks_wait_ms(host, client, keycloak):
+    """F10: one deadline for the whole connect: the JWKS HTTP call is bounded by jwks_wait_ms too, not
+    only the wait for someone else's fetch."""
+    hole = Blackhole()
+    try:
+        issuer = f"{claims(keycloak.token('alice'))['iss']}|{AUDIENCE}|http://127.0.0.1:{hole.port}/jwks"
+        h = host("--issuer", issuer, "--jwks-wait-ms", "2000", issuer=False)
+        t0 = time.time()
+        r = client().attach(h.uri, keycloak.token("alice"))
+        took = time.time() - t0
+        assert_gw(r["error"], "GW-A015", "unavailable")
+        assert took < 4.5, took
+        assert h.sessions() == []
+    finally:
+        hole.close()
+
+
+def test_signature_verification_runs_outside_the_issuer_lock(host, client, keycloak):
+    """F10: with the issuer's keys cached, two connects verify their signatures at the same time."""
+    h = host()
+    c, r = connect(client, h, keycloak.token("alice"))  # warms the JWKS cache
+    assert r["ok"], r
+    # The point releases itself only once two connects are inside verification together: with the
+    # issuer lock held across verification, the second never gets there and neither connect returns.
+    h.ok("arm jwks.verify 2")
+    a, b = client(), client()
+    wa = a.send_async({"op": "attach", "uri": h.uri, "token": keycloak.token("alice"), "alias": "gw"})
+    wb = b.send_async({"op": "attach", "uri": h.uri, "token": keycloak.token("bob"), "alias": "gw"})
+    try:
+        ra, rb = wa(timeout=15), wb(timeout=15)
+    except TimeoutError:
+        ra = rb = None
+    h.ok("release jwks.verify")  # never leave a connect parked, whatever happened
+    assert ra is not None, "the second connect could not verify while the first was verifying"
+    assert ra["ok"] and rb["ok"], (ra, rb)
+
+
+# --- second-opinion review F5/F6: JWKS key rotation and a slow JWKS endpoint ------------------------
+
+
+def test_same_kid_key_rotation_refreshes_the_jwks(host, client, keycloak):
+    """Review F5: an identity provider that rotates the key material under the same kid. Once the
+    refresh throttle (30 s per kid) allows it, a token signed with the new key must refresh the JWKS
+    and be accepted; forged signatures must not refresh it again within the throttle."""
+    from jwks_stub import JwksStub
+
+    stub = JwksStub()
+    try:
+        h = host("--issuer", stub.issuer_arg(), issuer=False)
+        _, r = connect(client, h, stub.token("alice"))
+        assert r["ok"], r
+        assert stub.fetches == 1
+        old_key = stub.key
+        stub.rotate()
+        time.sleep(31)  # past the per-kid refresh throttle
+        _, r = connect(client, h, stub.token("alice"))
+        assert r["ok"], f"a same-kid rotation must refresh the cached keys: {r}"
+        assert stub.fetches == 2
+        for _ in range(3):  # tokens with a stale (or forged) signature: refused, no fetch storm
+            _, r = connect(client, h, stub.token("mallory", sign_with=old_key))
+            assert_gw(r["error"], "GW-A002", "unauthenticated")
+        assert stub.fetches == 2
+    finally:
+        stub.close()
+
+
+def test_a_trickling_jwks_endpoint_costs_a_connect_at_most_jwks_wait_ms(host, client, keycloak):
+    """Review F6: jwks_wait_ms is a total deadline. An endpoint that sends one byte at a time, each
+    within any per-read timeout, must not keep the fetch (and the issuer's single flight) open."""
+    from jwks_stub import JwksStub
+
+    stub = JwksStub()
+    stub.trickle = True
+    try:
+        h = host("--issuer", stub.issuer_arg(), "--jwks-wait-ms", "2000", issuer=False)
+        t0 = time.time()
+        r = client().attach(h.uri, stub.token("alice"))
+        took = time.time() - t0
+        assert_gw(r["error"], "GW-A015", "unavailable")
+        assert took < 4.5, took
+        # the single flight is free again: the next connect does not wait for the first fetch
+        stub.trickle = False
+        time.sleep(2.1)  # the global fetch budget (one per 2 s)
+        _, r = connect(client, h, stub.token("alice"))
+        assert r["ok"], r
+        assert h.sessions() and [s["state"] for s in h.sessions()] == ["BOUND"]
+    finally:
+        stub.close()
+
+
+# --- second-opinion review F7 / owner decision 2026-12-11: the restart window ----------------------
+
+
+def test_the_restart_window_at_the_default_skew_says_when_to_retry(host, client, keycloak):
+    """F7: with the default clock_skew_s (5 s), a token issued just after the start counts as issued
+    before it. The client is told the gateway restarted and when a fresh sign-in will work (GW-A016),
+    not that its sign-in expired, and the announced time is right."""
+    h = host("--clock-skew-s", "-1")  # the library default
+    _, r = connect(client, h, keycloak.token("alice"))
+    err = r["error"]
+    prefix = "GW-A016 unavailable: the gateway restarted recently - Try again in "
+    assert prefix in err, err
+    seconds = int(err.split(prefix, 1)[1].split(" ", 1)[0])
+    assert 1 <= seconds <= 6, err
+    assert f"Try again in {seconds} seconds with a fresh sign-in: run `erpl-gateway login <gateway>` and " \
+           "ATTACH again." in err, err
+    assert any(a["event"] == "authn_denied" and a["error_id"] == "GW-A016" for a in h.audit()), h.audit()
+    time.sleep(seconds)
+    _, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+
+
+# --- second-opinion review F9: revocations of principals no issuer could have ----------------------
+
+
+def test_revoking_a_principal_of_no_configured_issuer_is_refused(host, keycloak):
+    """F9: a typo must not take a revocation slot (enough of them lock out every sign-in)."""
+    h = host("--max-revocations", "1")
+    for bad in ["alice", "https://typo.example/realms/x#alice", f"{keycloak.issuer}#", "#alice"]:
+        reply = h.cmd("revoke " + bad)
+        assert reply.startswith("ERR ") and "is not a principal of a configured issuer" in reply, (bad, reply)
+    assert h.ok(f"revoke {keycloak.issuer}#nobody") == "0"
+    assert not any(a["event"] == "identity_revoked" and a["principal"] in ("alice", "#alice") for a in h.audit())
+
+
+# --- second-opinion review F4 / owner decision 2026-12-11: termination that cannot be delivered -----
+
+
+class PoolFlood:
+    """Keeps quack's HTTP workers busy with half-sent requests (each holds a worker until quack's read
+    timeout), reopening every one quack drops, so the host's own termination messages find no worker."""
+
+    def __init__(self, port, sockets):
+        import socket
+
+        self.port, self.n, self.socket = port, sockets, socket
+        self.stop = False
+        self.conns = []
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _open(self):
+        s = self.socket.create_connection(("localhost", self.port), timeout=5)
+        s.sendall(b"POST /quack HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n")
+        s.setblocking(False)
+        return s
+
+    def _run(self):
+        while not self.stop:
+            alive = []
+            for s in self.conns:
+                try:
+                    if s.recv(1) == b"":
+                        s.close()
+                        continue
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    s.close()
+                    continue
+                alive.append(s)
+            self.conns = alive
+            while len(self.conns) < self.n and not self.stop:
+                try:
+                    self.conns.append(self._open())
+                except OSError:
+                    break
+            time.sleep(0.05)
+        for s in self.conns:
+            s.close()
+
+    def close(self):
+        self.stop = True
+        self.thread.join(10)
+
+
+def test_undeliverable_termination_alerts_and_keeps_retrying(host, client, keycloak):
+    """F4 (owner decision 2026-12-11: never stop serving for this). With quack's worker pool saturated,
+    the host cannot deliver CANCEL/DISCONNECT for a revoked session. The session stays TERMINATING
+    (authz refuses it, I6 fail closed), the host keeps retrying on every tick, and raises an alert: a
+    termination_undelivered audit event per failed attempt, escalating from warning to critical, and a
+    counter. Once workers are free again the session is terminated."""
+    h = host("--max-sessions", "1", "--sweep-ms", "300", "--self-message-timeout-s", "1")
+    token = keycloak.token("alice")
+    c, r = connect(client, h, token)
+    assert r["ok"], r
+    port = int(h.uri.rsplit(":", 1)[1])
+    flood = PoolFlood(port, 80)  # quack's pool is 2 x max_sessions + 32 = 34 workers
+    try:
+        time.sleep(1)
+        h.ok("revoke " + keycloak.principal(token))
+
+        def undelivered():
+            return [a for a in h.audit() if a["event"] == "termination_undelivered"]
+
+        assert h.wait_for(lambda: any(a.get("severity") == "critical" for a in undelivered()), timeout=60), \
+            undelivered()
+        events = undelivered()
+        assert events[0]["severity"] == "warning", events
+        assert all(a["error_id"] == "GW-A008" and a["principal"] for a in events), events
+        assert "attempt 1;" in events[0]["detail"], events
+        metrics = json.loads(h.ok("metrics"))
+        assert metrics["termination_undelivered_total"] >= 3, metrics
+        assert metrics["sessions_undelivered"] == 1, metrics
+        assert h.ok("serving") == "true", "the owner decided: keep serving, alert instead"
+        assert [s["state"] for s in h.sessions()] == ["TERMINATING"]
+        n = len(events)
+        assert h.wait_for(lambda: len(undelivered()) > n, timeout=30), "retries continue on every tick"
+    finally:
+        flood.close()
+    assert h.wait_for(lambda: h.sessions() == [], timeout=60), h.sessions()
+    assert h.wait_for(lambda: h.live_quack_sessions() == 0, timeout=30)
+    assert json.loads(h.ok("metrics"))["sessions_undelivered"] == 0
+    assert any(a["event"] == "session_terminated" and a["detail"] == "revoked" for a in h.audit())
+
+
+# --- JWKS prefetch (QuackOauthHost::PrefetchJwks) and the https requirement --------------------------
+
+
+def prefetch(h, ms=5000):
+    return json.loads(h.ok(f"prefetch {ms}"))
+
+
+def test_prefetch_caches_keycloaks_keys(host, client, keycloak):
+    """The gateway fetches every issuer's JWKS before announcing itself (G3)."""
+    h = host()
+    [r] = prefetch(h)
+    assert r == {"issuer": keycloak.issuer, "jwks_uri": keycloak.jwks_uri, "ok": True, "kids": r["kids"], "error": ""}, r
+    assert r["kids"] >= 2, r  # the realm's RS256 and ES256 signing keys; its encryption key is not cached
+    c, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+
+
+def test_after_a_prefetch_connects_need_no_fetch(host, client, keycloak):
+    from jwks_stub import JwksStub
+
+    stub = JwksStub()
+    try:
+        h = host("--issuer", stub.issuer_arg(), issuer=False)
+        [r] = prefetch(h)
+        assert r["ok"] and r["kids"] == 1 and r["error"] == "", r
+        assert stub.fetches == 1
+        for user in ["alice", "bob"]:
+            _, a = connect(client, h, stub.token(user))
+            assert a["ok"], a
+        assert stub.fetches == 1, "the connects used the prefetched key"
+    finally:
+        stub.close()
+
+
+def test_prefetch_reports_each_issuer_on_its_own(host, keycloak):
+    """One broken issuer does not hide the result of another; results come in configuration order."""
+    from jwks_stub import JwksStub
+
+    stub = JwksStub()
+    stub.status = 500
+    try:
+        h = host("--issuer", keycloak.issuer_arg(), "--issuer", stub.issuer_arg(), issuer=False)
+        kc, broken = prefetch(h)
+        assert kc["issuer"] == keycloak.issuer and kc["ok"], kc
+        assert broken["issuer"] == stub.issuer and not broken["ok"], broken
+        assert broken["error"] == f"the JWKS endpoint {stub.jwks_uri} answered HTTP 500", broken
+    finally:
+        stub.close()
+
+
+@pytest.mark.parametrize("body,error", [
+    (b"<html>maintenance</html>", "is not a JWKS document"),
+    (b'{"keys": []}', "is not a JWKS document"),
+    (b'{"keys": [{"kid": "k", "kty": "RSA", "use": "sig", "alg": "RS256", "n": "xx", "e": "AQAB"}]}',
+     "holds no usable signing key"),
+])
+def test_prefetch_refuses_a_broken_jwks_document(host, body, error):
+    from jwks_stub import JwksStub
+
+    stub = JwksStub()
+    stub.body = body
+    try:
+        h = host("--issuer", stub.issuer_arg(), issuer=False)
+        [r] = prefetch(h)
+        assert not r["ok"] and r["kids"] == 0, r
+        assert r["error"].startswith(f"the JWKS document from {stub.jwks_uri} ") and error in r["error"], r
+    finally:
+        stub.close()
+
+
+def test_prefetch_of_an_unreachable_jwks_endpoint_fails_within_the_timeout(host, keycloak):
+    hole = Blackhole()
+    try:
+        uri = f"http://127.0.0.1:{hole.port}/jwks"
+        h = host("--issuer", f"https://unreachable.invalid|{AUDIENCE}|{uri}", issuer=False)
+        t0 = time.time()
+        [r] = prefetch(h, 1500)
+        took = time.time() - t0
+        assert not r["ok"], r
+        assert r["error"] == f"the JWKS endpoint {uri} did not answer within 1500 ms", r
+        assert took < 3.5, took
+    finally:
+        hole.close()
+    # a port nobody listens on
+    h = host("--issuer", f"https://closed.invalid|{AUDIENCE}|http://127.0.0.1:9/jwks", issuer=False)
+    [r] = prefetch(h, 1500)
+    assert not r["ok"] and r["error"].startswith("the JWKS endpoint http://127.0.0.1:9/jwks could not be reached"), r
+
+
+@pytest.mark.parametrize("jwks_uri", ["http://idp.example.com/realms/x/certs", "ftp://localhost/jwks"])
+def test_start_refuses_a_jwks_uri_that_is_not_https(host, jwks_uri):
+    """Defence in depth (G3 checks too): JWKS over plain http only to a loopback host."""
+    h = host("--issuer", f"https://idp.example.com|{AUDIENCE}|{jwks_uri}", issuer=False, expect_start=False)
+    assert h.start_line.startswith("FAILED "), h.start_line
+    text = json.loads(h.start_line[len("FAILED "):])
+    assert f"jwks_uri {jwks_uri} must be https" in text, text
+
+
+def test_plain_http_jwks_is_allowed_when_the_host_opts_out(host):
+    h = host("--issuer", f"https://idp.example.com|{AUDIENCE}|http://idp.example.com/certs", "--jwks-allow-plain-http",
+             issuer=False)
+    assert h.start_line.startswith("LISTEN "), h.start_line

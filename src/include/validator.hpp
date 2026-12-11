@@ -184,4 +184,10 @@ VerifyResult ValidateTokenViaTokeninfo(std::string_view token, const VerifyOptio
 VerifyResult ValidateTokenViaIntrospection(std::string_view token, const VerifyOptions &opts, IntrospectContext &ctx,
                                            Principal *out_principal = nullptr);
 
+// JWKS prefetch (server-callback mode): stores every usable signing key of a fetched JWKS document in
+// `cache`, per kid, as a fetch for `jwks_uri` at `now_s` would. Returns the number of kids stored; 0
+// with `error` set (never a key) when the body is no JWKS document or holds no usable signing key.
+std::size_t IngestJwksDocument(JwksCache &cache, std::string_view body, std::int64_t now_s,
+                               const std::string &jwks_uri, std::string &error);
+
 } // namespace quack_oauth

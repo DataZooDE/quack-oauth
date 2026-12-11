@@ -28,6 +28,8 @@ const char *TerminateReasonName(TerminateReason r) {
 		return "idle";
 	case TerminateReason::Orphan:
 		return "orphan";
+	case TerminateReason::Gone:
+		return "gone";
 	}
 	return "unknown";
 }
@@ -182,6 +184,8 @@ int64_t SessionRegistry::RevokedAt(const std::string &principal) const {
 SweepPlan SessionRegistry::Plan(const SweepInput &in) {
 	std::lock_guard<std::mutex> guard(mu_);
 	SweepPlan plan;
+	const int64_t bind_grace_ms =
+	    in.bind_grace_ms > 0 ? in.bind_grace_ms : std::max<int64_t>(2 * in.interval_ms, 5000);
 	for (auto it = entries_.begin(); it != entries_.end();) {
 		auto &id = it->first;
 		auto &entry = it->second;
@@ -189,10 +193,16 @@ SweepPlan SessionRegistry::Plan(const SweepInput &in) {
 		if (entry.state == SessionState::Bound) {
 			if (!live) {
 				// authn binds before quack inserts the session, so a fresh BOUND entry may not be live yet
-				if (in.now_ms - entry.bound_ms > in.interval_ms) {
-					plan.reaped.emplace_back(id, entry);
-					it = entries_.erase(it);
-					continue;
+				if (in.now_ms - entry.bound_ms > bind_grace_ms) {
+					if (entry.in_flight == 0) {
+						plan.reaped.emplace_back(id, entry);
+						it = entries_.erase(it);
+						continue;
+					}
+					// review F2: a guarded SAP call still runs on it, so the slot stays taken (I6/I7)
+					// until EraseIfDrained finds it drained.
+					entry.state = SessionState::Terminating;
+					entry.reason = TerminateReason::Gone;
 				}
 			} else if (in.now_s >= entry.exp_s) {
 				entry.state = SessionState::Terminating;
@@ -232,6 +242,18 @@ bool SessionRegistry::EraseIfDrained(const std::string &id) {
 		return false;
 	}
 	entries_.erase(it);
+	return true;
+}
+
+bool SessionRegistry::Lookup(const std::string &id, SessionEntry *out) const {
+	std::lock_guard<std::mutex> guard(mu_);
+	auto it = entries_.find(id);
+	if (it == entries_.end()) {
+		return false;
+	}
+	if (out) {
+		*out = it->second;
+	}
 	return true;
 }
 

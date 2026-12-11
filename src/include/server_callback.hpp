@@ -54,6 +54,18 @@ struct QuackOauthAuditRecord {
 	string session_hmac;
 	string key_id;
 	string detail; // short, never a secret
+	// "" (informational), "warning" or "critical": how urgently an operator should look (review F4:
+	// a termination that cannot be delivered escalates to critical).
+	string severity;
+};
+
+// One issuer's result of QuackOauthHost::PrefetchJwks.
+struct QuackOauthJwksPrefetchResult {
+	string issuer;
+	string jwks_uri;
+	bool ok = false;
+	idx_t kids = 0; // kids whose usable signing keys are now cached
+	string error;   // why not (no secret, no key material); empty when ok
 };
 
 // Who is asking, as the registry bound it at authn (I5: from the server side only).
@@ -68,7 +80,9 @@ struct QuackOauthPrincipal {
 // G4's answer for one `<pack>.<tool>` (§3). NotATool: not a registered tool (GW-A006).
 enum class QuackOauthToolDecision { NotATool, Allowed, Denied };
 
-// The gateway's policy (G4), asked on every statement; nothing is cached here (I6).
+// The gateway's policy (G4), asked on every statement; nothing is cached here (I6). Call-outs on quack's
+// request threads (see QuackOauthHookReentry): a function that throws denies the statement with
+// GW-A005, one that calls back into the host too. A blocking store read holds one HTTP worker.
 struct QuackOauthPolicy {
 	// Unset: nothing is a tool.
 	std::function<QuackOauthToolDecision(const QuackOauthPrincipal &, const string &pack, const string &tool)> tool;
@@ -84,8 +98,10 @@ struct QuackOauthServerConfig {
 	idx_t max_sessions = 256;
 	idx_t max_sessions_per_principal = 8;
 	int64_t idle_timeout_s = 3600;
-	// nbf skew, capped at 60 s (I2). exp is enforced without skew.
-	int64_t clock_skew_s = 60;
+	// nbf/iat skew, capped at 60 s (I2). exp is enforced without skew. Every "issued before" check widens
+	// by it, so for clock_skew_s after Start fresh tokens are refused too (GW-A016, "try again in N
+	// seconds"): owner decision 2026-12-11 lowered the default from 60 s to 5 s.
+	int64_t clock_skew_s = 5;
 	int64_t sweep_interval_ms = 1000;
 	// Longest token lifetime accepted (exp - iat), and how long a revocation is remembered: a token
 	// issued before a revocation has expired once this horizon has passed (I2, I6).
@@ -93,16 +109,23 @@ struct QuackOauthServerConfig {
 	// Revocations remembered at most; past it, authentication is refused (GW-A009) until old ones age
 	// out. A revoke itself is never refused and never evicts.
 	idx_t max_revocations = 4096;
-	// Tokens issued before this Unix second are refused (GW-A003): revocations live in memory only, so
-	// by default a restart forces a fresh sign-in. -1 = the time ConfigureQuackOauthServer runs; 0 = no
+	// Tokens issued before this Unix second (plus clock_skew_s) are refused: GW-A016 while that point is
+	// still ahead, GW-A003 after it. Revocations live in memory only, so
+	// by default a restart forces a fresh sign-in. -1 = the time QuackOauthHost::Start runs; 0 = no
 	// limit (only for a host that persists revocations and re-applies them before serving).
 	int64_t min_iat_s = -1;
 	// A connect whose token needs a JWKS fetch while one is already running for the same issuer waits
 	// at most this long for it, then gets GW-A015.
 	int64_t jwks_wait_ms = 5000;
+	// Every issuer's jwks_uri must be https://, or http:// to a loopback host (127.0.0.0/8, ::1,
+	// localhost); Start refuses any other. Off only for a deployment that terminates TLS elsewhere.
+	bool jwks_require_https = true;
 	// Host-owned key for the audit HMAC of connection ids. Empty: a random per-process key.
 	string audit_key;
 	string audit_key_id = "k0";
+	// Called synchronously on quack's request threads, the sweeper and the cleanup worker, never with a
+	// host lock held. A call-out: it must not call back into the host (refused, see
+	// QuackOauthHookReentry) and should not block for long, since a request or a sweep waits for it.
 	std::function<void(const QuackOauthAuditRecord &)> audit_sink;
 	// The command the fix texts point at.
 	string login_command = "erpl-gateway login <gateway>";
@@ -113,37 +136,18 @@ struct QuackOauthServerConfig {
 // weak reference, so dropping it makes both callbacks fail closed.
 class QuackOauthServerState;
 
-// Install server-callback mode for `db`. `server_token` is the token the host hands to
-// CreateServer; it is kept only in memory and scrubbed on destruction. Replaces any earlier state.
-shared_ptr<QuackOauthServerState> ConfigureQuackOauthServer(DatabaseInstance &db, QuackOauthServerConfig config,
-                                                            const string &server_token);
-// Null when the mode is not configured (or the host dropped it).
-shared_ptr<QuackOauthServerState> GetQuackOauthServer(DatabaseInstance &db);
-
-quack_oauth::SessionRegistry &QuackOauthRegistry(QuackOauthServerState &state);
-const QuackOauthServerConfig &QuackOauthConfig(QuackOauthServerState &state);
-// Writes an audit record (fills ts, key id and the session HMAC from `connection_id` if given).
-void QuackOauthAudit(QuackOauthServerState &state, QuackOauthAuditRecord record, const string &connection_id);
-string QuackOauthSessionHmac(QuackOauthServerState &state, const string &connection_id);
-// The sweeper's wake-up: authz/revoke ask for an early tick.
-void QuackOauthSetWakeup(QuackOauthServerState &state, std::function<void()> wakeup);
-void QuackOauthRequestSweep(QuackOauthServerState &state);
-
-// I4 positive marker: only host C++ inserts it, on the gateway's own connections.
+// I4 positive marker: only host C++ inserts it, on the gateway's own connections. Mark only
+// connections the host owns that never run client SQL or SQL built from client input: on a marked
+// connection the I4 guards (parser walk, bound-plan guard, host-only functions) do not apply.
 void MarkGatewayHostContext(ClientContext &context);
-bool IsGatewayHostContext(ClientContext &context);
-// True for a ClientContext quack created for a client session (it carries QuackSessionState).
-bool HasQuackSession(ClientContext &context);
-
-// Monotonic and wall clocks, in one place so the test host can pin them.
-int64_t QuackOauthNowMs();
-int64_t QuackOauthNowS();
 
 void RegisterQuackOauthServerCallbacks(ExtensionLoader &loader);
 
 // B7: a host authorization hook. It runs on every statement that passed quack-oauth's own checks
 // (registry, I4 deny by kind, §3 grammar and policy), for admins and non-admins, but not on the
 // pinned ATTACH introspection (already rewritten). It can only narrow: allow, rewrite, or deny.
+// Valid only for the duration of the hook call: `principal` and `sql` are references into the
+// authorization callback's frame. A hook that keeps anything for later (async work, a cache) copies it.
 struct QuackOauthAuthzContext {
 	const QuackOauthPrincipal &principal;
 	bool admin;
@@ -169,6 +173,11 @@ struct QuackOauthAuthzDecision {
 		d.sql = std::move(sql);
 		return d;
 	}
+	// `error` is shown to the client and written to the audit log. Use the authorization codes a
+	// client can act on: GW-A005 (forbidden), GW-A006 (not a tool / not allowed SQL), GW-A007,
+	// GW-A008 (session ended), GW-A011 (reserved function). Any other code (A010 server token, A020
+	// not serving, A001-A004 token problems, ...) means something else to operators: it is replaced by
+	// GW-A005, and the audit detail notes the hook's code.
 	static QuackOauthAuthzDecision Deny(quack_oauth::GwError error, string what = string(), string detail = string()) {
 		QuackOauthAuthzDecision d;
 		d.kind = Kind::Deny;
@@ -190,31 +199,27 @@ struct QuackOauthAuthzDecision {
 // A hook must also not block on anything the gateway's own connection or the sweeper may hold.
 using QuackOauthAuthorizationHook = std::function<QuackOauthAuthzDecision(const QuackOauthAuthzContext &)>;
 
-// Thrown by the host methods a hook must not call (see above).
+// Thrown by the host methods a gateway call-out must not call (see above). Call-outs are the
+// authorization hooks, the G4 policy functions (tool, visible_packs, is_admin), the audit sink and
+// QuackOauthHostOptions::on_serving_stopped: they run on quack's request threads, the sweeper or the
+// cleanup worker, and a call back into the host from there could deadlock or stop the server a
+// request is running on.
 class QuackOauthHookReentry : public std::runtime_error {
 public:
 	explicit QuackOauthHookReentry(const string &method)
-	    : std::runtime_error("quack_oauth: " + method + " must not be called from an authorization hook") {
+	    : std::runtime_error("quack_oauth: " + method +
+	                         " must not be called from a gateway call-out (hook, policy, audit sink)") {
 	}
 };
 
-// True while an authorization hook runs on this thread. Host methods call RefuseFromHook first.
+// True while a gateway call-out runs on this thread. Host methods call RefuseFromHook first.
 bool QuackOauthInAuthorizationHook();
-// Throws QuackOauthHookReentry (and marks the running hook's statement refused) when called from a hook.
+// Throws QuackOauthHookReentry (and marks the running call-out refused) when called from a call-out.
 void QuackOauthRefuseFromHook(const char *method);
 
 // Appends `hook`; hooks run in registration order, each on the previous one's rewrite. Safe while
 // serving: a statement uses the hook list as it was when its authorization started.
 void RegisterAuthorizationHook(QuackOauthServerState &state, QuackOauthAuthorizationHook hook);
 
-// I4 primary barrier: in server-callback mode, quack-oauth's session and principal functions run only
-// on a context the host marked (gw_host_context). Throws GW-A011 otherwise; a no-op when server-
-// callback mode is not configured on this database.
-void RequireGatewayHostContextIfServing(ClientContext &context);
-
-#ifdef QUACK_OAUTH_TEST_HOOKS
-// Test host only: whether `text` contains the server token, without ever revealing it (I1 test).
-bool QuackOauthTestTokenAppearsIn(QuackOauthServerState &state, const string &text);
-#endif
 
 } // namespace duckdb
