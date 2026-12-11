@@ -12,7 +12,7 @@ services:
       KC_HEALTH_ENABLED: "true"
     ports:
       - "${KEYCLOAK_PORT:-8080}:8080"
-      - "9000:9000"
+      - "${KEYCLOAK_MGMT_PORT:-9000}:9000"
     volumes:
       - ./realm-export.json:/opt/keycloak/data/import/realm.json:ro
     # No container healthcheck -- the Keycloak image's busybox doesn't ship

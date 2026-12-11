@@ -1,0 +1,449 @@
+// quack_oauth_test_host: the production C++ startup path of server-callback mode, as the gateway
+// runs it (IDENTITY-CONTRACT §5 setup). DuckDB v2.0.1 + quack 3bc63c0 + quack_oauth, statically
+// linked; quack is started with CreateServer (never quack_serve) through QuackOauthHost::Start.
+//
+// Test-only. Driven by the pytest suite in test/server_callback over stdin/stdout:
+//   stdout line 1: "LISTEN <uri>" once serving; then one reply line per command.
+//   commands: revoke <principal> | sessions | sweep | serving | sapcalls | force-stop | drift
+//             | arm <point> <barrier> | wait <point> <count> <ms> | release <point>
+//             | query <sql> | quit
+// Audit records go to --audit-file as JSON lines. Nothing here prints a token.
+
+#include <atomic>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "duckdb.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/logging/log_manager.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/client_config.hpp"
+#include "duckdb/main/extension_callback_manager.hpp"
+#include "duckdb/planner/extension_callback.hpp"
+
+#include "mbedtls_wrapper.hpp"
+#include "quack_oauth_host.hpp"
+#include "quack_storage.hpp"
+#include "test_hooks.hpp"
+
+using namespace duckdb;
+
+namespace {
+
+std::atomic<int64_t> g_sap_calls {0};
+std::mutex g_out_mu;
+
+string Json(const string &s) {
+	string out = "\"";
+	for (char c : s) {
+		switch (c) {
+		case '"':
+			out += "\\\"";
+			break;
+		case '\\':
+			out += "\\\\";
+			break;
+		case '\n':
+			out += "\\n";
+			break;
+		case '\r':
+			out += "\\r";
+			break;
+		case '\t':
+			out += "\\t";
+			break;
+		default:
+			if (static_cast<unsigned char>(c) < 0x20) {
+				char buf[8];
+				snprintf(buf, sizeof(buf), "\\u%04x", c);
+				out += buf;
+			} else {
+				out += c;
+			}
+		}
+	}
+	return out + "\"";
+}
+
+void Reply(const string &line) {
+	std::lock_guard<std::mutex> guard(g_out_mu);
+	std::cout << line << std::endl;
+}
+
+// Stands in for gw_invoke: who the executing session is, read in C++ from QuackSessionState (I5).
+void WhoamiFun(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto live = RequireLiveQuackSession(state.GetContext());
+	for (idx_t i = 0; i < args.size(); i++) {
+		result.SetValue(i, Value(live->Principal()));
+	}
+}
+
+// Stands in for a SAP call: the execution-time guard runs before it, then it is counted (I6).
+void SapCallFun(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t i = 0; i < args.size(); i++) {
+		auto live = RequireLiveQuackSession(state.GetContext());
+		g_sap_calls++;
+		result.SetValue(i, Value::BIGINT(args.GetValue(0, i).GetValue<int64_t>()));
+	}
+}
+
+void RegisterTestFunctions(DatabaseInstance &db) {
+	ExtensionLoader loader(db, "quack_oauth_test_host");
+	ScalarFunction whoami("gw_whoami", {}, LogicalType::VARCHAR, WhoamiFun);
+	whoami.SetVolatile();
+	whoami.SetFallible();
+	loader.RegisterFunction(whoami);
+	ScalarFunction sap("gw_test_sap_call", {LogicalType::BIGINT}, LogicalType::BIGINT, SapCallFun);
+	sap.SetVolatile();
+	sap.SetFallible();
+	loader.RegisterFunction(sap);
+}
+
+string QueryToJson(Connection &con, const string &sql) {
+	auto result = con.Query(sql);
+	if (result->HasError()) {
+		return "ERR " + Json(result->GetError());
+	}
+	string out = "OK [";
+	bool first_row = true;
+	while (auto chunk = result->Fetch()) {
+		for (idx_t r = 0; r < chunk->size(); r++) {
+			out += first_row ? "[" : ",[";
+			first_row = false;
+			for (idx_t c = 0; c < chunk->ColumnCount(); c++) {
+				auto v = chunk->GetValue(c, r);
+				out += (c ? "," : "") + (v.IsNull() ? string("null") : Json(v.ToString()));
+			}
+			out += "]";
+		}
+	}
+	return out + "]";
+}
+
+// I1 test: profiling is connection-local in DuckDB 2.0.1 (no SET GLOBAL), so switch it on for every
+// connection as it opens, quack's throwaway authn/authz connections and session connections included.
+class ProfileEveryConnection : public ExtensionCallback {
+public:
+	explicit ProfileEveryConnection(string dir_p) : dir(std::move(dir_p)) {
+	}
+	void OnConnectionOpened(ClientContext &context) override {
+		auto &config = ClientConfig::GetConfig(context);
+		config.enable_profiler = true;
+		config.profiler_print_format = "json";
+		config.profiler_save_location = dir + "/profile-" + std::to_string(counter++) + ".json";
+	}
+
+private:
+	string dir;
+	std::atomic<int64_t> counter {0};
+};
+
+struct Args {
+	string listen = "quack:localhost:0";
+	vector<QuackOauthIssuer> issuers;
+	idx_t max_sessions = 256;
+	idx_t max_per_principal = 8;
+	int64_t idle_timeout_s = 3600;
+	int64_t sweep_ms = 0; // 0 = the library default
+	bool force_mbedtls_unsafe = false;
+	bool preset_mbedtls_util = false;
+	string audit_file;
+	string all_logging; // directory for profiler output; empty = off
+	string late_profiling; // directory: a profiling callback registered after Start (I1 test)
+	int64_t jwks_wait_ms = -1;
+	int64_t max_token_lifetime_s = -1;
+	int64_t max_revocations = -1;
+	int64_t clock_skew_s = -1;
+};
+
+bool ParseArgs(int argc, char **argv, Args &args) {
+	for (int i = 1; i < argc; i++) {
+		string a = argv[i];
+		auto next = [&]() -> string {
+			if (i + 1 >= argc) {
+				throw std::runtime_error("missing value for " + a);
+			}
+			return argv[++i];
+		};
+		if (a == "--listen") {
+			args.listen = next();
+		} else if (a == "--issuer") {
+			// issuer|audience|jwks_uri
+			auto spec = next();
+			auto p1 = spec.find('|');
+			auto p2 = spec.find('|', p1 + 1);
+			if (p1 == string::npos || p2 == string::npos) {
+				throw std::runtime_error("--issuer wants issuer|audience|jwks_uri");
+			}
+			args.issuers.push_back({spec.substr(0, p1), spec.substr(p1 + 1, p2 - p1 - 1), spec.substr(p2 + 1)});
+		} else if (a == "--max-sessions") {
+			args.max_sessions = std::stoull(next());
+		} else if (a == "--max-per-principal") {
+			args.max_per_principal = std::stoull(next());
+		} else if (a == "--idle-timeout-s") {
+			args.idle_timeout_s = std::stoll(next());
+		} else if (a == "--sweep-ms") {
+			args.sweep_ms = std::stoll(next());
+		} else if (a == "--force-mbedtls-unsafe") {
+			args.force_mbedtls_unsafe = true;
+		} else if (a == "--preset-mbedtls-util") {
+			args.preset_mbedtls_util = true;
+		} else if (a == "--audit-file") {
+			args.audit_file = next();
+		} else if (a == "--all-logging") {
+			args.all_logging = next();
+		} else if (a == "--late-profiling") {
+			args.late_profiling = next();
+		} else if (a == "--jwks-wait-ms") {
+			args.jwks_wait_ms = std::stoll(next());
+		} else if (a == "--max-token-lifetime-s") {
+			args.max_token_lifetime_s = std::stoll(next());
+		} else if (a == "--max-revocations") {
+			args.max_revocations = std::stoll(next());
+		} else if (a == "--clock-skew-s") {
+			args.clock_skew_s = std::stoll(next());
+		} else {
+			throw std::runtime_error("unknown argument " + a);
+		}
+	}
+	return true;
+}
+
+int Version() {
+	DuckDB db(nullptr);
+	Connection con(db);
+	std::cout << "quack_oauth_test_host DuckDB " << DuckDB::LibraryVersion() << " quack "
+	          << QuackOauthHost::QuackCommit() << "\n";
+	std::cout << QueryToJson(con, "SELECT extension_name, extension_version FROM duckdb_extensions() WHERE loaded "
+	                              "ORDER BY 1")
+	          << "\n";
+	return 0;
+}
+
+} // namespace
+
+// Removes quack's server while clients are connected. Like every StopServer, it goes through the
+// host, under its tick lock (F4).
+bool ForceStop(QuackOauthHost &host, DatabaseInstance &) {
+	return host.StopQuackServer("forced stop (test)");
+}
+
+int main(int argc, char **argv) {
+	if (argc >= 2 && std::strcmp(argv[1], "--version") == 0) {
+		return Version();
+	}
+	Args args;
+	try {
+		ParseArgs(argc, argv, args);
+	} catch (std::exception &ex) {
+		std::cerr << ex.what() << "\n";
+		return 2;
+	}
+
+	DBConfig config;
+	config.SetOptionByName("autoinstall_known_extensions", Value::BOOLEAN(false));
+	config.SetOptionByName("autoload_known_extensions", Value::BOOLEAN(false));
+	if (args.force_mbedtls_unsafe) {
+		// I1/I8 start-up test: DuckDB's non-cryptographic random source for quack's ids.
+		config.SetOptionByName("force_mbedtls_unsafe", Value::BOOLEAN(true));
+	}
+	DuckDB db(nullptr, &config);
+	if (args.preset_mbedtls_util) {
+		// I1/I8 start-up test: a random source that is not the gateway's OpenSSL CSPRNG.
+		DBConfig::GetConfig(*db.instance).encryption_util =
+		    make_shared_ptr<duckdb_mbedtls::MbedTlsWrapper::AESStateMBEDTLSFactory>();
+	}
+	RegisterTestFunctions(*db.instance);
+
+	if (!args.all_logging.empty()) {
+		// I1 test: every log type at trace level, and profiling on every connection, before the server
+		// starts and the configuration lock is set.
+		DBConfig::GetConfig(*db.instance)
+		    .GetCallbackManager()
+		    .Register(make_shared_ptr<ProfileEveryConnection>(args.all_logging));
+		Connection setup(db);
+		// Every log type DuckDB and quack register, listed explicitly so opt-in types are on too.
+		string types;
+		for (auto name : {"QueryLog", "FileSystem", "HTTP", "PhysicalOperator", "Metrics", "Checkpoint",
+		                  "Transaction", "AdaptiveFilter", "ParquetPrefetch", "AsyncTaskSchedule", "ReadAheadBudget",
+		                  "ProgressVerification", "ExternalResource", "Quack"}) {
+			if (db.instance->GetLogManager().LookupLogType(name)) {
+				types += string(types.empty() ? "" : ", ") + "'" + name + "'";
+			}
+		}
+		auto r = setup.Query("CALL enable_logging([" + types + "], level = 'trace')");
+		if (r->HasError()) {
+			std::cerr << "logging setup failed: " << r->GetError() << "\n";
+			return 2;
+		}
+	}
+
+	std::ofstream audit;
+	std::mutex audit_mu;
+	if (!args.audit_file.empty()) {
+		audit.open(args.audit_file, std::ios::app);
+	}
+
+	QuackOauthHostOptions options;
+	options.listen_uri = args.listen;
+	options.identity.issuers = args.issuers;
+	options.identity.max_sessions = args.max_sessions;
+	options.identity.max_sessions_per_principal = args.max_per_principal;
+	options.identity.idle_timeout_s = args.idle_timeout_s;
+	if (args.sweep_ms > 0) {
+		options.identity.sweep_interval_ms = args.sweep_ms;
+	}
+	if (args.jwks_wait_ms >= 0) {
+		options.identity.jwks_wait_ms = args.jwks_wait_ms;
+	}
+	if (args.max_token_lifetime_s >= 0) {
+		options.identity.max_token_lifetime_s = args.max_token_lifetime_s;
+	}
+	if (args.max_revocations >= 0) {
+		options.identity.max_revocations = static_cast<idx_t>(args.max_revocations);
+	}
+	if (args.clock_skew_s >= 0) {
+		options.identity.clock_skew_s = args.clock_skew_s;
+	}
+	options.identity.audit_key = "test-host-audit-key";
+	options.identity.audit_key_id = "test-k1";
+	options.identity.audit_sink = [&](const QuackOauthAuditRecord &r) {
+		std::lock_guard<std::mutex> guard(audit_mu);
+		if (!audit.is_open()) {
+			return;
+		}
+		audit << "{\"ts\":" << r.ts_s << ",\"event\":" << Json(r.event) << ",\"error_id\":" << Json(r.error_id)
+		      << ",\"code\":" << Json(r.code) << ",\"principal\":" << Json(r.principal)
+		      << ",\"session_hmac\":" << Json(r.session_hmac) << ",\"key_id\":" << Json(r.key_id)
+		      << ",\"detail\":" << Json(r.detail) << "}" << std::endl;
+	};
+
+	unique_ptr<QuackOauthHost> host;
+	try {
+		host = QuackOauthHost::Start(*db.instance, options);
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		std::cerr << "START FAILED " << error.RawMessage() << "\n";
+		Reply("FAILED " + Json(error.RawMessage()));
+		return 3;
+	}
+	if (!args.all_logging.empty()) {
+		// Proves the profiling hook works: the host's own connection profiles (C++ bypass of the lock).
+		auto &config = ClientConfig::GetConfig(*host->HostConnection().context);
+		config.enable_profiler = true;
+		config.profiler_print_format = "json";
+		config.profiler_save_location = args.all_logging + "/profile-host.json";
+	}
+	if (!args.late_profiling.empty()) {
+		// I1 test: an extension callback registered after Start switches profiling back on for every new
+		// connection, quack's authn connections included. Authn must refuse to run profiled.
+		DBConfig::GetConfig(*db.instance)
+		    .GetCallbackManager()
+		    .Register(make_shared_ptr<ProfileEveryConnection>(args.late_profiling));
+	}
+	Reply("LISTEN " + host->ListenUri());
+
+	std::mutex force_stop_mu;
+	string force_stop_result = "none";
+	std::thread force_stopper;
+	string line;
+	while (std::getline(std::cin, line)) {
+		auto space = line.find(' ');
+		auto cmd = line.substr(0, space);
+		auto rest = space == string::npos ? string() : line.substr(space + 1);
+		try {
+			if (cmd == "quit") {
+				break;
+			} else if (cmd == "revoke") {
+				Reply("OK " + std::to_string(host->Revoke(rest)));
+			} else if (cmd == "sessions") {
+				string out = "OK [";
+				bool first = true;
+				for (auto &s : host->Sessions()) {
+					out += (first ? "" : ",");
+					first = false;
+					out += "{\"hmac\":" + Json(s.session_hmac) + ",\"principal\":" + Json(s.principal) +
+					       ",\"state\":" + Json(s.state) + ",\"exp\":" + std::to_string(s.exp_s) +
+					       ",\"idle_ms\":" + std::to_string(s.idle_ms) + "}";
+				}
+				Reply(out + "]");
+			} else if (cmd == "sweep") {
+				host->SweepNow();
+				Reply("OK");
+			} else if (cmd == "serving") {
+				Reply(string("OK ") + (host->Serving() ? "true" : "false"));
+			} else if (cmd == "sapcalls") {
+				Reply("OK " + std::to_string(g_sap_calls.load()));
+			} else if (cmd == "force-stop-async") {
+				// Like force-stop, from another thread, so a test can pause the sweeper's tick meanwhile.
+				force_stop_result = "pending";
+				force_stopper = std::thread([&]() {
+					auto stopped = ForceStop(*host, *db.instance);
+					std::lock_guard<std::mutex> guard(force_stop_mu);
+					force_stop_result = stopped ? "stopped" : "absent";
+				});
+				Reply("OK");
+			} else if (cmd == "force-stop-result") {
+				std::lock_guard<std::mutex> guard(force_stop_mu);
+				Reply("OK " + force_stop_result);
+			} else if (cmd == "force-stop") {
+				// Simulates a quack_stop that got past I4: quack frees the server under the host.
+				auto stopped = ForceStop(*host, *db.instance);
+				Reply(string("OK ") + (stopped ? "stopped" : "absent"));
+			} else if (cmd == "replace-server") {
+				// Simulates a quack_stop + quack_serve at the same URI behind the host's back (F3): a new
+				// QuackServer instance, the old pointer freed.
+				auto &info = QuackStorageExtensionInfo::GetState(*db.instance);
+				auto &context = *host->HostConnection().context;
+				info.StopServer(context, QuackUri(host->ListenUri(), false));
+				info.CreateServer(context, QuackUri(host->ListenUri(), false), "replacement-server-token-0000");
+				Reply("OK");
+			} else if (cmd == "drift") {
+				// Simulates a callback setting changed behind the lock (C++ bypass).
+				DBConfig::GetConfig(*db.instance)
+				    .SetOptionByName(Identifier("quack_authorization_function"), Value("quack_nop_authorization"));
+				Reply("OK");
+			} else if (cmd == "query") {
+				Reply(QueryToJson(host->HostConnection(), rest));
+#ifdef QUACK_OAUTH_TEST_HOOKS
+			} else if (cmd == "arm") {
+				auto sp = rest.find(' ');
+				quack_oauth::test_hooks::Arm(rest.substr(0, sp), sp == string::npos ? 0 : std::stoi(rest.substr(sp + 1)));
+				Reply("OK");
+			} else if (cmd == "wait") {
+				auto sp1 = rest.find(' ');
+				auto sp2 = rest.find(' ', sp1 + 1);
+				auto ok = quack_oauth::test_hooks::WaitParked(rest.substr(0, sp1),
+				                                              std::stoi(rest.substr(sp1 + 1, sp2 - sp1 - 1)),
+				                                              std::stoi(rest.substr(sp2 + 1)));
+				Reply(ok ? "OK" : "ERR timeout");
+			} else if (cmd == "scan-token") {
+				std::ifstream in(rest, std::ios::binary);
+				string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				Reply(string("OK ") + (QuackOauthTestTokenAppearsIn(host->State(), text) ? "found" : "absent"));
+			} else if (cmd == "release") {
+				quack_oauth::test_hooks::Release(rest);
+				Reply("OK");
+#endif
+			} else {
+				Reply("ERR unknown command");
+			}
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			Reply("ERR " + Json(error.RawMessage()));
+		}
+	}
+	if (force_stopper.joinable()) {
+		force_stopper.join();
+	}
+	host->Stop();
+	host.reset();
+	return 0;
+}

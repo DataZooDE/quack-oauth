@@ -19,6 +19,9 @@
 #include "refresh_function.hpp"
 #include "telemetry.hpp"
 #endif
+#if defined(QUACK_OAUTH_SERVER_CALLBACK) && !defined(__EMSCRIPTEN__)
+#include "server_callback.hpp"
+#endif
 
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
@@ -64,6 +67,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterQuackOauthRefresh(loader);
 	RegisterQuackOauthDeviceLogin(loader);
 	RegisterQuackOauthAcquire(loader);
+#endif
+#if defined(QUACK_OAUTH_SERVER_CALLBACK) && !defined(__EMSCRIPTEN__)
+	RegisterQuackOauthServerCallbacks(loader);
 #endif
 
 	datazoo::RegisterBannerOption(loader);

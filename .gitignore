@@ -43,3 +43,4 @@ client_secret_*.json
 e2e/.venv/
 e2e/.pytest_cache/
 e2e/**/__pycache__/
+test/server_callback/__pycache__/

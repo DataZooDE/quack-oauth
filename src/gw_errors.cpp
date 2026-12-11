@@ -1,0 +1,93 @@
+#include "gw_errors.hpp"
+
+#include <mutex>
+
+namespace quack_oauth {
+
+namespace {
+
+struct Entry {
+	const char *id;
+	const char *code;
+	const char *what;
+	const char *fix; // "%LOGIN%" is replaced by the configured login command
+};
+
+const Entry &Lookup(GwError e) {
+	static const Entry entries[] = {
+	    {"GW-A001", "unauthenticated", "no bearer token was sent",
+	     "Sign in with `%LOGIN%` and use the ATTACH line it prints."},
+	    {"GW-A002", "unauthenticated", "the token signature, issuer, algorithm or format is invalid",
+	     "The token is not from an identity provider this gateway trusts. Run `%LOGIN%` again."},
+	    {"GW-A003", "unauthenticated", "the token has expired",
+	     "Your sign-in expired. Run `%LOGIN%` and ATTACH again."},
+	    {"GW-A004", "unauthenticated", "the token was issued for another audience",
+	     "The token was issued for another application. Sign in through `%LOGIN%`."},
+	    {"GW-A005", "forbidden", "the policy does not allow this tool for this principal",
+	     "Ask a gateway admin to grant the tool (Settings > Policies)."},
+	    {"GW-A006", "forbidden", "this SQL is outside the allowed grammar",
+	     "Call a pack tool: `FROM <pack>.<tool>(...)` with literal arguments and simple filters. Raw SQL needs "
+	     "the admin role."},
+	    {"GW-A007", "forbidden", "the request contains several statements", "Send one statement per request."},
+	    {"GW-A008", "unauthenticated", "the session ended (expired, revoked or idle)",
+	     "Your session ended. Sign in again and rerun the query."},
+	    {"GW-A009", "unavailable", "the gateway is at its session limit",
+	     "Close other sessions or ask the admin to raise `identity.max_sessions`."},
+	    {"GW-A010", "unauthenticated", "the server token does not match",
+	     "No client fix; the attempt was audited as a security event."},
+	    {"GW-A011", "forbidden", "this function or statement is reserved to the gateway",
+	     "This statement is reserved to the gateway itself."},
+	    {"GW-A012", "unauthenticated", "the session has no bound principal",
+	     "Reconnect: ATTACH again with a fresh token."},
+	    {"GW-A013", "unavailable", "too many connection attempts from this source",
+	     "Wait a minute and try again."},
+	    {"GW-A014", "unauthenticated", "the token is not valid yet (nbf is in the future)",
+	     "Your clock or the identity provider's clock is off. Check the time on this machine."},
+	    {"GW-A015", "unavailable", "the identity provider's signing keys could not be fetched",
+	     "Try again in a minute. If it persists, ask the gateway admin to run `erpl-gateway doctor`."},
+	    {"GW-A020", "unavailable", "the quack callback settings are not the gateway's",
+	     "Internal: the gateway refuses to serve. Report it and check the audit log."},
+	};
+	return entries[static_cast<int>(e)];
+}
+
+std::mutex &LoginMutex() {
+	static std::mutex mu;
+	return mu;
+}
+
+std::string &LoginCommand() {
+	static std::string command = "erpl-gateway login <gateway>";
+	return command;
+}
+
+} // namespace
+
+const char *GwErrorId(GwError e) {
+	return Lookup(e).id;
+}
+
+const char *GwErrorCode(GwError e) {
+	return Lookup(e).code;
+}
+
+void SetGwLoginCommand(const std::string &command) {
+	std::lock_guard<std::mutex> guard(LoginMutex());
+	LoginCommand() = command;
+}
+
+std::string GwErrorText(GwError e, const std::string &detail) {
+	const auto &entry = Lookup(e);
+	std::string fix = entry.fix;
+	{
+		std::lock_guard<std::mutex> guard(LoginMutex());
+		const std::string marker = "%LOGIN%";
+		auto pos = fix.find(marker);
+		if (pos != std::string::npos) {
+			fix.replace(pos, marker.size(), LoginCommand());
+		}
+	}
+	return std::string(entry.id) + " " + entry.code + ": " + (detail.empty() ? entry.what : detail) + " - " + fix;
+}
+
+} // namespace quack_oauth

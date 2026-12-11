@@ -19,7 +19,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # by the parent build.
 include_directories(BEFORE "${CMAKE_CURRENT_LIST_DIR}/src/include")
 include_directories("${CMAKE_CURRENT_LIST_DIR}/duckdb-compat/include")
-if(EXISTS "${CMAKE_SOURCE_DIR}/src/include/duckdb/parser/query_node/update_query_node.hpp")
+# DuckDB's source dir: CMAKE_SOURCE_DIR in extension-ci-tools builds, DuckDB_SOURCE_DIR when a host
+# project (test/host, erpl-gateway) adds DuckDB as a subdirectory.
+if(DuckDB_SOURCE_DIR)
+  set(QUACK_OAUTH_DUCKDB_DIR "${DuckDB_SOURCE_DIR}")
+else()
+  set(QUACK_OAUTH_DUCKDB_DIR "${CMAKE_SOURCE_DIR}")
+endif()
+if(EXISTS "${QUACK_OAUTH_DUCKDB_DIR}/src/include/duckdb/parser/query_node/update_query_node.hpp")
     add_definitions(-DDUCKDB_COMPAT_DML_QUERY_NODES=1)
 endif()
 
@@ -78,6 +85,9 @@ endif()
 set(PURE_SOURCES
     src/acquire_flow.cpp
     src/audit.cpp
+    src/gw_errors.cpp
+    src/session_registry.cpp
+    src/test_hooks.cpp
     src/authz.cpp
     src/decision_cache.cpp
     src/device_code.cpp
@@ -135,6 +145,16 @@ set(DUCKDB_NATIVE_ONLY_SOURCES
     src/refresh_function.cpp
 )
 
+# Server-callback mode (erpl-gateway IDENTITY-CONTRACT v3) targets quack 3bc63c0, which ships with
+# DuckDB 2.0.x. It is built on the 2.x line only (the 1.5 line keeps the legacy surface); the
+# update_query_node.hpp probe is the same 2.0 marker DUCKDB_COMPAT_DML_QUERY_NODES uses above.
+set(QUACK_OAUTH_SERVER_CALLBACK OFF)
+if(NOT EMSCRIPTEN AND EXISTS "${QUACK_OAUTH_DUCKDB_DIR}/src/include/duckdb/parser/query_node/update_query_node.hpp")
+  set(QUACK_OAUTH_SERVER_CALLBACK ON)
+  list(APPEND DUCKDB_NATIVE_ONLY_SOURCES src/server_callback.cpp src/server_sql_guard.cpp)
+  add_definitions(-DQUACK_OAUTH_SERVER_CALLBACK=1)
+endif()
+
 if(EMSCRIPTEN)
   set(DUCKDB_SOURCES ${DUCKDB_WASM_SAFE_SOURCES})
 else()
@@ -151,6 +171,23 @@ build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
 # (see ../erpl-web/CMakeLists.txt:168-171).
 target_compile_features(${EXTENSION_NAME} PRIVATE cxx_std_17)
 target_compile_features(${LOADABLE_EXTENSION_NAME} PRIVATE cxx_std_17)
+
+# The C++ host side of server-callback mode (src/host/): start quack with CreateServer, the
+# sweeper and the execution-time guard. It needs quack's headers, so it is compiled only into hosts
+# that link quack statically and say where quack is: the gateway and test/host. Never into the
+# loadable extension, which must not depend on quack.
+set(QUACK_OAUTH_HOST_QUACK_DIR "" CACHE PATH "duckdb-quack source dir; enables the C++ host library")
+if(QUACK_OAUTH_HOST_QUACK_DIR AND QUACK_OAUTH_SERVER_CALLBACK)
+  execute_process(COMMAND git rev-parse --short=7 HEAD WORKING_DIRECTORY ${QUACK_OAUTH_HOST_QUACK_DIR}
+                  OUTPUT_VARIABLE QUACK_OAUTH_HOST_QUACK_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  target_sources(${EXTENSION_NAME} PRIVATE src/host/quack_oauth_host.cpp)
+  target_include_directories(${EXTENSION_NAME} PRIVATE
+    ${QUACK_OAUTH_HOST_QUACK_DIR}/src/include
+    ${CMAKE_SOURCE_DIR}/third_party/httplib
+    ${CMAKE_SOURCE_DIR}/third_party/mbedtls/include)
+  target_compile_definitions(${EXTENSION_NAME} PRIVATE
+    CPPHTTPLIB_OPENSSL_SUPPORT QUACK_OAUTH_HOST_QUACK_COMMIT="${QUACK_OAUTH_HOST_QUACK_COMMIT}")
+endif()
 
 if(APPLE)
   foreach(t ${EXTENSION_NAME} ${LOADABLE_EXTENSION_NAME})

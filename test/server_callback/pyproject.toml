@@ -1,0 +1,13 @@
+[project]
+name = "quack-oauth-server-callback-e2e"
+version = "0.1.0"
+description = "Server-callback mode E2E: the C++ test host (CreateServer path), real Keycloak, stock DuckDB 2.0.1 + stock quack clients in separate processes."
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb==2.0.1",
+    "pytest>=8.0",
+    "pytest-timeout>=2.3",
+]
+
+[tool.pytest.ini_options]
+addopts = "-ra --tb=short --timeout=300"
