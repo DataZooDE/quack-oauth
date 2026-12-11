@@ -920,7 +920,12 @@ void ServerAuthorizeFun(DataChunk &args, ExpressionState &expr_state, Vector &re
 
 void RequireGatewayHostContextIfServing(ClientContext &context) {
 	if (GetQuackOauthServer(*context.db) && !IsGatewayHostContext(context)) {
-		Deny(GwError::A011);
+		if (HasQuackSession(context)) {
+			Deny(GwError::A011); // a client: the catalogue text
+		}
+		// review F11: no quack session, so host code on a connection it forgot to mark
+		Deny(GwError::A011, "this function runs only on a connection the gateway host marked as its own",
+		     "Host code: call MarkGatewayHostContext on the connection first.");
 	}
 }
 

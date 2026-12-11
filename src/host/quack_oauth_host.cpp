@@ -106,6 +106,13 @@ void BoundPlanGuard(PlannerExtensionInput &input, BoundStatement &statement) {
 		}
 	}
 	QuackOauthAudit(*state, record, connection_id);
+	if (!session) {
+		// review F11: no quack session and not marked: host code on a connection it forgot to mark
+		throw InvalidInputException(GwErrorText(GwError::A011,
+		                                        "this function runs only on a connection the gateway host marked "
+		                                        "as its own",
+		                                        "Host code: call MarkGatewayHostContext on the connection first."));
+	}
 	throw InvalidInputException(GwErrorText(GwError::A011, quack_oauth::DeniedFunctionClientWhat(denied)));
 }
 
