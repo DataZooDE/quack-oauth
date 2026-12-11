@@ -54,6 +54,9 @@ struct QuackOauthAuditRecord {
 	string session_hmac;
 	string key_id;
 	string detail; // short, never a secret
+	// "" (informational), "warning" or "critical": how urgently an operator should look (review F4:
+	// a termination that cannot be delivered escalates to critical).
+	string severity;
 };
 
 // Who is asking, as the registry bound it at authn (I5: from the server side only).

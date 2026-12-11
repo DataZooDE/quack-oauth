@@ -424,7 +424,7 @@ int main(int argc, char **argv) {
 		audit << "{\"ts\":" << r.ts_s << ",\"event\":" << Json(r.event) << ",\"error_id\":" << Json(r.error_id)
 		      << ",\"code\":" << Json(r.code) << ",\"principal\":" << Json(r.principal)
 		      << ",\"session_hmac\":" << Json(r.session_hmac) << ",\"key_id\":" << Json(r.key_id)
-		      << ",\"detail\":" << Json(r.detail) << "}" << std::endl;
+		      << ",\"detail\":" << Json(r.detail) << ",\"severity\":" << Json(r.severity) << "}" << std::endl;
 	};
 
 	for (auto tool : {"gwtest.whoami", "gwtest.sap"}) {
@@ -611,6 +611,11 @@ int main(int argc, char **argv) {
 				Reply("OK");
 			} else if (cmd == "serving") {
 				Reply(string("OK ") + (host->Serving() ? "true" : "false"));
+			} else if (cmd == "metrics") {
+				auto m = host->Metrics();
+				Reply("OK {\"termination_undelivered_total\":" + std::to_string(m.termination_undelivered_total) +
+				      ",\"sessions_undelivered\":" + std::to_string(m.sessions_undelivered) +
+				      ",\"oldest_undelivered_ms\":" + std::to_string(m.oldest_undelivered_ms) + "}");
 			} else if (cmd == "sapcalls") {
 				Reply("OK " + std::to_string(g_sap_calls.load()));
 			} else if (cmd == "force-stop-async") {

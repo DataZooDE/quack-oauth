@@ -17,6 +17,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -52,11 +53,29 @@ struct QuackOauthHostOptions {
 	idx_t teardown_queue_max = 0;
 	// How long the host waits for quack to answer one of its own messages.
 	int64_t self_message_timeout_s = 30;
+	// Review F4 (owner decision 2026-12-11): when the termination messages of a session cannot be
+	// delivered (quack's worker pool saturated, quack not answering), the host never stops serving over
+	// it. The session stays TERMINATING (authz refuses its statements, I6 fail closed), every tick retries,
+	// and each failed attempt is audited as `termination_undelivered`: severity "warning", "critical"
+	// from this many failed attempts (ticks) on. See QuackOauthHost::Metrics.
+	// Residual risk: quack 3bc63c0 authorizes PREPARE only, not FETCH, so until the CANCEL is delivered a
+	// client can keep fetching a result it already holds (bounded by quack_result_ttl).
+	idx_t termination_alert_after = 3;
 	// Called once when the host stops serving without being asked to by Stop(): StopQuackServer,
 	// callback drift, quack's server gone or replaced. `reason` is the audit detail. A call-out (see
 	// QuackOauthHookReentry): runs with no host lock held, on the caller's thread or the sweeper, and
 	// must not call back into the host. Its exceptions are ignored.
 	std::function<void(const string &reason)> on_serving_stopped;
+};
+
+// Counters for the gateway's metrics endpoint.
+struct QuackOauthHostMetrics {
+	// Failed termination deliveries (CANCEL/DISCONNECT not answered) since Start: one per attempt.
+	uint64_t termination_undelivered_total = 0;
+	// Sessions whose termination has failed at least once and is still being retried.
+	idx_t sessions_undelivered = 0;
+	// Since when the oldest of them has been failing, in ms (0 when none).
+	int64_t oldest_undelivered_ms = 0;
 };
 
 struct QuackOauthSessionInfo {
@@ -80,6 +99,7 @@ struct QuackOauthSessionInfo {
 //                                         Revoke, Lookup, EraseIfDrained
 //   QuackOauthHost::cleanup_mu (leaf)     Dispose, CleanupLoop                        nothing (released
 //                                                                                     before Terminate)
+//   QuackOauthHost::undelivered_mu (leaf) Terminate, Metrics                          nothing
 //   QuackOauthServerState::wake_mu        RequestSweep (authz, RequireLiveQuackSession, the wake-up call,
 //                                         Revoke), SetWakeup (Start, StopInternal)     which takes sweeper_mu
 //   QuackOauthHost::sweeper_mu (leaf)     the wake-up, SweeperLoop's wait,            nothing (released
@@ -138,6 +158,8 @@ public:
 	bool StopQuackServer(const string &reason);
 	// Client sessions quack lists for this server (quack_active_connections() minus the sentinel).
 	idx_t QuackSessionCount();
+	// Termination delivery counters (review F4). Cheap; safe from any thread.
+	QuackOauthHostMetrics Metrics();
 	// B7: adds a host authorization hook (see server_callback.hpp). Safe while serving.
 	void RegisterAuthorizationHook(QuackOauthAuthorizationHook hook);
 	// The gateway's own connection, marked as gw_host_context (I4).
@@ -219,6 +241,15 @@ private:
 	std::set<string> terminating;
 	bool cleanup_stop = false;
 	std::thread cleaner;
+
+	// Review F4: sessions whose termination messages could not be delivered (leaf lock).
+	struct Undelivered {
+		int64_t first_failure_ms = 0;
+		idx_t attempts = 0;
+	};
+	std::mutex undelivered_mu;
+	std::map<string, Undelivered> undelivered;
+	std::atomic<uint64_t> termination_undelivered_total {0};
 };
 
 // Execution-time guard (I5, I6): gw_invoke and every policy check hold one of these around each SAP

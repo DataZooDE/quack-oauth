@@ -693,6 +693,18 @@ idx_t QuackOauthHost::QuackSessionCount() {
 	return rows.rows[0][0].GetValue<idx_t>();
 }
 
+QuackOauthHostMetrics QuackOauthHost::Metrics() {
+	QuackOauthHostMetrics m;
+	m.termination_undelivered_total = termination_undelivered_total.load();
+	auto now_ms = QuackOauthNowMs();
+	std::lock_guard<std::mutex> guard(undelivered_mu);
+	m.sessions_undelivered = undelivered.size();
+	for (auto &kv : undelivered) {
+		m.oldest_undelivered_ms = std::max<int64_t>(m.oldest_undelivered_ms, now_ms - kv.second.first_failure_ms);
+	}
+	return m;
+}
+
 void QuackOauthHost::SweeperLoop() {
 	const auto interval = std::chrono::milliseconds(QuackOauthConfig(*state).sweep_interval_ms);
 	while (true) {
@@ -745,15 +757,40 @@ void QuackOauthHost::Terminate(const Termination &termination) {
 	                                     disconnect.error == "Connection heartbeat lease expired" ||
 	                                     disconnect.error == "Connection does not exist / already disconnected");
 	if (!gone && serving) {
-		// quack may still hold it: the next tick sees it live and TERMINATING and tries again.
+		// Review F4 (owner decision 2026-12-11): quack may still hold it. Never stop serving over this: the
+		// entry stays TERMINATING (authz refuses it), the next tick sees it live and tries again, and the
+		// operator is alerted, warning first, critical after termination_alert_after attempts.
+		Undelivered now;
+		{
+			std::lock_guard<std::mutex> guard(undelivered_mu);
+			auto &u = undelivered[id];
+			if (u.attempts == 0) {
+				u.first_failure_ms = QuackOauthNowMs();
+			}
+			u.attempts++;
+			now = u;
+		}
+		termination_undelivered_total++;
 		QuackOauthAuditRecord record;
-		record.event = "session_termination_retry";
+		record.event = "termination_undelivered";
 		record.error_id = quack_oauth::GwErrorId(GwError::A008);
 		record.code = quack_oauth::GwErrorCode(GwError::A008);
-		record.detail = quack_oauth::TerminateReasonName(termination.reason) + string("; cancel ") +
-		                (cancel.delivered ? "answered" : cancel.error) + "; disconnect " + disconnect.error;
+		record.severity = now.attempts >= std::max<idx_t>(1, options.termination_alert_after) ? "critical" : "warning";
+		quack_oauth::SessionEntry entry;
+		if (QuackOauthRegistry(*state).Lookup(id, &entry)) {
+			record.principal = entry.principal;
+		}
+		record.detail = string(quack_oauth::TerminateReasonName(termination.reason)) + "; attempt " +
+		                std::to_string(now.attempts) + "; failing for " +
+		                std::to_string(QuackOauthNowMs() - now.first_failure_ms) + " ms; cancel " +
+		                (cancel.delivered ? "answered" : cancel.error) + "; disconnect " +
+		                disconnect.error;
 		QuackOauthAudit(*state, record, id);
 		return;
+	}
+	{
+		std::lock_guard<std::mutex> guard(undelivered_mu);
+		undelivered.erase(id);
 	}
 	// Step 5, once in-flight statement handlers have drained (else on a later tick).
 	QuackOauthRegistry(*state).EraseIfDrained(id);
