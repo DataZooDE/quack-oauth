@@ -15,6 +15,7 @@
 // commit this host was compiled for; the message encodings are pinned by test/host/quack_wire_test.cpp.
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -76,6 +77,15 @@ struct QuackOauthHostMetrics {
 	idx_t sessions_undelivered = 0;
 	// Since when the oldest of them has been failing, in ms (0 when none).
 	int64_t oldest_undelivered_ms = 0;
+};
+
+// One issuer's result of QuackOauthHost::PrefetchJwks.
+struct QuackOauthJwksPrefetchResult {
+	string issuer;
+	string jwks_uri;
+	bool ok = false;
+	idx_t kids = 0; // kids whose usable signing keys are now cached
+	string error;   // why not (no secret, no key material); empty when ok
 };
 
 struct QuackOauthSessionInfo {
@@ -160,6 +170,13 @@ public:
 	idx_t QuackSessionCount();
 	// Termination delivery counters (review F4). Cheap; safe from any thread.
 	QuackOauthHostMetrics Metrics();
+	// Fetches every configured issuer's JWKS now and caches all its usable signing keys, so the first
+	// connects need no fetch (the gateway calls it after Start and before announcing itself). Each fetch
+	// goes through the connect path's single flight and is bounded by `timeout` as a whole: all issuers
+	// share one deadline. One result per issuer, in configuration order; never throws for an issuer
+	// that fails (unreachable, HTTP error, no JWKS document, no usable key): its `error` says why.
+	// Refused from a gateway call-out (QuackOauthHookReentry).
+	vector<QuackOauthJwksPrefetchResult> PrefetchJwks(std::chrono::milliseconds timeout);
 	// B7: adds a host authorization hook (see server_callback.hpp). Safe while serving.
 	void RegisterAuthorizationHook(QuackOauthAuthorizationHook hook);
 	// The gateway's own connection, marked as gw_host_context (I4).

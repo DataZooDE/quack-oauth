@@ -177,6 +177,7 @@ struct Args {
 	int64_t clock_skew_s = -1;
 	int64_t teardown_queue = -1;
 	int64_t self_message_timeout_s = -1;
+	bool jwks_allow_plain_http = false;
 	// B7 host hooks, in this order: "pack.tool=N" adds LIMIT N; "text=A0nn" denies any statement whose
 	// SQL contains text; "pack.tool=<sql>" rewrites to sql; "pack.tool" throws.
 	vector<std::pair<string, string>> hook_limit, hook_deny, hook_rewrite;
@@ -273,6 +274,8 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 		} else if (a == "--test-disable-parser-walk") {
 			quack_oauth::test_hooks::DisableParserWalk();
 #endif
+		} else if (a == "--jwks-allow-plain-http") {
+			args.jwks_allow_plain_http = true;
 		} else if (a == "--self-message-timeout-s") {
 			args.self_message_timeout_s = std::stoll(next());
 		} else if (a == "--teardown-queue") {
@@ -410,6 +413,9 @@ int main(int argc, char **argv) {
 	}
 	if (args.teardown_queue >= 0) {
 		options.teardown_queue_max = static_cast<idx_t>(args.teardown_queue);
+	}
+	if (args.jwks_allow_plain_http) {
+		options.identity.jwks_require_https = false;
 	}
 	if (args.self_message_timeout_s >= 0) {
 		options.self_message_timeout_s = args.self_message_timeout_s;
@@ -611,6 +617,17 @@ int main(int argc, char **argv) {
 				Reply("OK");
 			} else if (cmd == "serving") {
 				Reply(string("OK ") + (host->Serving() ? "true" : "false"));
+			} else if (cmd == "prefetch") {
+				// QuackOauthHost::PrefetchJwks(<ms>): one JSON object per issuer
+				auto results = host->PrefetchJwks(std::chrono::milliseconds(std::stoll(rest.empty() ? "5000" : rest)));
+				string out = "OK [";
+				for (idx_t i = 0; i < results.size(); i++) {
+					auto &r = results[i];
+					out += string(i ? "," : "") + "{\"issuer\":" + Json(r.issuer) + ",\"jwks_uri\":" + Json(r.jwks_uri) +
+					       ",\"ok\":" + (r.ok ? "true" : "false") + ",\"kids\":" + std::to_string(r.kids) +
+					       ",\"error\":" + Json(r.error) + "}";
+				}
+				Reply(out + "]");
 			} else if (cmd == "metrics") {
 				auto m = host->Metrics();
 				Reply("OK {\"termination_undelivered_total\":" + std::to_string(m.termination_undelivered_total) +

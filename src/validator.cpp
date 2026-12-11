@@ -392,6 +392,12 @@ static std::optional<VerifyResult> TryRefreshRotatedKid(std::string_view token, 
 	return ReverifyAfterCommit(token, kid, token_alg, opts, ctx, verified_candidate);
 }
 
+std::size_t IngestJwksDocument(JwksCache &cache, std::string_view body, std::int64_t now_s,
+                               const std::string &jwks_uri, std::string &error) {
+	error = "not implemented";
+	return 0;
+}
+
 VerifyResult ValidateToken(std::string_view token, const VerifyOptions &opts, ValidateContext &ctx,
                            RefreshEvent *out_refresh) {
 	const auto parsed = ParseJwt(token);

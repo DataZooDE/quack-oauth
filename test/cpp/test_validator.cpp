@@ -2094,3 +2094,55 @@ TEST_CASE("Validator: cold unknown-kid fetch does not increment absence or evict
 	CHECK(ValidateToken(legit_token, BaseOpts(1015), ctx) == VerifyResult::Ok);
 	CHECK(http.call_count == 2); // No new HTTP calls!
 }
+
+TEST_CASE("IngestJwksDocument stores every usable signing key per kid (JWKS prefetch)", "[validator][jwks]") {
+	const auto a = GenerateValidatorKey("kid-a");
+	const auto b = GenerateValidatorKey("kid-b");
+	auto jwk_json = [](const Jwk &k, const std::string &use) {
+		return std::string(R"({"kid":")") + k.kid + R"(","kty":"RSA","use":")" + use + R"(","alg":"RS256","n":")" +
+		       k.n + R"(","e":")" + k.e + R"("})";
+	};
+	const std::string doc = R"({"keys":[)" + jwk_json(a.jwk, "sig") + "," + jwk_json(b.jwk, "sig") + "," +
+	                        R"({"kid":"enc-1","kty":"RSA","use":"enc","alg":"RSA-OAEP","n":")" + a.jwk.n +
+	                        R"(","e":"AQAB"},{"kid":"bad","kty":"RSA","use":"sig","alg":"RS256","n":"xx","e":"AQAB"}]})";
+	JwksCache cache {30};
+	std::string error;
+	CHECK(quack_oauth::IngestJwksDocument(cache, doc, 1000, kTestJwksUri, error) == 2);
+	CHECK(error.empty());
+	CHECK(cache.Lookup("kid-a", 1001, kTestJwksUri).status == JwksLookupStatus::Hit);
+	CHECK(cache.Lookup("kid-b", 1001, kTestJwksUri).status == JwksLookupStatus::Hit);
+	CHECK(cache.Lookup("enc-1", 1001, kTestJwksUri).status != JwksLookupStatus::Hit);
+	CHECK(cache.Lookup("bad", 1001, kTestJwksUri).status != JwksLookupStatus::Hit);
+	CHECK(cache.Lookup("kid-a", 1001, "https://other/jwks").status != JwksLookupStatus::Hit);
+
+	// a token signed with a prefetched key verifies without any network access
+	struct NoNetwork : IHttpClient {
+		std::optional<Response> Get(std::string_view) override {
+			FAIL("no fetch expected after a prefetch");
+			return std::nullopt;
+		}
+		std::optional<Response> Post(const PostRequest &) override {
+			return std::nullopt;
+		}
+	} none;
+	VerifyOptions opts;
+	opts.expected_issuer = "https://idp.test";
+	opts.expected_audience = "api://quack";
+	opts.now_s = 1001;
+	opts.allowed_algorithms = {"RS256"};
+	ValidateContext ctx {none, cache, kTestJwksUri};
+	CHECK(ValidateToken(Sign(b, 2000, 1000), opts, ctx) == VerifyResult::Ok);
+}
+
+TEST_CASE("IngestJwksDocument refuses documents without a usable signing key", "[validator][jwks]") {
+	JwksCache cache {30};
+	for (auto body : {"", "not json", "{}", R"({"keys":"x"})", R"({"keys":[]})",
+	                  R"({"keys":[{"kid":"k","kty":"RSA","use":"sig","alg":"RS256","n":"xx","e":"AQAB"}]})",
+	                  R"({"keys":[{"kid":"k","kty":"oct","k":"c2VjcmV0"}]})"}) {
+		INFO(body);
+		std::string error;
+		CHECK(quack_oauth::IngestJwksDocument(cache, body, 1000, kTestJwksUri, error) == 0);
+		CHECK_FALSE(error.empty());
+	}
+	CHECK(cache.Size() == 0);
+}

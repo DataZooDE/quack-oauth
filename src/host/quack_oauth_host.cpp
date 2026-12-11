@@ -700,6 +700,18 @@ idx_t QuackOauthHost::QuackSessionCount() {
 	return rows.rows[0][0].GetValue<idx_t>();
 }
 
+vector<QuackOauthJwksPrefetchResult> QuackOauthHost::PrefetchJwks(std::chrono::milliseconds timeout) {
+	vector<QuackOauthJwksPrefetchResult> out;
+	for (auto &issuer : QuackOauthConfig(*state).issuers) {
+		QuackOauthJwksPrefetchResult r;
+		r.issuer = issuer.issuer;
+		r.jwks_uri = issuer.jwks_uri;
+		r.error = "not implemented";
+		out.push_back(r);
+	}
+	return out;
+}
+
 QuackOauthHostMetrics QuackOauthHost::Metrics() {
 	QuackOauthHostMetrics m;
 	m.termination_undelivered_total = termination_undelivered_total.load();

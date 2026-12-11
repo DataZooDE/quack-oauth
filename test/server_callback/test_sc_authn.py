@@ -1255,3 +1255,107 @@ def test_undeliverable_termination_alerts_and_keeps_retrying(host, client, keycl
     assert h.wait_for(lambda: h.live_quack_sessions() == 0, timeout=30)
     assert json.loads(h.ok("metrics"))["sessions_undelivered"] == 0
     assert any(a["event"] == "session_terminated" and a["detail"] == "revoked" for a in h.audit())
+
+
+# --- JWKS prefetch (QuackOauthHost::PrefetchJwks) and the https requirement --------------------------
+
+
+def prefetch(h, ms=5000):
+    return json.loads(h.ok(f"prefetch {ms}"))
+
+
+def test_prefetch_caches_keycloaks_keys(host, client, keycloak):
+    """The gateway fetches every issuer's JWKS before announcing itself (G3)."""
+    h = host()
+    [r] = prefetch(h)
+    assert r == {"issuer": keycloak.issuer, "jwks_uri": keycloak.jwks_uri, "ok": True, "kids": r["kids"], "error": ""}, r
+    assert r["kids"] >= 2, r  # the realm's RS256 and ES256 signing keys; its encryption key is not cached
+    c, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+
+
+def test_after_a_prefetch_connects_need_no_fetch(host, client, keycloak):
+    from jwks_stub import JwksStub
+
+    stub = JwksStub()
+    try:
+        h = host("--issuer", stub.issuer_arg(), issuer=False)
+        [r] = prefetch(h)
+        assert r["ok"] and r["kids"] == 1 and r["error"] == "", r
+        assert stub.fetches == 1
+        for user in ["alice", "bob"]:
+            _, a = connect(client, h, stub.token(user))
+            assert a["ok"], a
+        assert stub.fetches == 1, "the connects used the prefetched key"
+    finally:
+        stub.close()
+
+
+def test_prefetch_reports_each_issuer_on_its_own(host, keycloak):
+    """One broken issuer does not hide the result of another; results come in configuration order."""
+    from jwks_stub import JwksStub
+
+    stub = JwksStub()
+    stub.status = 500
+    try:
+        h = host("--issuer", keycloak.issuer_arg(), "--issuer", stub.issuer_arg(), issuer=False)
+        kc, broken = prefetch(h)
+        assert kc["issuer"] == keycloak.issuer and kc["ok"], kc
+        assert broken["issuer"] == stub.issuer and not broken["ok"], broken
+        assert broken["error"] == f"the JWKS endpoint {stub.jwks_uri} answered HTTP 500", broken
+    finally:
+        stub.close()
+
+
+@pytest.mark.parametrize("body,error", [
+    (b"<html>maintenance</html>", "is not a JWKS document"),
+    (b'{"keys": []}', "is not a JWKS document"),
+    (b'{"keys": [{"kid": "k", "kty": "RSA", "use": "sig", "alg": "RS256", "n": "xx", "e": "AQAB"}]}',
+     "holds no usable signing key"),
+])
+def test_prefetch_refuses_a_broken_jwks_document(host, body, error):
+    from jwks_stub import JwksStub
+
+    stub = JwksStub()
+    stub.body = body
+    try:
+        h = host("--issuer", stub.issuer_arg(), issuer=False)
+        [r] = prefetch(h)
+        assert not r["ok"] and r["kids"] == 0, r
+        assert r["error"].startswith(f"the JWKS document from {stub.jwks_uri} ") and error in r["error"], r
+    finally:
+        stub.close()
+
+
+def test_prefetch_of_an_unreachable_jwks_endpoint_fails_within_the_timeout(host, keycloak):
+    hole = Blackhole()
+    try:
+        uri = f"http://127.0.0.1:{hole.port}/jwks"
+        h = host("--issuer", f"https://unreachable.invalid|{AUDIENCE}|{uri}", issuer=False)
+        t0 = time.time()
+        [r] = prefetch(h, 1500)
+        took = time.time() - t0
+        assert not r["ok"], r
+        assert r["error"] == f"the JWKS endpoint {uri} did not answer within 1500 ms", r
+        assert took < 3.5, took
+    finally:
+        hole.close()
+    # a port nobody listens on
+    h = host("--issuer", f"https://closed.invalid|{AUDIENCE}|http://127.0.0.1:9/jwks", issuer=False)
+    [r] = prefetch(h, 1500)
+    assert not r["ok"] and r["error"].startswith("the JWKS endpoint http://127.0.0.1:9/jwks could not be reached"), r
+
+
+@pytest.mark.parametrize("jwks_uri", ["http://idp.example.com/realms/x/certs", "ftp://localhost/jwks"])
+def test_start_refuses_a_jwks_uri_that_is_not_https(host, jwks_uri):
+    """Defence in depth (G3 checks too): JWKS over plain http only to a loopback host."""
+    h = host("--issuer", f"https://idp.example.com|{AUDIENCE}|{jwks_uri}", issuer=False, expect_start=False)
+    assert h.start_line.startswith("FAILED "), h.start_line
+    text = json.loads(h.start_line[len("FAILED "):])
+    assert f"jwks_uri {jwks_uri} must be https" in text, text
+
+
+def test_plain_http_jwks_is_allowed_when_the_host_opts_out(host):
+    h = host("--issuer", f"https://idp.example.com|{AUDIENCE}|http://idp.example.com/certs", "--jwks-allow-plain-http",
+             issuer=False)
+    assert h.start_line.startswith("LISTEN "), h.start_line

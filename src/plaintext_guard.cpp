@@ -40,6 +40,11 @@ bool IsLoopbackHost(std::string_view host) {
 	return false;
 }
 
+bool JwksUriIsAllowed(std::string_view uri, std::string &why) {
+	why = "not implemented";
+	return false;
+}
+
 std::string HostFromQuackUri(std::string_view uri) {
 	if (uri.empty())
 		return {};

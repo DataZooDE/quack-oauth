@@ -35,6 +35,8 @@ class JwksStub:
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.fetches = 0
         self.trickle = False
+        self.status = 200  # HTTP status of the JWKS answer
+        self.body = None  # bytes to send instead of the JWKS document
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -84,7 +86,7 @@ class JwksStub:
                     return
                 data += chunk
             self.fetches += 1
-            body = json.dumps(self.jwks()).encode()
+            body = self.body if self.body is not None else json.dumps(self.jwks()).encode()
             if self.trickle:
                 # headers at once, then one byte every 300 ms: every single read finishes well within a
                 # per-operation timeout, the whole response never within a connect's deadline
@@ -96,8 +98,8 @@ class JwksStub:
                     conn.sendall(body[i:i + 1])
                     time.sleep(0.3)
                 return
-            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
-                         b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+            head = b"HTTP/1.1 %d X\r\nContent-Type: application/json\r\nConnection: close\r\n" % self.status
+            conn.sendall(head + b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
         except OSError:
             pass
         finally:

@@ -108,6 +108,9 @@ struct QuackOauthServerConfig {
 	// A connect whose token needs a JWKS fetch while one is already running for the same issuer waits
 	// at most this long for it, then gets GW-A015.
 	int64_t jwks_wait_ms = 5000;
+	// Every issuer's jwks_uri must be https://, or http:// to a loopback host (127.0.0.0/8, ::1,
+	// localhost); Start refuses any other. Off only for a deployment that terminates TLS elsewhere.
+	bool jwks_require_https = true;
 	// Host-owned key for the audit HMAC of connection ids. Empty: a random per-process key.
 	string audit_key;
 	string audit_key_id = "k0";

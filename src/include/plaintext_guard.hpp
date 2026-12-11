@@ -23,4 +23,9 @@ bool IsLoopbackHost(std::string_view host);
 // (`[::1]`). Returns empty string for unparseable inputs.
 std::string HostFromQuackUri(std::string_view uri);
 
+// The JWKS URI policy of server-callback mode: `https://`, or `http://` only to a loopback host
+// (IsLoopbackHost: 127.0.0.0/8, ::1, localhost), for local identity providers and tests. Anything else
+// (another scheme, plain http to any other host, no host) is refused with `why` set.
+bool JwksUriIsAllowed(std::string_view uri, std::string &why);
+
 } // namespace quack_oauth
