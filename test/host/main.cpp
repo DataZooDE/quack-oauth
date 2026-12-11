@@ -33,8 +33,12 @@
 #include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 
+#define CPPHTTPLIB_OPENSSL_SUPPORT
+#include "httplib.hpp"
+
 #include "mbedtls_wrapper.hpp"
 #include "quack_oauth_host.hpp"
+#include "quack_oauth_wire.hpp"
 #include "server_callback_internal.hpp"
 #include "quack_release.hpp"
 #include "test_hooks.hpp"
@@ -95,6 +99,7 @@ void WhoamiFun(DataChunk &args, ExpressionState &state, Vector &result) {
 void SapCallFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	for (idx_t i = 0; i < args.size(); i++) {
 		auto live = RequireLiveQuackSession(state.GetContext());
+		QUACK_OAUTH_PAUSE("sap.call"); // a SAP call in progress, under the execution guard
 		g_sap_calls++;
 		result.SetValue(i, Value::BIGINT(args.GetValue(0, i).GetValue<int64_t>()));
 	}
@@ -657,6 +662,29 @@ int main(int argc, char **argv) {
 				                                              std::stoi(rest.substr(sp1 + 1, sp2 - sp1 - 1)),
 				                                              std::stoi(rest.substr(sp2 + 1)));
 				Reply(ok ? "OK" : "ERR timeout");
+			} else if (cmd == "disconnect-sessions") {
+				// As if every client sent quack its DISCONNECT_MESSAGE now, whatever runs on the session
+				// (review F2: quack drops the connection while a guarded SAP call is still running).
+				auto uri = host->ListenUri();
+				auto port = std::stoi(uri.substr(uri.rfind(':') + 1));
+				string out;
+				for (auto &kv : QuackOauthRegistry(host->State()).Snapshot()) {
+					duckdb_httplib_openssl::Client http("localhost", port);
+					http.set_read_timeout(10, 0);
+					auto body = quack_oauth::wire::EncodeDisconnect(kv.first);
+					auto res = http.Post("/quack", body.data(), body.size(), "application/vnd.duckdb");
+					string answer;
+					if (!res) {
+						answer = "transport " + duckdb_httplib_openssl::to_string(res.error());
+					} else if (res->status != 200) {
+						answer = "http " + std::to_string(res->status);
+					} else {
+						auto decoded = quack_oauth::wire::DecodeResponse(res->body);
+						answer = decoded.Is(quack_oauth::wire::MessageType::SUCCESS_RESPONSE) ? "ok" : decoded.error;
+					}
+					out += (out.empty() ? "" : ",") + answer;
+				}
+				Reply("OK " + out);
 			} else if (cmd == "scan-token") {
 				std::ifstream in(rest, std::ios::binary);
 				string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());

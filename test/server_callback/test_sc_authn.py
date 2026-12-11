@@ -459,6 +459,30 @@ def test_per_principal_cap(host, client, keycloak):
     assert r["ok"], "another principal is not affected"
 
 
+def test_a_session_quack_dropped_mid_sap_call_keeps_its_slot_until_the_call_ends(host, client, keycloak):
+    """Review F2 (I6/I7): quack drops a connection (DISCONNECT, lease loss) while its statement, and so
+    the execution guard around a SAP call, still runs. The registry must keep counting the slot until
+    the call has drained, or repeated disconnects let one principal run more SAP calls than its cap."""
+    h = host("--max-per-principal", "1", "--sweep-ms", "200")
+    c, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+    h.ok("arm sap.call 0")
+    wait = c.send_async({"op": "query", "sql": "SELECT * FROM gw.gwtest.sap(1)"})
+    assert h.ok("wait sap.call 1 30000") == ""
+    assert h.ok("disconnect-sessions") == "ok"
+    assert h.wait_for(lambda: h.live_quack_sessions() == 0, timeout=10)
+    time.sleep(6)  # past the bind grace (max(2 x sweep interval, 5 s)): the sweeper has seen it gone
+    assert [s["state"] for s in h.sessions()] == ["TERMINATING"], h.sessions()
+    _, r = connect(client, h, keycloak.token("alice"))
+    assert not r["ok"], "the running SAP call still holds alice's only slot"
+    assert "GW-A009" in r["error"], r
+    h.ok("release sap.call")
+    wait(30)
+    assert h.wait_for(lambda: h.sessions() == [], timeout=10), h.sessions()
+    _, r = connect(client, h, keycloak.token("alice"))
+    assert r["ok"], r
+
+
 # --- I6: expiry and termination -------------------------------------------------------------------
 
 
