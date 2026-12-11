@@ -670,3 +670,18 @@ TEST_CASE("JwksCache: OnFetchSuccess guards fetched_at_s against minor clock rew
 	const auto commit_ok = cache.CommitRefresh("k1", res, {MakeRsaJwk("k1")}, 1085);
 	CHECK(commit_ok);
 }
+
+TEST_CASE("JwksCache: CanReserveRefresh predicts TryReserveRefresh without reserving (review F5)",
+          "[jwks][cache][rate-limit]") {
+	JwksCache cache {kRefresh};
+	CHECK_FALSE(cache.CanReserveRefresh("k1", 1000, "u")); // nothing cached: no refresh of a hit
+	cache.OnFetchSuccess("k1", {MakeRsaJwk("k1")}, 1000, "u");
+	CHECK_FALSE(cache.CanReserveRefresh("k1", 1000, "u"));
+	CHECK_FALSE(cache.CanReserveRefresh("k1", 1000 + kRefresh - 1, "u"));
+	CHECK(cache.CanReserveRefresh("k1", 1000 + kRefresh, "u"));
+	CHECK(cache.CanReserveRefresh("k1", 1000 + kRefresh, "u")); // asking reserves nothing
+	CHECK_FALSE(cache.CanReserveRefresh("k1", 1000 + kRefresh, "other-uri"));
+	CHECK(cache.TryReserveRefresh("k1", 1000 + kRefresh, "u") != 0);
+	CHECK_FALSE(cache.CanReserveRefresh("k1", 1000 + kRefresh + 1, "u"));
+	CHECK_FALSE(cache.CanReserveRefresh("k1", 1000 + kRefresh - 10, "u")); // a minor clock rewind
+}

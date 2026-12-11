@@ -389,7 +389,9 @@ public:
 			if (left < std::chrono::milliseconds(50)) {
 				return std::nullopt;
 			}
-			DuckdbHttpClient http(left, left);
+			// review F6: `left` is also the total time for the request, not only per socket operation,
+			// so an endpoint that trickles bytes cannot hold the fetch past the deadline
+			DuckdbHttpClient http(left, left, left);
 			auto response = http.Get(url);
 			if (response && response->status_code < 500) {
 				return response;
@@ -450,6 +452,9 @@ public:
 		} catch (...) {
 			response = std::nullopt;
 		}
+		if (Clock::now() > deadline) {
+			response = std::nullopt; // review F6: an answer after the connect's deadline is not used
+		}
 		lock.lock();
 		issuer.fetching = false;
 		issuer.fetch_cv.notify_all();
@@ -485,20 +490,31 @@ quack_oauth::VerifyResult VerifyWithIssuer(QuackOauthServerState &state, IssuerR
 			cached = std::move(hit.keys);
 		}
 	}
+	std::unique_lock<std::mutex> lock(issuer.mu, std::defer_lock);
 	if (!cached.empty()) {
 		quack_oauth::JwksCache snapshot {kJwksMinRefreshS};
 		snapshot.OnFetchSuccess(kid, cached, now_s, issuer.config.jwks_uri);
-		NoNetworkHttpClient none;
+		NoNetworkHttpClient none; // the snapshot never refreshes: its throttle was just started
 		quack_oauth::ValidateContext vctx {none, snapshot, issuer.config.jwks_uri};
 		QUACK_OAUTH_PAUSE("jwks.verify");
 		auto result = quack_oauth::ValidateToken(token, opts, vctx);
-		if (!none.attempted) {
+		const bool key_unusable = result == quack_oauth::VerifyResult::InvalidSignature ||
+		                          result == quack_oauth::VerifyResult::UnusableKey ||
+		                          result == quack_oauth::VerifyResult::NoMatchingKey;
+		if (!key_unusable) {
 			return result;
 		}
-		// the cached keys did not settle it (a rotated key): refresh through the shared cache below
+		// Review F5: the cached keys did not verify it, so the issuer may have rotated the key material
+		// under the same kid. Take the shared path, which refreshes, but only when its throttle allows a
+		// refresh now: a forged signature then costs no locked re-verification.
+		lock.lock();
+		if (!issuer.jwks.CanFetchJwks(now_s) ||
+		    !issuer.jwks.CanReserveRefresh(kid, now_s, issuer.config.jwks_uri)) {
+			return result;
+		}
+	} else {
+		lock.lock();
 	}
-
-	std::unique_lock<std::mutex> lock(issuer.mu);
 	// A key the cache lacks may be on its way: wait for a running fetch instead of starting one the
 	// refresh throttle would refuse. A cached key needs no wait.
 	if (issuer.fetching &&
