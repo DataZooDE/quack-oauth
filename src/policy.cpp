@@ -9,11 +9,14 @@ namespace quack_oauth {
 
 namespace {
 
+// `any_scope` matches the token's scopes (`scope`, `scp`) and, explicitly, its roles (`roles` claim):
+// Entra app-only tokens carry only roles, and rules for them name the role (README "App-only flows").
 bool PrincipalHasAnyScope(const Principal &p, const std::vector<std::string> &any_of) {
 	if (any_of.empty())
 		return true; // "no scope constraint" matches anything
 	for (const auto &needle : any_of) {
-		if (std::find(p.scopes.begin(), p.scopes.end(), needle) != p.scopes.end()) {
+		if (std::find(p.scopes.begin(), p.scopes.end(), needle) != p.scopes.end() ||
+		    std::find(p.roles.begin(), p.roles.end(), needle) != p.roles.end()) {
 			return true;
 		}
 	}

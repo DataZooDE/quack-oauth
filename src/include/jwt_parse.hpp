@@ -6,6 +6,8 @@
 #include <string_view>
 #include <vector>
 
+#include "decision_cache.hpp"
+
 namespace quack_oauth {
 
 // Result of a parse-only JWT decode. Pure data; safe to copy, no I/O.
@@ -37,8 +39,8 @@ struct JwtParsed {
 
 	// App-role claims from the `roles` array. Used by Entra client_credentials
 	// flows (where the JWT carries no `scope`/`scp` -- only `roles`) and by
-	// Auth0-style RBAC. The Principal builder merges these into `scopes` so
-	// policy rules can match either delegated scopes or app roles uniformly.
+	// Auth0-style RBAC. Kept apart from the scopes: PrincipalFromJwt puts
+	// them into `Principal::roles` only.
 	std::vector<std::string> roles;
 };
 
@@ -56,5 +58,14 @@ struct JwtParsed {
 std::string_view StripBearerPrefix(std::string_view auth) noexcept;
 
 std::optional<JwtParsed> ParseJwt(std::string_view token);
+
+// The token's scopes: `scope` split on spaces, then `scp[]`, in token order.
+// Never includes `roles`.
+std::vector<std::string> ScopesFromJwt(const JwtParsed &jwt);
+
+// The authz Principal for a parsed JWT: `scopes` = ScopesFromJwt, `roles` =
+// the `roles` claim only. Policies that grant on either (the policy table's
+// `any_scope`, the default policy) check both fields explicitly.
+Principal PrincipalFromJwt(const JwtParsed &jwt);
 
 } // namespace quack_oauth

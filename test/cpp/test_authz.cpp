@@ -78,3 +78,13 @@ TEST_CASE("Default policy: deny reasons cite the missing scope", "[authz][defaul
 	      "default policy never permits administrative actions");
 	CHECK(EvaluateDefaultPolicy(reader, Action::Ddl).reason == "default policy never permits administrative actions");
 }
+
+TEST_CASE("Default policy: a role named quack:read grants read like the scope", "[authz][default-policy][roles]") {
+	// Roles are kept apart from scopes on the Principal; the default policy still honours either.
+	Principal p;
+	p.subject = "sp-12345";
+	p.roles = {"quack:read"};
+	REQUIRE(p.scopes.empty());
+	CHECK(EvaluateDefaultPolicy(p, Action::Scan).decision == Decision::Allow);
+	CHECK(EvaluateDefaultPolicy(p, Action::Insert).decision == Decision::Deny);
+}

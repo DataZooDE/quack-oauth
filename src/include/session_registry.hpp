@@ -29,7 +29,8 @@ struct SessionEntry {
 	std::string principal;
 	std::string issuer;
 	std::string subject;
-	std::vector<std::string> roles;
+	std::vector<std::string> roles;  // the token's `roles` claim only
+	std::vector<std::string> scopes; // `scope` (space-split), then `scp`; never merged into roles
 	int64_t iat_s = 0;
 	int64_t exp_s = 0;
 	int64_t created_ms = 0;

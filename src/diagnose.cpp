@@ -352,6 +352,7 @@ struct PrincipalRow {
 	string issuer;
 	vector<string> scopes;
 	int64_t exp = 0;
+	vector<string> roles;
 };
 
 struct CurrentPrincipalBindData : public TableFunctionData {
@@ -369,9 +370,10 @@ static unique_ptr<FunctionData> CurrentPrincipalBind(ClientContext &context, Tab
 #ifndef __EMSCRIPTEN__
 	PostHogTelemetry::Instance().RecordFunctionCall("quack_oauth_current_principal");
 #endif
-	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
-	                LogicalType::LIST(LogicalType::VARCHAR), LogicalType::BIGINT};
-	names = {"session_id", "subject", "issuer", "scopes", "exp"};
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR),
+	                LogicalType::BIGINT,  LogicalType::LIST(LogicalType::VARCHAR)};
+	names = {"session_id", "subject", "issuer", "scopes", "exp", "roles"};
 
 	auto data = make_uniq<CurrentPrincipalBindData>();
 	auto &state = GetQuackOauthSessionState(context);
@@ -385,6 +387,7 @@ static unique_ptr<FunctionData> CurrentPrincipalBind(ClientContext &context, Tab
 		row.issuer = principal.issuer;
 		row.scopes.assign(principal.scopes.begin(), principal.scopes.end());
 		row.exp = principal.exp;
+		row.roles.assign(principal.roles.begin(), principal.roles.end());
 		data->rows.push_back(std::move(row));
 	}
 	return std::move(data);
@@ -409,6 +412,11 @@ static void CurrentPrincipalScan(ClientContext &, TableFunctionInput &input, Dat
 			scope_vs.emplace_back(s);
 		output.data[3].SetValue(out_row, Value::LIST(LogicalType::VARCHAR, scope_vs));
 		output.data[4].SetValue(out_row, Value::BIGINT(row.exp));
+		vector<Value> role_vs;
+		role_vs.reserve(row.roles.size());
+		for (const auto &r : row.roles)
+			role_vs.emplace_back(r);
+		output.data[5].SetValue(out_row, Value::LIST(LogicalType::VARCHAR, role_vs));
 		state.cursor++;
 		out_row++;
 	}
@@ -442,7 +450,8 @@ void RegisterQuackOauthDiagnose(ExtensionLoader &loader) {
 		FunctionDescription desc;
 		desc.description = "Returns the current connection's authenticated principal as a typed table: "
 		                   "at most one row for the bound session_id with subject, issuer, scopes "
-		                   "(VARCHAR[]), and exp (BIGINT unix seconds). Populated by the "
+		                   "(VARCHAR[], the token's scope and scp), exp (BIGINT unix seconds) and roles "
+		                   "(VARCHAR[], the token's roles claim). Populated by the "
 		                   "native AuthenticateQuackOauthSession API. Useful for session "
 		                   "introspection -- e.g. `SELECT * FROM quack_oauth_current_principal() "
 		                   "WHERE exp < epoch(now())` shows stale entries that should be "

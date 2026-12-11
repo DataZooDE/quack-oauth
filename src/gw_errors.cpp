@@ -41,8 +41,9 @@ const Entry &Lookup(GwError e) {
 	     "Reconnect: ATTACH again with a fresh token."},
 	    {"GW-A013", "unavailable", "too many connection attempts from this source",
 	     "Wait a minute and try again."},
-	    {"GW-A014", "unauthenticated", "the token is not valid yet (nbf is in the future)",
-	     "Your clock or the identity provider's clock is off. Check the time on this machine."},
+	    {"GW-A014", "unauthenticated", "the token is not valid yet (issued in the future)",
+	     "The clocks of the gateway host and the identity provider differ by more than `clock_skew_s`. "
+	     "Sync the clocks (NTP)."},
 	    {"GW-A015", "unavailable", "the identity provider's signing keys could not be fetched",
 	     "Try again in a minute. If it persists, ask the gateway admin to run `erpl-gateway doctor`."},
 	    {"GW-A016", "unavailable", "the gateway restarted recently",

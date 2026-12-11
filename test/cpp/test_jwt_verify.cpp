@@ -151,6 +151,25 @@ TEST_CASE("VerifyJwt: not-yet-valid token is rejected", "[jwt][verify][nbf]") {
 	CHECK(VerifyJwt(token, k.jwk, BaseOpts(1700000000)) == VerifyResult::NotYetValid);
 }
 
+TEST_CASE("VerifyJwt: a token issued in the future is not yet valid, not expired", "[jwt][verify][iat]") {
+	const auto &k = GetTestKey();
+	// iat 10 minutes ahead of the verifier's clock, no nbf: the host's clock runs behind the IdP's.
+	const auto token = SignRs256(k, 1700003600, 1700000600, "https://idp.test", "api://quack");
+	CHECK(VerifyJwt(token, k.jwk, BaseOpts(1700000000)) == VerifyResult::NotYetValid);
+}
+
+TEST_CASE("VerifyJwt: an iat within the clock skew is accepted", "[jwt][verify][iat]") {
+	const auto &k = GetTestKey();
+	const auto token = SignRs256(k, 1700003600, 1700000030, "https://idp.test", "api://quack");
+	CHECK(VerifyJwt(token, k.jwk, BaseOpts(1700000000)) == VerifyResult::Ok);
+}
+
+TEST_CASE("VerifyJwt: an expired token whose iat is in the past stays expired", "[jwt][verify][iat][exp]") {
+	const auto &k = GetTestKey();
+	const auto token = SignRs256(k, 1699999000, 1699990000, "https://idp.test", "api://quack");
+	CHECK(VerifyJwt(token, k.jwk, BaseOpts(1700000000)) == VerifyResult::Expired);
+}
+
 TEST_CASE("VerifyJwt: wrong issuer", "[jwt][verify][iss]") {
 	const auto &k = GetTestKey();
 	const auto token = SignRs256(k, 1700003600, 1700000000, "https://other.idp", "api://quack");

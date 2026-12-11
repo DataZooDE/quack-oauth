@@ -85,6 +85,32 @@ def test_policy_is_asked_with_the_server_side_principal(host, client, keycloak):
     assert admin.query("SELECT * FROM gw.demo.secret()")["rows"] == [["42"]]
 
 
+def test_roles_and_scopes_are_kept_apart(host, client, keycloak):
+    """A token with `roles` and `scp` (Entra style): the principal's roles are the roles claim only, its
+    scopes `scope` + `scp`. A role that appears only as a scope grants nothing through the roles: alice
+    with scp=[gw-admin] is no admin and cannot call a gw-admin tool. A policy that wants scopes reads
+    QuackOauthPrincipal::scopes explicitly (`scope:<name>` in the test host's --tool list)."""
+    h = with_packs(host, "--tool", "demo.secret=gw-admin", "--tool", "hr.audit=scope:gw-admin")
+    h.query("CREATE MACRO hr.audit() AS TABLE SELECT 7 AS x")
+    token = keycloak.token("alice", client="erpl-gateway-scp")
+    c = claims(token)
+    assert c["scp"] == ["gw-admin"], c
+    assert "gw-user" in c["roles"] and "gw-admin" not in c["roles"], c
+    alice = connect(client, h, token)
+    [s] = h.sessions()
+    assert s["roles"] == c["roles"], s
+    assert s["scopes"] == c.get("scope", "").split() + ["gw-admin"], s
+    # not an admin: raw SQL is outside the grammar, the gw-admin tool is denied
+    assert_gw(raw(alice, "SELECT count(*) FROM main.private")["error"], "GW-A006", "forbidden")
+    assert_gw(alice.query("SELECT * FROM gw.demo.secret()")["error"], "GW-A005", "forbidden")
+    # roles still work, and a policy that asks for the scope explicitly gets it
+    assert alice.query("SELECT * FROM gw.demo.orders(1)")["ok"]
+    assert alice.query("SELECT * FROM gw.hr.audit()")["rows"] == [["7"]]
+    # the same user without the scp claim does not reach the scope-gated tool
+    plain = connect(client, h, keycloak.token("alice"))
+    assert_gw(plain.query("SELECT * FROM gw.hr.audit()")["error"], "GW-A005", "forbidden")
+
+
 @pytest.mark.parametrize(
     "sql",
     [

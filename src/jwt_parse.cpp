@@ -145,4 +145,31 @@ std::string_view StripBearerPrefix(std::string_view auth) noexcept {
 	return auth;
 }
 
+std::vector<std::string> ScopesFromJwt(const JwtParsed &jwt) {
+	std::vector<std::string> scopes;
+	std::size_t start = 0;
+	while (start < jwt.scope.size()) {
+		auto end = jwt.scope.find(' ', start);
+		if (end == std::string::npos) {
+			end = jwt.scope.size();
+		}
+		if (end > start) {
+			scopes.emplace_back(jwt.scope.substr(start, end - start));
+		}
+		start = end + 1;
+	}
+	scopes.insert(scopes.end(), jwt.scp.begin(), jwt.scp.end());
+	return scopes;
+}
+
+Principal PrincipalFromJwt(const JwtParsed &jwt) {
+	Principal p;
+	p.subject = jwt.subject;
+	p.issuer = jwt.issuer;
+	p.exp = jwt.exp;
+	p.scopes = ScopesFromJwt(jwt);
+	p.roles = jwt.roles;
+	return p;
+}
+
 } // namespace quack_oauth

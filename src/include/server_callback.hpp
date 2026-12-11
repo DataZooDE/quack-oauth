@@ -73,7 +73,8 @@ struct QuackOauthPrincipal {
 	string principal; // iss#sub
 	string issuer;
 	string subject;
-	vector<string> roles; // the token's roles and scopes, snapshot at authn
+	vector<string> roles;  // the token's `roles` claim only, snapshot at authn
+	vector<string> scopes; // its `scope` (space-split) and `scp`, snapshot at authn; never in roles
 	int64_t exp_s = 0;
 };
 
@@ -88,7 +89,7 @@ struct QuackOauthPolicy {
 	std::function<QuackOauthToolDecision(const QuackOauthPrincipal &, const string &pack, const string &tool)> tool;
 	// The pack schemas the principal may see in ATTACH introspection. Unset: none.
 	std::function<vector<string>(const QuackOauthPrincipal &)> visible_packs;
-	// Unset: the principal is an admin when its roles contain `admin_role`.
+	// Unset: the principal is an admin when its roles contain `admin_role` (roles only, never scopes).
 	std::function<bool(const QuackOauthPrincipal &)> is_admin;
 	string admin_role = "gw-admin";
 };

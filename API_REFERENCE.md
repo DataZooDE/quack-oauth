@@ -334,6 +334,20 @@ The `jwks_cache` detail string stably emits all 9 metrics across all states:
 
 ### Breaking Changes
 
+#### Roles kept apart from scopes (`quack_oauth_current_principal`, server-callback principal)
+The principal no longer merges scopes and roles. `roles` holds only the token's `roles` claim;
+`scopes` holds only `scope` (space-split) and `scp`.
+
+- `quack_oauth_current_principal()`: `scopes` no longer contains the `roles` claim; a new last
+  column `roles VARCHAR[]` (after `exp`) holds it. Queries that looked for a role in `scopes`
+  read `roles` instead. Authorization is unchanged: `any_scope` and the default policy match
+  either list.
+- Server-callback mode (`QuackOauthPrincipal`, `QuackOauthLiveSession`, `QuackOauthSessionInfo`):
+  `roles` no longer contains `scp` entries; they are in the new `scopes` field
+  (`QuackOauthLiveSession::Scopes()`). The default admin check (`QuackOauthPolicy::admin_role`)
+  matches roles only, so a scope named like the admin role no longer grants admin. A host
+  that authorizes on scopes reads `principal.scopes` explicitly.
+
 #### WebAssembly `idp_reachability` Status Rename
 In prior releases, WebAssembly builds reported `skipped_wasm` for the `idp_reachability` component in `quack_oauth_diagnose()`. This has been renamed to `unavailable_on_wasm` to distinguish unsupported platform environments from runtime configuration skips.
 
@@ -642,6 +656,8 @@ Scope-based, per R-S-8:
 | `quack:write` | `Attach`, `Scan`, `CopyTo`, `CopyFrom` (write implies read) |
 | `ServeAdmin`  | **never** granted by any scope        |
 
+A role of the same name (`roles` claim) counts like the scope.
+
 ### SQL-table policy (`policy_table` set)
 
 The policy lives in an operator-managed SQL table in the active
@@ -679,7 +695,7 @@ INSERT INTO main.quack_oauth_policies VALUES
 |-------------|-----------|--------------------|----------|
 | `priority`  | INTEGER   | NOT NULL — required | Rules sorted by ASC priority; first match wins. |
 | `subject`   | VARCHAR   | match any subject | Equality on `principal.subject`. |
-| `any_scope` | VARCHAR[] | no scope filter | Match if **any** element is in `principal.scopes`. |
+| `any_scope` | VARCHAR[] | no scope filter | Match if **any** element is in `principal.scopes` (`scope`, `scp`) or `principal.roles` (`roles` claim). |
 | `actions`   | VARCHAR[] | match any action | Match if `current_action` is in the list. Values must be one of `Attach` \| `Scan` \| `CopyTo` \| `CopyFrom` \| `ServeAdmin`. |
 | `allow`     | BOOLEAN   | NOT NULL — required | Decision when this rule matches. |
 

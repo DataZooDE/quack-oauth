@@ -346,12 +346,20 @@ static VerifyResult VerifyWithVerifier(const jwt::decoded_jwt<TraitsT> &decoded,
 
 	// jwt-cpp 0.7.x maps every time-based failure (exp-past, nbf-future,
 	// iat-future) to the same `token_expired` error code. Disambiguate
-	// by re-examining the relevant claims against the injected clock.
+	// by re-examining the relevant claims against the injected clock: a
+	// token issued in the future (the IdP's clock runs ahead of ours) is
+	// not valid yet, not expired.
 	using E = jwt::error::token_verification_error;
 	if (static_cast<E>(ec.value()) == E::token_expired) {
 		if (decoded.has_not_before()) {
 			const auto nbf = ToUnixSeconds(decoded.get_not_before());
 			if (opts.now_s + clamped_skew < nbf) {
+				return VerifyResult::NotYetValid;
+			}
+		}
+		if (decoded.has_issued_at()) {
+			const auto iat = ToUnixSeconds(decoded.get_issued_at());
+			if (opts.now_s + clamped_skew < iat) {
 				return VerifyResult::NotYetValid;
 			}
 		}

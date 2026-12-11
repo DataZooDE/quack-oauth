@@ -20,7 +20,8 @@ namespace quack_oauth {
 struct Principal {
 	std::string subject;             // sub
 	std::string issuer;              // iss
-	std::vector<std::string> scopes; // scope (space-split) ∪ scp[]
+	std::vector<std::string> scopes; // scope (space-split), then scp[]; never the roles claim
+	std::vector<std::string> roles;  // roles[] claim only (Entra app roles, Auth0 RBAC)
 	std::int64_t exp = 0;            // unix seconds
 };
 

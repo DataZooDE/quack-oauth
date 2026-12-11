@@ -37,14 +37,27 @@ constexpr const char *kFixtureArrayAudEntra =
 //            "roles":["quack.access","quack.admin"]}
 //
 // Shape Entra returns for client_credentials (app-only) tokens: NO
-// `scope`/`scp`, just `roles`. Drives the test for the Principal builder
-// merging `roles` into `scopes` so the policy table's `any_scope` predicate
-// can match Entra app roles.
+// `scope`/`scp`, just `roles`. The Principal builder keeps them in
+// `Principal::roles`; the policy table's `any_scope` predicate matches them
+// explicitly through that field.
 constexpr const char *kFixtureRolesOnlyEntraAppOnly =
     "eyJhbGciOiAiUlMyNTYiLCAidHlwIjogIkpXVCIsICJraWQiOiAia2V5LTMifQ."
     "eyJzdWIiOiAic3AtMTIzNDUiLCAiaXNzIjogImh0dHBzOi8vbG9naW4ubWljcm9zb2Z0b25saW5lLmNvbS90"
     "aWQvdjIuMCIsICJhdWQiOiAiYXBpOi8vcXVhY2siLCAiZXhwIjogMTczNTY4OTYwMCwgInJvbGVzIjogWyJx"
     "dWFjay5hY2Nlc3MiLCAicXVhY2suYWRtaW4iXX0.sig";
+
+// Header  : {"alg":"RS256","typ":"JWT","kid":"key-4"}
+// Payload : {"sub":"carol","iss":"https://login.microsoftonline.com/tid/v2.0",
+//            "aud":"api://quack","exp":1735689600,"scope":"openid quack:read",
+//            "scp":["quack.read"],"roles":["quack.admin"]}
+//
+// A token carrying all three: the Principal keeps `roles` apart from the
+// scopes (`scope` space-split, then `scp[]`).
+constexpr const char *kFixtureRolesAndScopes =
+    "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImtleS00In0."
+    "eyJzdWIiOiJjYXJvbCIsImlzcyI6Imh0dHBzOi8vbG9naW4ubWljcm9zb2Z0b25saW5lLmNvbS90aWQvdjIuMCIs"
+    "ImF1ZCI6ImFwaTovL3F1YWNrIiwiZXhwIjoxNzM1Njg5NjAwLCJzY29wZSI6Im9wZW5pZCBxdWFjazpyZWFkIiwi"
+    "c2NwIjpbInF1YWNrLnJlYWQiXSwicm9sZXMiOlsicXVhY2suYWRtaW4iXX0.sig";
 
 bool ContainsAudience(const JwtParsed &p, const std::string &needle) {
 	return std::find(p.audience.begin(), p.audience.end(), needle) != p.audience.end();
@@ -152,4 +165,31 @@ TEST_CASE("StripBearerPrefix normalizes Authorization headers and tokens", "[jwt
 	CHECK(quack_oauth::StripBearerPrefix("Bearer\veyJhbGciOi...\v") == "eyJhbGciOi...");
 	CHECK(quack_oauth::StripBearerPrefix("   ") == "");
 	CHECK(quack_oauth::StripBearerPrefix("") == "");
+}
+
+TEST_CASE("PrincipalFromJwt keeps roles apart from scopes", "[jwt][parse][roles][scope]") {
+	const auto p = ParseJwt(kFixtureRolesAndScopes);
+	REQUIRE(p.has_value());
+	const auto principal = quack_oauth::PrincipalFromJwt(*p);
+	CHECK(principal.subject == "carol");
+	CHECK(principal.issuer == "https://login.microsoftonline.com/tid/v2.0");
+	CHECK(principal.exp == 1735689600);
+	CHECK(principal.roles == std::vector<std::string> {"quack.admin"});
+	CHECK(principal.scopes == std::vector<std::string> {"openid", "quack:read", "quack.read"});
+	CHECK(quack_oauth::ScopesFromJwt(*p) == principal.scopes);
+}
+
+TEST_CASE("PrincipalFromJwt: an app-only token has roles and no scopes", "[jwt][parse][roles][entra]") {
+	const auto p = ParseJwt(kFixtureRolesOnlyEntraAppOnly);
+	REQUIRE(p.has_value());
+	const auto principal = quack_oauth::PrincipalFromJwt(*p);
+	CHECK(principal.roles == std::vector<std::string> {"quack.access", "quack.admin"});
+	CHECK(principal.scopes.empty());
+}
+
+TEST_CASE("ScopesFromJwt splits `scope` on runs of spaces", "[jwt][parse][scope]") {
+	JwtParsed p;
+	p.scope = "  a  b ";
+	p.scp = {"c"};
+	CHECK(quack_oauth::ScopesFromJwt(p) == std::vector<std::string> {"a", "b", "c"});
 }

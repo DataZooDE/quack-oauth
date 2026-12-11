@@ -31,8 +31,10 @@ const char *ActionName(Action a) {
 	return "unknown";
 }
 
+// A scope or, explicitly, a role of the same name (roles are kept apart from scopes on the Principal).
 static bool HasScope(const Principal &p, const std::string &needle) {
-	return std::find(p.scopes.begin(), p.scopes.end(), needle) != p.scopes.end();
+	return std::find(p.scopes.begin(), p.scopes.end(), needle) != p.scopes.end() ||
+	       std::find(p.roles.begin(), p.roles.end(), needle) != p.roles.end();
 }
 
 static PolicyOutcome Allow(const char *reason) {
