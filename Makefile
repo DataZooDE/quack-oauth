@@ -112,9 +112,12 @@ ci_config_test:
 QUACK_SOURCE_DIR ?=
 TEST_HOST_JOBS ?= 6
 
+# DuckDB's platform name for this machine: only its release file is fetched.
+QUACK_PLATFORM ?= $(shell uname -sm | awk '{os=tolower($$1); m=$$2; if (os ~ /mingw|msys|cygwin/) os="windows"; else if (os=="darwin") os="osx"; if (m=="x86_64") m="amd64"; else if (m=="aarch64") m="arm64"; print os "_" m}')
+
 .PHONY: quack_release
 quack_release:
-	uv run --no-project python scripts/fetch_quack_release.py
+	uv run --no-project python scripts/fetch_quack_release.py --platform $(QUACK_PLATFORM)
 
 .PHONY: test_host
 test_host: quack_release
@@ -126,8 +129,8 @@ test_host: quack_release
 .PHONY: server_callback_test
 server_callback_test: test_host
 	./build/test_host/quack_oauth_wire_test
-	QUACK_OAUTH_QUACK_EXTENSION=$(or $(QUACK_OAUTH_QUACK_EXTENSION),$(PROJ_DIR)build/quack_release/linux_amd64/quack.duckdb_extension) \
+	QUACK_OAUTH_QUACK_EXTENSION=$(or $(QUACK_OAUTH_QUACK_EXTENSION),$(PROJ_DIR)build/quack_release/$(QUACK_PLATFORM)/quack.duckdb_extension) \
 		./build/test_host/quack_oauth_guard_conformance
-	QUACK_OAUTH_QUACK_EXTENSION=$(or $(QUACK_OAUTH_QUACK_EXTENSION),$(PROJ_DIR)build/quack_release/linux_amd64/quack.duckdb_extension) \
+	QUACK_OAUTH_QUACK_EXTENSION=$(or $(QUACK_OAUTH_QUACK_EXTENSION),$(PROJ_DIR)build/quack_release/$(QUACK_PLATFORM)/quack.duckdb_extension) \
 		./build/test_host/quack_oauth_host_test
 	cd test/server_callback && uv run --frozen pytest $(PYTEST_ARGS)

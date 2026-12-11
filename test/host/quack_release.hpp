@@ -20,8 +20,11 @@ namespace quack_oauth_test {
 inline std::string Sha256File(const std::string &path) {
 	std::ifstream in(path, std::ios::binary);
 	if (!in) {
-		throw std::runtime_error("cannot read the quack release file " + path +
-		                         " (run scripts/fetch_quack_release.py, or set QUACK_OAUTH_QUACK_EXTENSION)");
+		throw std::runtime_error("cannot read the quack release file '" + path + "'" +
+		                         (std::getenv("QUACK_OAUTH_QUACK_EXTENSION") ? std::string()
+		                                                                     : " (QUACK_OAUTH_QUACK_EXTENSION is not set)") +
+		                         ": run `make quack_release` (scripts/fetch_quack_release.py) or set "
+		                         "QUACK_OAUTH_QUACK_EXTENSION to the file");
 	}
 	duckdb_mbedtls::MbedTlsWrapper::SHA256State state;
 	std::vector<char> buf(1 << 20);
@@ -50,10 +53,20 @@ inline const char *QuackPin(const std::string &platform) {
 	return nullptr;
 }
 
-// The path from --quack-extension, else $QUACK_OAUTH_QUACK_EXTENSION.
+#ifndef QUACK_OAUTH_SOURCE_ROOT
+#define QUACK_OAUTH_SOURCE_ROOT "."
+#endif
+
+// The path from --quack-extension, else $QUACK_OAUTH_QUACK_EXTENSION, else where
+// scripts/fetch_quack_release.py puts the file for this platform:
+// <repo>/build/quack_release/<DuckDB::Platform()>/quack.duckdb_extension.
 inline std::string DefaultQuackPath() {
 	auto env = std::getenv("QUACK_OAUTH_QUACK_EXTENSION");
-	return env ? std::string(env) : std::string();
+	if (env && *env) {
+		return std::string(env);
+	}
+	return std::string(QUACK_OAUTH_SOURCE_ROOT) + "/build/quack_release/" + duckdb::DuckDB::Platform() +
+	       "/quack.duckdb_extension";
 }
 
 // Verifies the file against its pin, then LOADs it. Throws on any mismatch or LOAD error.

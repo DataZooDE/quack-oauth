@@ -117,6 +117,10 @@ target_include_directories(quack_oauth_host_test PRIVATE
 target_compile_definitions(quack_oauth_host_test PRIVATE QUACK_OAUTH_TEST_HOOKS)
 target_link_libraries(quack_oauth_host_test PRIVATE duckdb_static)
 duckdb_link_extensions(quack_oauth_host_test PRIVATE ${TEST_HOST_EXTENSIONS} ${TEST_HOST_CAPABILITIES})
+# Where DefaultQuackPath looks when QUACK_OAUTH_QUACK_EXTENSION is not set.
+foreach(t quack_oauth_test_host quack_oauth_guard_conformance quack_oauth_host_test)
+  target_compile_definitions(${t} PRIVATE QUACK_OAUTH_SOURCE_ROOT="${QUACK_OAUTH_ROOT}")
+endforeach()
 if(WIN32)
   set_property(TARGET quack_oauth_guard_conformance quack_oauth_wire_test quack_oauth_host_test
                PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")

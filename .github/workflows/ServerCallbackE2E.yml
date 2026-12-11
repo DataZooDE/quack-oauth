@@ -55,8 +55,17 @@ jobs:
       - name: Build the test host
         run: make test_host TEST_HOST_JOBS=4 TEST_HOST_CMAKE_FLAGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
 
+      # The test binaries find quack at build/quack_release/<platform>/ (DefaultQuackPath); `make
+      # quack_release` (run by test_host) put it there. QUACK_OAUTH_QUACK_EXTENSION stays unset on
+      # purpose, so this also checks that default.
+      - name: quack wire messages
+        run: ./build/test_host/quack_oauth_wire_test
+
       - name: I4 parser-slot conformance
         run: ./build/test_host/quack_oauth_guard_conformance
+
+      - name: Host lifecycle and concurrency
+        run: ./build/test_host/quack_oauth_host_test
 
       - name: Server-callback E2E
         env:
