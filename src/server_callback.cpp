@@ -57,8 +57,8 @@ struct IssuerRuntime {
 	std::condition_variable fetch_cv;
 };
 
-[[noreturn]] void Deny(GwError error, const string &detail = string()) {
-	throw InvalidInputException(GwErrorText(error, detail));
+[[noreturn]] void Deny(GwError error, const string &detail = string(), const string &fix = string()) {
+	throw InvalidInputException(GwErrorText(error, detail, fix));
 }
 
 bool ConstantTimeEquals(const string &a, const string &b) {
@@ -344,10 +344,13 @@ void AuditDenied(QuackOauthServerState &state, const char *event, GwError error,
 	QuackOauthAudit(state, std::move(record), connection_id);
 }
 
+// `detail` goes to the audit only; `client_what` / `client_fix` replace the catalogue's <what> / <fix>
+// for the client (never a secret).
 [[noreturn]] void DenyAuthn(QuackOauthServerState &state, GwError error, const string &principal,
-                            const string &connection_id, const string &detail = string()) {
+                            const string &connection_id, const string &detail = string(),
+                            const string &client_what = string(), const string &client_fix = string()) {
 	AuditDenied(state, "authn_denied", error, principal, connection_id, detail);
-	Deny(error);
+	Deny(error, client_what, client_fix);
 }
 
 IssuerRuntime *FindIssuer(QuackOauthServerState &state, const string &iss) {
@@ -583,7 +586,10 @@ void Authenticate(QuackOauthServerState &state, const string &connection_id, con
 	// From here the claims are verified.
 	const string principal = parsed->issuer + "#" + parsed->subject;
 	if (parsed->exp - parsed->iat > state.config.max_token_lifetime_s) {
-		DenyAuthn(state, GwError::A002, principal, connection_id, "token lifetime exceeds max_token_lifetime_s");
+		DenyAuthn(state, GwError::A002, principal, connection_id, "token lifetime exceeds max_token_lifetime_s",
+		          "the token lives longer than this gateway accepts",
+		          "Ask the identity provider's admin to issue access tokens that live at most "
+		          "`identity.max_token_lifetime_s`.");
 	}
 	if (parsed->iat > now_s + std::min<int64_t>(state.config.clock_skew_s, 60)) {
 		DenyAuthn(state, GwError::A014, principal, connection_id, "token issued in the future");
@@ -612,11 +618,30 @@ void Authenticate(QuackOauthServerState &state, const string &connection_id, con
 	case quack_oauth::AdmitStatus::GlobalCap:
 		DenyAuthn(state, GwError::A009, principal, connection_id, "max_sessions");
 	case quack_oauth::AdmitStatus::PrincipalCap:
-		DenyAuthn(state, GwError::A009, principal, connection_id, "max_sessions_per_principal");
+		DenyAuthn(state, GwError::A009, principal, connection_id, "max_sessions_per_principal",
+		          "this principal is at its session limit",
+		          "Close one of your other sessions, or ask the admin to raise "
+		          "`identity.max_sessions_per_principal`.");
 	case quack_oauth::AdmitStatus::RevocationsFull:
-		DenyAuthn(state, GwError::A009, principal, connection_id, "revocation list full");
-	case quack_oauth::AdmitStatus::BeforeStart:
-		DenyAuthn(state, GwError::A003, principal, connection_id, "token issued before the gateway started");
+		DenyAuthn(state, GwError::A009, principal, connection_id, "revocation list full",
+		          "the gateway's revocation list is full",
+		          "Try again later, or ask the gateway admin to check the revocations (`identity.max_revocations`).");
+	case quack_oauth::AdmitStatus::BeforeStart: {
+		// Review F7 / owner decision 2026-12-11: within the restart window (start + skew still ahead) a
+		// fresh sign-in works once it has passed: say so, with the time (GW-A016). After it, only an old
+		// token gets here: it needs a fresh sign-in now (GW-A003).
+		const int64_t floor = state.config.min_iat_s + state.config.clock_skew_s;
+		const int64_t now = QuackOauthNowS();
+		if (now < floor) {
+			const int64_t wait_s = floor - now + 1; // iat has one-second resolution
+			DenyAuthn(state, GwError::A016, principal, connection_id, "token issued before the gateway started",
+			          string(),
+			          "Try again in " + std::to_string(wait_s) +
+			              " seconds with a fresh sign-in: run `%LOGIN%` and ATTACH again.");
+		}
+		DenyAuthn(state, GwError::A003, principal, connection_id, "token issued before the gateway started",
+		          "the token was issued before the gateway started");
+	}
 	}
 	QUACK_OAUTH_PAUSE("authn.after_bind");
 	QuackOauthAuditRecord ok;
@@ -710,10 +735,23 @@ string RunAuthorizationHooks(QuackOauthServerState &state, const QuackOauthPrinc
 		switch (decision.kind) {
 		case QuackOauthAuthzDecision::Kind::Allow:
 			break;
-		case QuackOauthAuthzDecision::Kind::Deny:
-			deny(decision.error, decision.detail.empty() ? "denied by an authorization hook" : decision.detail,
-			     decision.what);
+		case QuackOauthAuthzDecision::Kind::Deny: {
+			auto detail = decision.detail.empty() ? string("denied by an authorization hook") : decision.detail;
+			switch (decision.error) {
+			case GwError::A005:
+			case GwError::A006:
+			case GwError::A007:
+			case GwError::A008:
+			case GwError::A011:
+				deny(decision.error, detail, decision.what);
+				break;
+			default:
+				// Review F10: a hook may deny only with an authorization code a client can act on.
+				deny(GwError::A005,
+				     detail + " (hook denied with " + quack_oauth::GwErrorId(decision.error) + ", clamped)");
+			}
 			break;
+		}
 		case QuackOauthAuthzDecision::Kind::Rewrite: {
 			auto reason = CheckHookRewrite(decision.sql, admin, grammar);
 			if (!reason.empty()) {

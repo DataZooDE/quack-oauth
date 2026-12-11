@@ -86,8 +86,10 @@ struct QuackOauthServerConfig {
 	idx_t max_sessions = 256;
 	idx_t max_sessions_per_principal = 8;
 	int64_t idle_timeout_s = 3600;
-	// nbf skew, capped at 60 s (I2). exp is enforced without skew.
-	int64_t clock_skew_s = 60;
+	// nbf/iat skew, capped at 60 s (I2). exp is enforced without skew. Every "issued before" check widens
+	// by it, so for clock_skew_s after Start fresh tokens are refused too (GW-A016, "try again in N
+	// seconds"): owner decision 2026-12-11 lowered the default from 60 s to 5 s.
+	int64_t clock_skew_s = 5;
 	int64_t sweep_interval_ms = 1000;
 	// Longest token lifetime accepted (exp - iat), and how long a revocation is remembered: a token
 	// issued before a revocation has expired once this horizon has passed (I2, I6).
@@ -95,7 +97,8 @@ struct QuackOauthServerConfig {
 	// Revocations remembered at most; past it, authentication is refused (GW-A009) until old ones age
 	// out. A revoke itself is never refused and never evicts.
 	idx_t max_revocations = 4096;
-	// Tokens issued before this Unix second are refused (GW-A003): revocations live in memory only, so
+	// Tokens issued before this Unix second (plus clock_skew_s) are refused: GW-A016 while that point is
+	// still ahead, GW-A003 after it. Revocations live in memory only, so
 	// by default a restart forces a fresh sign-in. -1 = the time QuackOauthHost::Start runs; 0 = no
 	// limit (only for a host that persists revocations and re-applies them before serving).
 	int64_t min_iat_s = -1;
@@ -155,10 +158,11 @@ struct QuackOauthAuthzDecision {
 		d.sql = std::move(sql);
 		return d;
 	}
-	// `error` is shown to the client and written to the audit log as is. Use the authorization codes
-	// a client can act on: GW-A005 (forbidden), GW-A006 (not a tool / not allowed SQL), GW-A007,
-	// GW-A008 (session ended), GW-A011 (reserved function). Other codes mean something else to
-	// operators (A010 server token, A020 not serving, A001-A004 token problems) and must not be used.
+	// `error` is shown to the client and written to the audit log. Use the authorization codes a
+	// client can act on: GW-A005 (forbidden), GW-A006 (not a tool / not allowed SQL), GW-A007,
+	// GW-A008 (session ended), GW-A011 (reserved function). Any other code (A010 server token, A020
+	// not serving, A001-A004 token problems, ...) means something else to operators: it is replaced by
+	// GW-A005, and the audit detail notes the hook's code.
 	static QuackOauthAuthzDecision Deny(quack_oauth::GwError error, string what = string(), string detail = string()) {
 		QuackOauthAuthzDecision d;
 		d.kind = Kind::Deny;

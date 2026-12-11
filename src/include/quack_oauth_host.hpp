@@ -125,7 +125,8 @@ public:
 	// The URI quack actually bound (after port 0 resolution), e.g. quack:localhost:41234.
 	const string &ListenUri() const;
 	// `identity revoke <principal>`: ends every session of the principal and refuses tokens issued
-	// before now. Returns the number of sessions marked.
+	// before now. Returns the number of sessions marked. `principal` must be `<issuer>#<subject>` for a
+	// configured issuer; anything else throws InvalidInputException and revokes nothing.
 	idx_t Revoke(const string &principal);
 	vector<QuackOauthSessionInfo> Sessions();
 	// Runs one sweeper tick now (admin and tests). The background sweeper keeps running.

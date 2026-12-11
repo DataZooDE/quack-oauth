@@ -25,6 +25,7 @@ enum class GwError {
 	A013, // connect rate limit (reserved until the G-M3 ingress)
 	A014, // nbf in the future beyond skew
 	A015, // the identity provider's keys could not be fetched (not in the v3 stub; see the PR)
+	A016, // the gateway restarted recently: tokens issued before start + skew are refused (retry later)
 	A020, // callback settings not ours, or drifted
 };
 
@@ -32,9 +33,10 @@ enum class GwError {
 const char *GwErrorId(GwError e);
 // "unauthenticated" | "forbidden" | "unavailable"
 const char *GwErrorCode(GwError e);
-// The full client-visible text. `detail`, when given, replaces the default <what>; it must never
-// carry a token, a connection id or raw validator output.
-std::string GwErrorText(GwError e, const std::string &detail = std::string());
+// The full client-visible text. `detail`, when given, replaces the default <what>, and `fix` the
+// default <fix> (where one denial needs a more specific fix; "%LOGIN%" is substituted there too). Neither
+// may carry a token, a connection id or raw validator output.
+std::string GwErrorText(GwError e, const std::string &detail = std::string(), const std::string &fix = std::string());
 
 // The login command the fix texts point at. The gateway sets it once at start.
 void SetGwLoginCommand(const std::string &command);

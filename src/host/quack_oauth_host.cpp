@@ -174,12 +174,6 @@ string ReadSetting(DatabaseInstance &db, const string &name) {
 	return value.ToString();
 }
 
-void RunHostSql(Connection &connection, const string &sql) {
-	auto result = connection.Query(sql);
-	if (result->HasError()) {
-		throw InvalidInputException(GwErrorText(GwError::A020, "the gateway could not configure quack"));
-	}
-}
 
 // A result drained into rows (DuckDB 2.0 results stream). `error` is set instead of throwing.
 struct Rows {
@@ -232,7 +226,11 @@ Rows Run(Connection &connection, const string &sql, vector<Value> values) {
 	return result;
 }
 
-[[noreturn]] void RefuseToServe(QuackOauthServerState *state, const string &detail, const string &client_what) {
+// Every refusal to start serving: audited (serving_refused) and thrown as GW-A020. `client_what` is
+// what the operator reads; `fix` replaces the catalogue's "Internal: ..." fix where the cause is the
+// operator's configuration, not drift or an attack (review F8).
+[[noreturn]] void RefuseToServe(QuackOauthServerState *state, const string &detail, const string &client_what,
+                                const string &fix = string()) {
 	if (state) {
 		QuackOauthAuditRecord record;
 		record.event = "serving_refused";
@@ -241,7 +239,28 @@ Rows Run(Connection &connection, const string &sql, vector<Value> values) {
 		record.detail = detail;
 		QuackOauthAudit(*state, record, string());
 	}
-	throw InvalidInputException(GwErrorText(GwError::A020, client_what));
+	throw InvalidInputException(GwErrorText(GwError::A020, client_what, fix));
+}
+
+constexpr const char *kListenerConfigFix = "Fix the gateway's quack listener settings (listen.quack) and start it again.";
+
+// quack's error text, with the server token taken out wherever it appears (I1): quack_serve gets the
+// token as a parameter, and its errors must never carry it into the audit or an exception.
+string Redacted(string text, const string &token) {
+	if (!token.empty()) {
+		for (size_t pos = 0; (pos = text.find(token, pos)) != string::npos;) {
+			text.replace(pos, token.size(), "<redacted>");
+		}
+	}
+	return text;
+}
+
+void RunHostSql(QuackOauthServerState *state, Connection &connection, const string &sql) {
+	auto result = connection.Query(sql);
+	if (result->HasError()) {
+		RefuseToServe(state, "configuring quack failed: " + sql + ": " + result->GetError(),
+		              "the gateway could not configure quack: " + result->GetError());
+	}
 }
 
 } // namespace
@@ -431,14 +450,16 @@ void QuackOauthHost::StartInternal() {
 		auto parsed = Run(*host_connection, "SELECT u.host, u.port, u.ipv6 FROM (SELECT quack_uri_parser($1, $2) AS u)",
 		                  {Value(options.listen_uri), Value::BOOLEAN(options.tls)});
 		if (!parsed.error.empty() || parsed.rows.size() != 1) {
-			throw InvalidInputException(GwErrorText(GwError::A020, "the quack listen URI is not valid"));
+			RefuseToServe(state.get(), "quack_uri_parser failed: " + parsed.error,
+			              "the quack listen URI is not valid: " + parsed.error, kListenerConfigFix);
 		}
 		auto host = parsed.rows[0][0].ToString();
 		auto lower = StringUtil::Lower(host);
 		bool local = lower == "localhost" || host == "127.0.0.1" || host == "::1";
 		if (!options.tls && !local) {
-			throw InvalidInputException(GwErrorText(
-			    GwError::A020, "quack may listen on a non-loopback address only with TLS (listen.quack.tls)"));
+			RefuseToServe(state.get(), "plain-text listener on a non-loopback address",
+			              "quack may listen on a non-loopback address only with TLS (listen.quack.tls)",
+			              kListenerConfigFix);
 		}
 		bool ipv6 = parsed.rows[0][2].GetValue<bool>();
 		if (host == "0.0.0.0" || host.empty()) {
@@ -452,26 +473,26 @@ void QuackOauthHost::StartInternal() {
 		// I0: ours, set once. I6: no reconnect cache, short result TTL. I7: the HTTP pool outgrows the
 		// session cap, so slow FETCHes cannot starve new connects.
 		auto pool = 2 * QuackOauthConfig(*state).max_sessions + 32;
-		RunHostSql(*host_connection, StringUtil::Format("SET GLOBAL quack_authentication_function = '%s'",
+		RunHostSql(state.get(), *host_connection, StringUtil::Format("SET GLOBAL quack_authentication_function = '%s'",
 		                                                QUACK_OAUTH_AUTHN_FUNCTION));
-		RunHostSql(*host_connection, StringUtil::Format("SET GLOBAL quack_authorization_function = '%s'",
+		RunHostSql(state.get(), *host_connection, StringUtil::Format("SET GLOBAL quack_authorization_function = '%s'",
 		                                                QUACK_OAUTH_AUTHZ_FUNCTION));
-		RunHostSql(*host_connection, "SET GLOBAL quack_enable_reconnects = false");
-		RunHostSql(*host_connection,
+		RunHostSql(state.get(), *host_connection, "SET GLOBAL quack_enable_reconnects = false");
+		RunHostSql(state.get(), *host_connection,
 		           StringUtil::Format("SET GLOBAL quack_result_ttl = %lld", (long long)options.result_ttl_s));
-		RunHostSql(*host_connection,
+		RunHostSql(state.get(), *host_connection,
 		           StringUtil::Format("SET GLOBAL quack_server_max_connections = %llu", (unsigned long long)pool));
 #ifdef QUACK_OAUTH_TEST_HOOKS
 		if (std::getenv("QUACK_OAUTH_TEST_SABOTAGE_START")) {
-			RunHostSql(*host_connection, "SET GLOBAL quack_authorization_function = 'quack_nop_authorization'");
+			RunHostSql(state.get(), *host_connection, "SET GLOBAL quack_authorization_function = 'quack_nop_authorization'");
 		}
 #endif
 		// Settings change through gateway.yaml and a restart only: no session can change any.
-		RunHostSql(*host_connection, "SET GLOBAL lock_configuration = true");
+		RunHostSql(state.get(), *host_connection, "SET GLOBAL lock_configuration = true");
 
 		string which;
 		if (!CallbacksAreOurs(which)) {
-			RefuseToServe(state.get(), which + " is not the gateway's at start", string());
+			RefuseToServe(state.get(), which + " is not the gateway's at start", which + " is not the gateway's");
 		}
 
 		// I1 (§8): the token reaches quack as a bound parameter of quack_serve on the host's own
@@ -490,7 +511,10 @@ void QuackOauthHost::StartInternal() {
 		serve_sql += ")";
 		auto served = Run(*host_connection, serve_sql, std::move(args));
 		if (!served.error.empty() || served.rows.size() != 1) {
-			throw InvalidInputException(GwErrorText(GwError::A020, "the gateway could not start quack"));
+			// review F8: quack's own reason (a port in use, a certificate it cannot read), token removed
+			auto reason = Redacted(served.error.empty() ? "quack_serve returned no listener" : served.error, token);
+			RefuseToServe(state.get(), "quack_serve failed: " + reason, "the gateway could not start quack: " + reason,
+			              kListenerConfigFix);
 		}
 		listen_uri = served.rows[0][0].ToString();
 		created = true;
@@ -498,7 +522,8 @@ void QuackOauthHost::StartInternal() {
 		auto port_rows = Run(*host_connection, "SELECT (quack_uri_parser($1, $2)).port",
 		                     {Value(listen_uri), Value::BOOLEAN(options.tls)});
 		if (!port_rows.error.empty() || port_rows.rows.size() != 1) {
-			throw InvalidInputException(GwErrorText(GwError::A020, "the gateway could not start quack"));
+			RefuseToServe(state.get(), "quack_uri_parser failed on " + listen_uri + ": " + port_rows.error,
+			              "the gateway could not read quack's listen address");
 		}
 		self_port = port_rows.rows[0][0].GetValue<int32_t>();
 		serving = true;
@@ -849,6 +874,19 @@ void QuackOauthHost::TickLocked(vector<Termination> &out, QuackOauthAuditBuffer 
 }
 
 idx_t QuackOauthHost::Revoke(const string &principal) {
+	// Review F9: only `<configured issuer>#<sub>` can ever be bound; anything else (a typo) would take a
+	// revocation slot for nothing, and enough of them refuse every sign-in (GW-A009).
+	bool known = false;
+	for (auto &issuer : QuackOauthConfig(*state).issuers) {
+		if (principal.size() > issuer.issuer.size() + 1 && StringUtil::StartsWith(principal, issuer.issuer + "#")) {
+			known = true;
+		}
+	}
+	if (!known) {
+		throw InvalidInputException("quack_oauth: '%s' is not a principal of a configured issuer (expected "
+		                            "<issuer>#<subject>); nothing was revoked",
+		                            principal);
+	}
 	auto ids = QuackOauthRegistry(*state).Revoke(principal, QuackOauthNowS());
 	QuackOauthAuditRecord record;
 	record.event = "identity_revoked";

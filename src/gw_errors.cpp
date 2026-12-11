@@ -45,6 +45,8 @@ const Entry &Lookup(GwError e) {
 	     "Your clock or the identity provider's clock is off. Check the time on this machine."},
 	    {"GW-A015", "unavailable", "the identity provider's signing keys could not be fetched",
 	     "Try again in a minute. If it persists, ask the gateway admin to run `erpl-gateway doctor`."},
+	    {"GW-A016", "unavailable", "the gateway restarted recently",
+	     "Try again in a few seconds with a fresh sign-in: run `%LOGIN%` and ATTACH again."},
 	    {"GW-A020", "unavailable", "the quack callback settings are not the gateway's",
 	     "Internal: the gateway refuses to serve. Report it and check the audit log."},
 	};
@@ -76,9 +78,9 @@ void SetGwLoginCommand(const std::string &command) {
 	LoginCommand() = command;
 }
 
-std::string GwErrorText(GwError e, const std::string &detail) {
+std::string GwErrorText(GwError e, const std::string &detail, const std::string &fix_override) {
 	const auto &entry = Lookup(e);
-	std::string fix = entry.fix;
+	std::string fix = fix_override.empty() ? std::string(entry.fix) : fix_override;
 	{
 		std::lock_guard<std::mutex> guard(LoginMutex());
 		const std::string marker = "%LOGIN%";

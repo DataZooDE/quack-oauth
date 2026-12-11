@@ -863,7 +863,7 @@ def test_forced_server_removal_waits_for_the_tick_and_is_noticed(host, client, k
     assert r["ok"], r
     h.ok("arm tick.after_list 0")
     # `sweep` would block the command loop; a revoke wakes the background sweeper instead.
-    h.ok("revoke nobody#0")
+    h.ok(f"revoke {keycloak.issuer}#nobody")
     assert h.ok("wait tick.after_list 1 30000") == ""
     h.ok("force-stop-async")
     time.sleep(0.5)
