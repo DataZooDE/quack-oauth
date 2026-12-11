@@ -54,6 +54,9 @@ struct QuackOauthSessionInfo {
 //      IssuerRuntime::mu (released across the JWKS fetch), QuackOauthHost::cleanup_mu (released before a
 //      connection is destroyed), the audit sink's lock, the hooks snapshot lock, the per-database
 //      state map lock.
+// B7 hooks run on quack's request threads with no host lock held, and must not call back into the
+// host: Stop, StopQuackServer, SweepNow and RegisterAuthorizationHook refuse a call from a hook
+// (thread-local check, QuackOauthHookReentry) and the statement fails closed (GW-A005).
 // No QuackConnection is destroyed under tick_mu (F8): Tick collects them and releases them after
 // unlocking. StopServer under tick_mu is cheap: quack closes the listener and destroys the server
 // on a detached thread.
@@ -84,6 +87,8 @@ public:
 	// Returns whether quack still had the server. Nothing else may call quack's StopServer (and
 	// quack_stop is denied to every session by I4).
 	bool StopQuackServer(const string &reason);
+	// B7: adds a host authorization hook (see server_callback.hpp). Safe while serving.
+	void RegisterAuthorizationHook(QuackOauthAuthorizationHook hook);
 	// The gateway's own connection, marked as gw_host_context (I4).
 	Connection &HostConnection();
 	QuackOauthServerState &State();
@@ -93,6 +98,7 @@ public:
 private:
 	QuackOauthHost(DatabaseInstance &db, QuackOauthHostOptions options);
 	void StartInternal();
+	void StopInternal();
 	void SweeperLoop();
 	void Tick();
 	// Under tick_mu. Connections to tear down go to `doomed_here`, released after tick_mu (F8).

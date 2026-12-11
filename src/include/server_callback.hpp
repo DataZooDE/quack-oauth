@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdexcept>
+
 // Server-callback mode (erpl-gateway IDENTITY-CONTRACT v3, I0-I8).
 //
 // quack 3bc63c0 runs `SELECT <quack_authentication_function>(id, auth, server_token)` when a client
@@ -138,6 +140,72 @@ int64_t QuackOauthNowMs();
 int64_t QuackOauthNowS();
 
 void RegisterQuackOauthServerCallbacks(ExtensionLoader &loader);
+
+// B7: a host authorization hook. It runs on every statement that passed quack-oauth's own checks
+// (registry, I4 deny by kind, §3 grammar and policy), for admins and non-admins, but not on the
+// pinned ATTACH introspection (already rewritten). It can only narrow: allow, rewrite, or deny.
+struct QuackOauthAuthzContext {
+	const QuackOauthPrincipal &principal;
+	bool admin;
+	const string &sql; // the statement as it would run (after earlier hooks)
+	string pack;       // non-admin tool call: the tool's schema and name, as written; empty otherwise
+	string tool;
+};
+
+struct QuackOauthAuthzDecision {
+	enum class Kind { Allow, Rewrite, Deny };
+	Kind kind = Kind::Allow;
+	string sql;                                     // Rewrite: the statement to run instead
+	quack_oauth::GwError error = quack_oauth::GwError::A005; // Deny: the GW id the client sees
+	string what;                                    // Deny: replaces the catalogue's <what>; empty: keep it
+	string detail;                                  // audit only, never shown to the client
+
+	static QuackOauthAuthzDecision Allow() {
+		return QuackOauthAuthzDecision();
+	}
+	static QuackOauthAuthzDecision Rewrite(string sql) {
+		QuackOauthAuthzDecision d;
+		d.kind = Kind::Rewrite;
+		d.sql = std::move(sql);
+		return d;
+	}
+	static QuackOauthAuthzDecision Deny(quack_oauth::GwError error, string what = string(), string detail = string()) {
+		QuackOauthAuthzDecision d;
+		d.kind = Kind::Deny;
+		d.error = error;
+		d.what = std::move(what);
+		d.detail = std::move(detail);
+		return d;
+	}
+};
+
+// Called on quack's request threads, concurrently; must be thread-safe. A rewrite is checked again
+// exactly like client SQL (I4 deny by kind; for non-admins one statement in the §3 grammar calling
+// the same pack.tool); a rewrite that fails is refused with GW-A006, a hook that throws with GW-A005.
+// A hook must not call back into the host (F8): QuackOauthHost::Stop, StopQuackServer, SweepNow and
+// RegisterAuthorizationHook throw QuackOauthHookReentry when called from a hook on its thread, and
+// the statement is refused with GW-A005 even if the hook swallows that error. A hook must not run SQL
+// that reaches the callbacks either (that cannot be detected per thread).
+//
+// A hook must also not block on anything the gateway's own connection or the sweeper may hold.
+using QuackOauthAuthorizationHook = std::function<QuackOauthAuthzDecision(const QuackOauthAuthzContext &)>;
+
+// Thrown by the host methods a hook must not call (see above).
+class QuackOauthHookReentry : public std::runtime_error {
+public:
+	explicit QuackOauthHookReentry(const string &method)
+	    : std::runtime_error("quack_oauth: " + method + " must not be called from an authorization hook") {
+	}
+};
+
+// True while an authorization hook runs on this thread. Host methods call RefuseFromHook first.
+bool QuackOauthInAuthorizationHook();
+// Throws QuackOauthHookReentry (and marks the running hook's statement refused) when called from a hook.
+void QuackOauthRefuseFromHook(const char *method);
+
+// Appends `hook`; hooks run in registration order, each on the previous one's rewrite. Safe while
+// serving: a statement uses the hook list as it was when its authorization started.
+void RegisterAuthorizationHook(QuackOauthServerState &state, QuackOauthAuthorizationHook hook);
 
 // I4 primary barrier: in server-callback mode, quack-oauth's session and principal functions run only
 // on a context the host marked (gw_host_context). Throws GW-A011 otherwise; a no-op when server-

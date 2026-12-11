@@ -12,6 +12,7 @@
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/vector.hpp"
@@ -120,7 +121,48 @@ public:
 	vector<unique_ptr<IssuerRuntime>> issuers;
 	std::mutex wake_mu;
 	std::function<void()> wakeup;
+	// B7 host hooks, copy-on-write: Authorize takes a snapshot.
+	std::mutex hooks_mu;
+	shared_ptr<const vector<QuackOauthAuthorizationHook>> hooks = make_shared_ptr<vector<QuackOauthAuthorizationHook>>();
 };
+
+namespace {
+thread_local bool tl_in_hook = false;
+thread_local bool tl_hook_reentered = false;
+
+// Marks this thread as running a hook for the hook call's lifetime (exception-safe).
+struct InHookScope {
+	InHookScope() {
+		tl_in_hook = true;
+		tl_hook_reentered = false;
+	}
+	~InHookScope() {
+		tl_in_hook = false;
+	}
+};
+} // namespace
+
+bool QuackOauthInAuthorizationHook() {
+	return tl_in_hook;
+}
+
+void QuackOauthRefuseFromHook(const char *method) {
+	if (tl_in_hook) {
+		tl_hook_reentered = true;
+		throw QuackOauthHookReentry(method);
+	}
+}
+
+void RegisterAuthorizationHook(QuackOauthServerState &state, QuackOauthAuthorizationHook hook) {
+	QuackOauthRefuseFromHook("RegisterAuthorizationHook");
+	if (!hook) {
+		throw InvalidInputException("quack_oauth: an authorization hook must be callable");
+	}
+	std::lock_guard<std::mutex> guard(state.hooks_mu);
+	auto next = make_shared_ptr<vector<QuackOauthAuthorizationHook>>(*state.hooks);
+	next->push_back(std::move(hook));
+	state.hooks = std::move(next);
+}
 
 int64_t QuackOauthNowMs() {
 	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -441,6 +483,83 @@ void Authenticate(QuackOauthServerState &state, const string &connection_id, con
 	QuackOauthAudit(state, std::move(ok), connection_id);
 }
 
+// B7: a hook's rewrite is client SQL again: I4 deny by kind for everyone; for non-admins one
+// statement of the same §3 kind, calling the same pack.tool. Returns the reason it fails, or "".
+string CheckHookRewrite(const string &rewrite, bool admin, const quack_oauth::GrammarVerdict &original) {
+	quack_oauth::ParsedStatements statements;
+	if (!quack_oauth::ParseRequest(rewrite, statements) || statements.empty()) {
+		return "does not parse";
+	}
+	auto verdict = quack_oauth::CheckDenyByKind(statements);
+	if (!verdict.allowed) {
+		return verdict.detail;
+	}
+	if (admin) {
+		return string();
+	}
+	if (statements.size() != 1) {
+		return "several statements";
+	}
+	auto grammar = quack_oauth::CheckNonAdminGrammar(*statements[0]);
+	if (grammar.kind != original.kind) {
+		return grammar.kind == quack_oauth::GrammarVerdict::Kind::Reject ? grammar.detail : "another kind of statement";
+	}
+	if (grammar.kind == quack_oauth::GrammarVerdict::Kind::ToolCall &&
+	    (!StringUtil::CIEquals(grammar.pack, original.pack) || !StringUtil::CIEquals(grammar.tool, original.tool))) {
+		return "calls another tool";
+	}
+	return string();
+}
+
+template <class DENY>
+string RunAuthorizationHooks(QuackOauthServerState &state, const QuackOauthPrincipal &who, bool admin,
+                             const quack_oauth::GrammarVerdict &grammar, const string &sql, DENY &deny) {
+	shared_ptr<const vector<QuackOauthAuthorizationHook>> hooks;
+	{
+		std::lock_guard<std::mutex> guard(state.hooks_mu);
+		hooks = state.hooks;
+	}
+	string effective = sql;
+	for (auto &hook : *hooks) {
+		QuackOauthAuthzDecision decision;
+		bool failed = false;
+		bool reentered = false;
+		{
+			InHookScope scope;
+			try {
+				QuackOauthAuthzContext ctx {who, admin, effective, grammar.pack, grammar.tool};
+				decision = hook(ctx);
+			} catch (...) {
+				failed = true;
+			}
+			reentered = tl_hook_reentered; // also when the hook swallowed the QuackOauthHookReentry
+		}
+		if (reentered) {
+			deny(GwError::A005, "authorization hook re-entered the host");
+		}
+		if (failed) {
+			deny(GwError::A005, "authorization hook failed");
+		}
+		switch (decision.kind) {
+		case QuackOauthAuthzDecision::Kind::Allow:
+			break;
+		case QuackOauthAuthzDecision::Kind::Deny:
+			deny(decision.error, decision.detail.empty() ? "denied by an authorization hook" : decision.detail,
+			     decision.what);
+			break;
+		case QuackOauthAuthzDecision::Kind::Rewrite: {
+			auto reason = CheckHookRewrite(decision.sql, admin, grammar);
+			if (!reason.empty()) {
+				deny(GwError::A006, "authorization hook rewrite rejected: " + reason);
+			}
+			effective = decision.sql;
+			break;
+		}
+		}
+	}
+	return effective;
+}
+
 string Authorize(QuackOauthServerState &state, const string &connection_id, const string &sql) {
 	quack_oauth::SessionEntry entry;
 	auto status = state.registry.Touch(connection_id, QuackOauthNowS(), QuackOauthNowMs(), &entry);
@@ -494,24 +613,29 @@ string Authorize(QuackOauthServerState &state, const string &connection_id, cons
 		record.principal = entry.principal;
 		record.detail = introspection == 0 ? "schemas" : "tables";
 		QuackOauthAudit(state, std::move(record), connection_id);
-	} else if (!admin) {
-		// §3: the closed grammar for non-admins.
-		if (statements.size() != 1) {
-			deny(GwError::A007, "several statements");
-		}
-		auto grammar = quack_oauth::CheckNonAdminGrammar(*statements[0]);
-		if (grammar.kind == quack_oauth::GrammarVerdict::Kind::Reject) {
-			deny(GwError::A006, grammar.detail);
-		}
-		if (grammar.kind == quack_oauth::GrammarVerdict::Kind::ToolCall) {
-			auto decision = policy.tool ? policy.tool(who, grammar.pack, grammar.tool) : QuackOauthToolDecision::NotATool;
-			if (decision == QuackOauthToolDecision::NotATool) {
-				deny(GwError::A006, "not a registered tool: " + grammar.pack + "." + grammar.tool);
+	} else {
+		quack_oauth::GrammarVerdict grammar;
+		if (!admin) {
+			// §3: the closed grammar for non-admins.
+			if (statements.size() != 1) {
+				deny(GwError::A007, "several statements");
 			}
-			if (decision == QuackOauthToolDecision::Denied) {
-				deny(GwError::A005, "policy denies " + grammar.pack + "." + grammar.tool);
+			grammar = quack_oauth::CheckNonAdminGrammar(*statements[0]);
+			if (grammar.kind == quack_oauth::GrammarVerdict::Kind::Reject) {
+				deny(GwError::A006, grammar.detail);
+			}
+			if (grammar.kind == quack_oauth::GrammarVerdict::Kind::ToolCall) {
+				auto decision = policy.tool ? policy.tool(who, grammar.pack, grammar.tool)
+				                            : QuackOauthToolDecision::NotATool;
+				if (decision == QuackOauthToolDecision::NotATool) {
+					deny(GwError::A006, "not a registered tool: " + grammar.pack + "." + grammar.tool);
+				}
+				if (decision == QuackOauthToolDecision::Denied) {
+					deny(GwError::A005, "policy denies " + grammar.pack + "." + grammar.tool);
+				}
 			}
 		}
+		effective = RunAuthorizationHooks(state, who, admin, grammar, sql, deny);
 	}
 	QUACK_OAUTH_PAUSE("authz.before_return");
 	return effective;
