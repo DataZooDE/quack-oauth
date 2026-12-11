@@ -1020,3 +1020,56 @@ def test_signature_verification_runs_outside_the_issuer_lock(host, client, keycl
     h.ok("release jwks.verify")  # never leave a connect parked, whatever happened
     assert ra is not None, "the second connect could not verify while the first was verifying"
     assert ra["ok"] and rb["ok"], (ra, rb)
+
+
+# --- second-opinion review F5/F6: JWKS key rotation and a slow JWKS endpoint ------------------------
+
+
+def test_same_kid_key_rotation_refreshes_the_jwks(host, client, keycloak):
+    """Review F5: an identity provider that rotates the key material under the same kid. Once the
+    refresh throttle (30 s per kid) allows it, a token signed with the new key must refresh the JWKS
+    and be accepted; forged signatures must not refresh it again within the throttle."""
+    from jwks_stub import JwksStub
+
+    stub = JwksStub()
+    try:
+        h = host("--issuer", stub.issuer_arg(), issuer=False)
+        _, r = connect(client, h, stub.token("alice"))
+        assert r["ok"], r
+        assert stub.fetches == 1
+        old_key = stub.key
+        stub.rotate()
+        time.sleep(31)  # past the per-kid refresh throttle
+        _, r = connect(client, h, stub.token("alice"))
+        assert r["ok"], f"a same-kid rotation must refresh the cached keys: {r}"
+        assert stub.fetches == 2
+        for _ in range(3):  # tokens with a stale (or forged) signature: refused, no fetch storm
+            _, r = connect(client, h, stub.token("mallory", sign_with=old_key))
+            assert_gw(r["error"], "GW-A002", "unauthenticated")
+        assert stub.fetches == 2
+    finally:
+        stub.close()
+
+
+def test_a_trickling_jwks_endpoint_costs_a_connect_at_most_jwks_wait_ms(host, client, keycloak):
+    """Review F6: jwks_wait_ms is a total deadline. An endpoint that sends one byte at a time, each
+    within any per-read timeout, must not keep the fetch (and the issuer's single flight) open."""
+    from jwks_stub import JwksStub
+
+    stub = JwksStub()
+    stub.trickle = True
+    try:
+        h = host("--issuer", stub.issuer_arg(), "--jwks-wait-ms", "2000", issuer=False)
+        t0 = time.time()
+        r = client().attach(h.uri, stub.token("alice"))
+        took = time.time() - t0
+        assert_gw(r["error"], "GW-A015", "unavailable")
+        assert took < 4.5, took
+        # the single flight is free again: the next connect does not wait for the first fetch
+        stub.trickle = False
+        time.sleep(2.1)  # the global fetch budget (one per 2 s)
+        _, r = connect(client, h, stub.token("alice"))
+        assert r["ok"], r
+        assert h.sessions() and [s["state"] for s in h.sessions()] == ["BOUND"]
+    finally:
+        stub.close()
