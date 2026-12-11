@@ -79,15 +79,6 @@ struct QuackOauthHostMetrics {
 	int64_t oldest_undelivered_ms = 0;
 };
 
-// One issuer's result of QuackOauthHost::PrefetchJwks.
-struct QuackOauthJwksPrefetchResult {
-	string issuer;
-	string jwks_uri;
-	bool ok = false;
-	idx_t kids = 0; // kids whose usable signing keys are now cached
-	string error;   // why not (no secret, no key material); empty when ok
-};
-
 struct QuackOauthSessionInfo {
 	string session_hmac; // never the raw connection id (I8)
 	string principal;

@@ -59,6 +59,15 @@ struct QuackOauthAuditRecord {
 	string severity;
 };
 
+// One issuer's result of QuackOauthHost::PrefetchJwks.
+struct QuackOauthJwksPrefetchResult {
+	string issuer;
+	string jwks_uri;
+	bool ok = false;
+	idx_t kids = 0; // kids whose usable signing keys are now cached
+	string error;   // why not (no secret, no key material); empty when ok
+};
+
 // Who is asking, as the registry bound it at authn (I5: from the server side only).
 struct QuackOauthPrincipal {
 	string principal; // iss#sub

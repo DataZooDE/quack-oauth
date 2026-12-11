@@ -6,6 +6,8 @@
 // through methods that keep I6 (a session ends through the host's termination path, never by erasing
 // a registry entry).
 
+#include <chrono>
+
 #include "duckdb/planner/planner_extension.hpp"
 
 #include "server_callback.hpp"
@@ -25,6 +27,11 @@ shared_ptr<QuackOauthServerState> GetQuackOauthServer(DatabaseInstance &db);
 shared_ptr<QuackOauthServerState> QuackOauthServerFromPlannerInfo(optional_ptr<PlannerExtensionInfo> info);
 
 quack_oauth::SessionRegistry &QuackOauthRegistry(QuackOauthServerState &state);
+// QuackOauthHost::PrefetchJwks: every issuer's JWKS through the connect path's single flight, all bounded
+// by `deadline`; `timeout_ms` only words the error.
+vector<QuackOauthJwksPrefetchResult> QuackOauthPrefetchJwks(QuackOauthServerState &state,
+                                                            std::chrono::steady_clock::time_point deadline,
+                                                            int64_t timeout_ms);
 const QuackOauthServerConfig &QuackOauthConfig(QuackOauthServerState &state);
 // Writes an audit record now (fills ts, key id and the session HMAC from `connection_id` if given). The
 // sink is a gateway call-out: never call this with a host lock held; collect into a

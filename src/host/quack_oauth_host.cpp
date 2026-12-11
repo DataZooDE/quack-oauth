@@ -701,15 +701,9 @@ idx_t QuackOauthHost::QuackSessionCount() {
 }
 
 vector<QuackOauthJwksPrefetchResult> QuackOauthHost::PrefetchJwks(std::chrono::milliseconds timeout) {
-	vector<QuackOauthJwksPrefetchResult> out;
-	for (auto &issuer : QuackOauthConfig(*state).issuers) {
-		QuackOauthJwksPrefetchResult r;
-		r.issuer = issuer.issuer;
-		r.jwks_uri = issuer.jwks_uri;
-		r.error = "not implemented";
-		out.push_back(r);
-	}
-	return out;
+	QuackOauthRefuseFromHook("QuackOauthHost::PrefetchJwks");
+	const auto ms = std::max<int64_t>(0, timeout.count());
+	return QuackOauthPrefetchJwks(*state, std::chrono::steady_clock::now() + std::chrono::milliseconds(ms), ms);
 }
 
 QuackOauthHostMetrics QuackOauthHost::Metrics() {

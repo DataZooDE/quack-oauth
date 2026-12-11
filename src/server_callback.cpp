@@ -30,6 +30,7 @@
 #include "jwks_cache.hpp"
 #include "jwt_parse.hpp"
 #include "jwt_verify.hpp"
+#include "plaintext_guard.hpp"
 #include "secure_scrub.hpp"
 #include "server_sql_guard.hpp"
 #include "test_hooks.hpp"
@@ -204,6 +205,11 @@ shared_ptr<QuackOauthServerState> InstallQuackOauthServer(DatabaseInstance &db, 
 	for (auto &issuer : config.issuers) {
 		if (issuer.issuer.empty() || issuer.audience.empty() || issuer.jwks_uri.empty()) {
 			throw InvalidInputException("quack_oauth: every issuer needs issuer, audience and jwks_uri");
+		}
+		string why;
+		if (config.jwks_require_https && !quack_oauth::JwksUriIsAllowed(issuer.jwks_uri, why)) {
+			throw InvalidInputException(string("quack_oauth: issuer ") + issuer.issuer + ": jwks_uri " + issuer.jwks_uri +
+			                            " must be https (plain http only to a loopback host): it " + why);
 		}
 	}
 	if (config.max_sessions == 0 || config.max_sessions_per_principal == 0) {
@@ -387,15 +393,16 @@ public:
 	explicit DeadlineHttpClient(Clock::time_point deadline_p) : deadline(deadline_p) {
 	}
 	std::optional<Response> Get(std::string_view url) override {
+		std::optional<Response> response;
 		for (int attempt = 0; attempt < 2; attempt++) {
 			auto left = Left();
 			if (left < std::chrono::milliseconds(50)) {
-				return std::nullopt;
+				return response;
 			}
 			// review F6: `left` is also the total time for the request, not only per socket operation,
 			// so an endpoint that trickles bytes cannot hold the fetch past the deadline
 			DuckdbHttpClient http(left, left, left);
-			auto response = http.Get(url);
+			response = http.Get(url);
 			if (response && response->status_code < 500) {
 				return response;
 			}
@@ -405,7 +412,7 @@ public:
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(200));
 		}
-		return std::nullopt;
+		return response; // the last answer (a 5xx), or none
 	}
 	std::optional<Response> Post(const PostRequest &) override {
 		return std::nullopt; // the JWKS path only reads
@@ -531,6 +538,45 @@ quack_oauth::VerifyResult VerifyWithIssuer(QuackOauthServerState &state, IssuerR
 	quack_oauth::ValidateContext vctx {single_flight, issuer.jwks, issuer.config.jwks_uri};
 	return quack_oauth::ValidateToken(token, opts, vctx);
 }
+
+} // namespace
+
+vector<QuackOauthJwksPrefetchResult> QuackOauthPrefetchJwks(QuackOauthServerState &state, Clock::time_point deadline,
+                                                            int64_t timeout_ms) {
+	vector<QuackOauthJwksPrefetchResult> out;
+	for (auto &runtime : state.issuers) {
+		auto &issuer = *runtime;
+		QuackOauthJwksPrefetchResult result;
+		result.issuer = issuer.config.issuer;
+		result.jwks_uri = issuer.config.jwks_uri;
+		const auto &uri = issuer.config.jwks_uri;
+		std::unique_lock<std::mutex> lock(issuer.mu);
+		// the connect path's fetch: single flight per issuer, the network outside the issuer lock
+		DeadlineHttpClient http(deadline);
+		SingleFlightJwksClient single_flight(http, issuer, lock, deadline);
+		auto response = single_flight.Get(uri); // returns with the lock held
+		if (!response) {
+			result.error = deadline - Clock::now() < std::chrono::milliseconds(100)
+			                   ? "the JWKS endpoint " + uri + " did not answer within " + std::to_string(timeout_ms) + " ms"
+			                   : "the JWKS endpoint " + uri + " could not be reached";
+		} else if (response->status_code != 200) {
+			result.error = "the JWKS endpoint " + uri + " answered HTTP " + std::to_string(response->status_code);
+		} else {
+			string error;
+			auto kids = quack_oauth::IngestJwksDocument(issuer.jwks, response->body, QuackOauthNowS(), uri, error);
+			if (kids > 0) {
+				result.ok = true;
+				result.kids = kids;
+			} else {
+				result.error = "the JWKS document from " + uri + " " + error;
+			}
+		}
+		out.push_back(std::move(result));
+	}
+	return out;
+}
+
+namespace {
 
 // I2. Verify first, then admit in one registry step (F6): an unverified token never holds a slot.
 // Returns normally only after a successful admission; every other path throws a coded error.
