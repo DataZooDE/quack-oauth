@@ -1,4 +1,5 @@
 #include "check_token_function.hpp"
+#include "gateway_context_guard.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -646,13 +647,15 @@ static void EnforcePlaintextGuard(ClientContext &context) {
 }
 
 static void CheckTokenScalarFun1(DataChunk &args, ExpressionState &state, Vector &result) {
+	QUACK_OAUTH_REQUIRE_GATEWAY_CONTEXT(state.GetContext());
 	EnforcePlaintextGuard(state.GetContext());
 	ValidateChunk(args.data[0], args.size(), result, state.GetContext(), nullptr);
 }
 
 // The legacy SQL callback cannot prove that its session_id came from the host.
 // Keep its signature for compatibility, but fail closed before token validation.
-static void CheckTokenScalarFun3(DataChunk &args, ExpressionState &, Vector &result) {
+static void CheckTokenScalarFun3(DataChunk &args, ExpressionState &state, Vector &result) {
+	QUACK_OAUTH_REQUIRE_GATEWAY_CONTEXT(state.GetContext());
 	for (idx_t i = 0; i < args.size(); ++i) {
 		result.SetValue(i, Value::BOOLEAN(false));
 	}

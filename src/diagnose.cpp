@@ -1,4 +1,5 @@
 #include "diagnose.hpp"
+#include "gateway_context_guard.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -70,6 +71,7 @@ static ProbeCache g_probe_cache;
 
 static unique_ptr<FunctionData> DiagnoseBind(ClientContext &context, TableFunctionBindInput &,
                                              vector<LogicalType> &return_types, duckdb_compat::BindNames &names) {
+	QUACK_OAUTH_REQUIRE_GATEWAY_CONTEXT(context);
 #ifndef __EMSCRIPTEN__
 	PostHogTelemetry::Instance().RecordFunctionCall("quack_oauth_diagnose");
 #endif
@@ -294,6 +296,7 @@ struct AuditLogGlobalState : public GlobalTableFunctionState {
 
 static unique_ptr<FunctionData> AuditLogBind(ClientContext &context, TableFunctionBindInput &,
                                              vector<LogicalType> &return_types, duckdb_compat::BindNames &names) {
+	QUACK_OAUTH_REQUIRE_GATEWAY_CONTEXT(context);
 #ifndef __EMSCRIPTEN__
 	PostHogTelemetry::Instance().RecordFunctionCall("quack_oauth_audit_log");
 #endif
@@ -362,6 +365,7 @@ struct CurrentPrincipalGlobalState : public GlobalTableFunctionState {
 static unique_ptr<FunctionData> CurrentPrincipalBind(ClientContext &context, TableFunctionBindInput &,
                                                      vector<LogicalType> &return_types,
                                                      duckdb_compat::BindNames &names) {
+	QUACK_OAUTH_REQUIRE_GATEWAY_CONTEXT(context);
 #ifndef __EMSCRIPTEN__
 	PostHogTelemetry::Instance().RecordFunctionCall("quack_oauth_current_principal");
 #endif

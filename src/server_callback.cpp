@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <algorithm>
 #include <unordered_map>
 
 #include <openssl/crypto.h>
@@ -458,13 +459,62 @@ string Authorize(QuackOauthServerState &state, const string &connection_id, cons
 		AuditDenied(state, "authz_denied", GwError::A012, string(), connection_id, "unknown connection id");
 		Deny(GwError::A012);
 	}
-	auto verdict = quack_oauth::CheckDenyByKind(sql);
+	QuackOauthPrincipal who;
+	who.principal = entry.principal;
+	who.issuer = entry.issuer;
+	who.subject = entry.subject;
+	who.roles.assign(entry.roles.begin(), entry.roles.end());
+	who.exp_s = entry.exp_s;
+	auto deny = [&](GwError error, const string &audit_detail, const string &client_what = string()) {
+		AuditDenied(state, "authz_denied", error, entry.principal, connection_id, audit_detail);
+		Deny(error, client_what);
+	};
+
+	quack_oauth::ParsedStatements statements;
+	if (!quack_oauth::ParseRequest(sql, statements) || statements.empty()) {
+		deny(GwError::A006, "the SQL does not parse");
+	}
+	// I4: deny by kind, for every principal, admins included.
+	auto verdict = quack_oauth::CheckDenyByKind(statements);
 	if (!verdict.allowed) {
-		AuditDenied(state, "authz_denied", verdict.error, entry.principal, connection_id, verdict.detail);
-		Deny(verdict.error, string());
+		deny(verdict.error, verdict.detail, verdict.client_what);
+	}
+	auto &policy = state.config.policy;
+	const bool admin = policy.is_admin ? policy.is_admin(who)
+	                                   : std::find(who.roles.begin(), who.roles.end(), policy.admin_role) !=
+	                                         who.roles.end();
+	string effective = sql;
+	int introspection = statements.size() == 1 ? quack_oauth::MatchIntrospection(*statements[0]) : -1;
+	if (introspection >= 0) {
+		// §3: quack's ATTACH introspection, rewritten for everyone, whoever sent the text.
+		auto packs = policy.visible_packs ? policy.visible_packs(who) : vector<string>();
+		effective = quack_oauth::RewriteIntrospection(introspection, packs);
+		QuackOauthAuditRecord record;
+		record.event = "introspection_rewritten";
+		record.principal = entry.principal;
+		record.detail = introspection == 0 ? "schemas" : "tables";
+		QuackOauthAudit(state, std::move(record), connection_id);
+	} else if (!admin) {
+		// §3: the closed grammar for non-admins.
+		if (statements.size() != 1) {
+			deny(GwError::A007, "several statements");
+		}
+		auto grammar = quack_oauth::CheckNonAdminGrammar(*statements[0]);
+		if (grammar.kind == quack_oauth::GrammarVerdict::Kind::Reject) {
+			deny(GwError::A006, grammar.detail);
+		}
+		if (grammar.kind == quack_oauth::GrammarVerdict::Kind::ToolCall) {
+			auto decision = policy.tool ? policy.tool(who, grammar.pack, grammar.tool) : QuackOauthToolDecision::NotATool;
+			if (decision == QuackOauthToolDecision::NotATool) {
+				deny(GwError::A006, "not a registered tool: " + grammar.pack + "." + grammar.tool);
+			}
+			if (decision == QuackOauthToolDecision::Denied) {
+				deny(GwError::A005, "policy denies " + grammar.pack + "." + grammar.tool);
+			}
+		}
 	}
 	QUACK_OAUTH_PAUSE("authz.before_return");
-	return sql;
+	return effective;
 }
 
 shared_ptr<QuackOauthServerState> RequireCallbackContext(ClientContext &context, const char *which) {
@@ -519,6 +569,12 @@ void ServerAuthorizeFun(DataChunk &args, ExpressionState &expr_state, Vector &re
 }
 
 } // namespace
+
+void RequireGatewayHostContextIfServing(ClientContext &context) {
+	if (GetQuackOauthServer(*context.db) && !IsGatewayHostContext(context)) {
+		Deny(GwError::A011);
+	}
+}
 
 #ifdef QUACK_OAUTH_TEST_HOOKS
 bool QuackOauthTestTokenAppearsIn(QuackOauthServerState &state, const string &text) {

@@ -20,6 +20,9 @@ void Arm(const std::string &name, int barrier);
 void Release(const std::string &name);
 // Waits until at least `count` threads are parked at `name`. False on timeout.
 bool WaitParked(const std::string &name, int count, int timeout_ms);
+// Test-only: switches the I4 parser walk off, so a test can prove the bound-plan guard alone refuses.
+void DisableParserWalk();
+bool ParserWalkDisabled();
 
 } // namespace test_hooks
 } // namespace quack_oauth
