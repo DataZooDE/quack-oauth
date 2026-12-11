@@ -837,6 +837,37 @@ def test_revoke_racing_an_authorized_prepare_makes_no_sap_call(host, client, key
     assert h.ok("sapcalls") == "0"
 
 
+@pytest.mark.parametrize("point", ["authz.before_return", "authz.after_recheck"])
+@pytest.mark.parametrize("sql", [
+    "SELECT 42 AS answer",
+    "INSERT INTO race_target VALUES (1)",
+    "UPDATE race_target SET v = v + 1",
+])
+def test_revoke_racing_authorized_admin_sql_runs_nothing(host, client, keycloak, sql, point):
+    """Review F3 / I6: plain admin SQL calls no guarded function, so nothing at execution time saw the
+    revoke. Authz must re-check the session after its call-outs (revoke at authz.before_return), and the
+    bound-plan guard must refuse a plan on a session that is no longer BOUND (revoke after that
+    re-check, at authz.after_recheck). The termination messages are held back, so quack's CANCEL
+    cannot stop the statement first."""
+    h = host("--sweep-ms", "600000")
+    h.query("CREATE TABLE race_target AS SELECT 0 AS v")
+    token = keycloak.token("gwadmin")
+    c, r = connect(client, h, token)
+    assert r["ok"], r
+    h.ok("arm cleanup.before_destroy 0")
+    h.ok(f"arm {point} 0")
+    wait = c.send_async({"op": "query", "sql": "SELECT * FROM quack_query_by_name('gw', %s)"
+                         % ("'" + sql.replace("'", "''") + "'")})
+    assert h.ok(f"wait {point} 1 30000") == ""
+    h.ok("revoke " + keycloak.principal(token))
+    h.ok(f"release {point}")
+    r = wait()
+    h.ok("release cleanup.before_destroy")
+    assert not r["ok"], f"{sql} ran on a revoked session: {r}"
+    assert_gw(r["error"], "GW-A008", "unauthenticated")
+    assert h.query("SELECT count(*), sum(v) FROM race_target") == [["1", "0"]], "no mutation"
+
+
 def test_authn_refuses_to_run_with_profiling_on(host, client, keycloak, tmp_path):
     """F11: a profiling callback registered after Start would profile quack's authn connection; the
     authn function refuses to run profiled (GW-A020) and nothing reaches the profile files."""
