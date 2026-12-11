@@ -28,6 +28,8 @@ const char *TerminateReasonName(TerminateReason r) {
 		return "idle";
 	case TerminateReason::Orphan:
 		return "orphan";
+	case TerminateReason::Gone:
+		return "gone";
 	}
 	return "unknown";
 }
@@ -192,9 +194,15 @@ SweepPlan SessionRegistry::Plan(const SweepInput &in) {
 			if (!live) {
 				// authn binds before quack inserts the session, so a fresh BOUND entry may not be live yet
 				if (in.now_ms - entry.bound_ms > bind_grace_ms) {
-					plan.reaped.emplace_back(id, entry);
-					it = entries_.erase(it);
-					continue;
+					if (entry.in_flight == 0) {
+						plan.reaped.emplace_back(id, entry);
+						it = entries_.erase(it);
+						continue;
+					}
+					// review F2: a guarded SAP call still runs on it, so the slot stays taken (I6/I7)
+					// until EraseIfDrained finds it drained.
+					entry.state = SessionState::Terminating;
+					entry.reason = TerminateReason::Gone;
 				}
 			} else if (in.now_s >= entry.exp_s) {
 				entry.state = SessionState::Terminating;

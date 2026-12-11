@@ -19,7 +19,8 @@ enum class SessionState { Bound, Terminating };
 
 const char *SessionStateName(SessionState s);
 
-enum class TerminateReason { None, Expired, Revoked, LeaseDead, Idle, Orphan };
+// Gone: quack no longer lists a BOUND session while a guarded call on it is still running (review F2).
+enum class TerminateReason { None, Expired, Revoked, LeaseDead, Idle, Orphan, Gone };
 
 const char *TerminateReasonName(TerminateReason r);
 
@@ -81,7 +82,8 @@ struct SweepPlan {
 	std::vector<std::string> finish;
 	// Ids quack serves with no registry entry at all: the host disconnects them.
 	std::vector<std::string> orphans;
-	// Entries removed by this plan (BOUND ids quack never served or no longer serves).
+	// Entries removed by this plan (BOUND ids quack never served or no longer serves, with nothing in
+	// flight). One with a guarded call in flight becomes TERMINATING (Gone) and goes to `finish`.
 	std::vector<std::pair<std::string, SessionEntry>> reaped;
 };
 
