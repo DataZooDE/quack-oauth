@@ -177,6 +177,11 @@ void RegisterAuthorizationHook(QuackOauthServerState &state, QuackOauthAuthoriza
 	state.hooks = std::move(next);
 }
 
+idx_t QuackOauthAuthorizationHookCount(QuackOauthServerState &state) {
+	std::lock_guard<std::mutex> guard(state.hooks_mu);
+	return state.hooks->size();
+}
+
 int64_t QuackOauthNowMs() {
 	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
 	    .count();
@@ -748,6 +753,22 @@ T PolicyCall(CALL &&call, DENY &deny) {
 	return out;
 }
 
+// Review F10: a hook or the G4 tool call-out may deny only with an authorization code a client can act
+// on (A005-A008, A011). Any other code becomes GW-A005; `detail` (audit only) then notes the code.
+static GwError ClampCalloutDenial(GwError error, string &detail, const char *who = "policy") {
+	switch (error) {
+	case GwError::A005:
+	case GwError::A006:
+	case GwError::A007:
+	case GwError::A008:
+	case GwError::A011:
+		return error;
+	default:
+		detail += string(" (") + who + " denied with " + quack_oauth::GwErrorId(error) + ", clamped)";
+		return GwError::A005;
+	}
+}
+
 template <class DENY>
 string RunAuthorizationHooks(QuackOauthServerState &state, const QuackOauthPrincipal &who, bool admin,
                              const quack_oauth::GrammarVerdict &grammar, const string &sql, DENY &deny) {
@@ -755,6 +776,21 @@ string RunAuthorizationHooks(QuackOauthServerState &state, const QuackOauthPrinc
 	{
 		std::lock_guard<std::mutex> guard(state.hooks_mu);
 		hooks = state.hooks;
+	}
+	// Review F3: the kind the hooks see. Only ToolCall and Transaction pass the grammar for non-admins
+	// (Reject was denied before); a grammar kind without a mapping here fails closed.
+	auto kind = QuackOauthStatementKind::Admin;
+	if (!admin) {
+		switch (grammar.kind) {
+		case quack_oauth::GrammarVerdict::Kind::ToolCall:
+			kind = QuackOauthStatementKind::ToolCall;
+			break;
+		case quack_oauth::GrammarVerdict::Kind::Transaction:
+			kind = QuackOauthStatementKind::Transaction;
+			break;
+		default:
+			deny(GwError::A006, "grammar kind without a hook kind");
+		}
 	}
 	string effective = sql;
 	for (auto &hook : *hooks) {
@@ -764,7 +800,7 @@ string RunAuthorizationHooks(QuackOauthServerState &state, const QuackOauthPrinc
 		{
 			QuackOauthCalloutScope scope;
 			try {
-				QuackOauthAuthzContext ctx {who, admin, effective, grammar.pack, grammar.tool};
+				QuackOauthAuthzContext ctx {who, admin, effective, grammar.pack, grammar.tool, kind};
 				decision = hook(ctx);
 			} catch (...) {
 				failed = true;
@@ -782,19 +818,8 @@ string RunAuthorizationHooks(QuackOauthServerState &state, const QuackOauthPrinc
 			break;
 		case QuackOauthAuthzDecision::Kind::Deny: {
 			auto detail = decision.detail.empty() ? string("denied by an authorization hook") : decision.detail;
-			switch (decision.error) {
-			case GwError::A005:
-			case GwError::A006:
-			case GwError::A007:
-			case GwError::A008:
-			case GwError::A011:
-				deny(decision.error, detail, decision.what);
-				break;
-			default:
-				// Review F10: a hook may deny only with an authorization code a client can act on.
-				deny(GwError::A005,
-				     detail + " (hook denied with " + quack_oauth::GwErrorId(decision.error) + ", clamped)");
-			}
+			auto error = ClampCalloutDenial(decision.error, detail, "hook");
+			deny(error, detail, decision.what);
 			break;
 		}
 		case QuackOauthAuthzDecision::Kind::Rewrite: {
@@ -880,15 +905,24 @@ string Authorize(QuackOauthServerState &state, const string &connection_id, cons
 				deny(GwError::A006, grammar.detail);
 			}
 			if (grammar.kind == quack_oauth::GrammarVerdict::Kind::ToolCall) {
-				auto decision =
-				    policy.tool ? PolicyCall<QuackOauthToolDecision>(
+				auto answer =
+				    policy.tool ? PolicyCall<QuackOauthToolAnswer>(
 				                      [&] { return policy.tool(who, grammar.pack, grammar.tool); }, deny)
-				                : QuackOauthToolDecision::NotATool;
-				if (decision == QuackOauthToolDecision::NotATool) {
+				                : QuackOauthToolAnswer(QuackOauthToolDecision::NotATool);
+				switch (answer.decision) {
+				case QuackOauthToolDecision::Allowed:
+					break;
+				case QuackOauthToolDecision::NotATool:
 					deny(GwError::A006, "not a registered tool: " + grammar.pack + "." + grammar.tool);
+					break;
+				case QuackOauthToolDecision::Denied:
+				default: {
+					// G4: a denial with the policy's own text, clamped like a hook's (review F10).
+					auto detail = answer.detail.empty() ? "policy denies " + grammar.pack + "." + grammar.tool
+					                                    : answer.detail;
+					auto error = ClampCalloutDenial(answer.error, detail);
+					deny(error, detail, answer.what);
 				}
-				if (decision == QuackOauthToolDecision::Denied) {
-					deny(GwError::A005, "policy denies " + grammar.pack + "." + grammar.tool);
 				}
 			}
 		}

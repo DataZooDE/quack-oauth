@@ -67,6 +67,11 @@ struct QuackOauthHostOptions {
 	// QuackOauthHookReentry): runs with no host lock held, on the caller's thread or the sweeper, and
 	// must not call back into the host. Its exceptions are ignored.
 	std::function<void(const string &reason)> on_serving_stopped;
+	// B7 authorization hooks (see QuackOauthAuthorizationHook), in order. Review F4 (erpl-gateway G4):
+	// Start installs them before it sets quack's callbacks and before quack_serve opens the port, so
+	// the very first statement a client sends is decided with them; there is no window in which quack
+	// serves without them. Each must be callable, or Start fails before anything listens.
+	vector<QuackOauthAuthorizationHook> authorization_hooks;
 };
 
 // Counters for the gateway's metrics endpoint.
@@ -170,7 +175,10 @@ public:
 	// that fails (unreachable, HTTP error, no JWKS document, no usable key): its `error` says why.
 	// Refused from a gateway call-out (QuackOauthHookReentry).
 	vector<QuackOauthJwksPrefetchResult> PrefetchJwks(std::chrono::milliseconds timeout);
-	// B7: adds a host authorization hook (see server_callback.hpp). Safe while serving.
+	// B7: appends a host authorization hook (see server_callback.hpp) after the options' hooks. Safe
+	// while serving, but statements authorized before it returns ran without it.
+	// Deprecated (review F4): pass hooks in QuackOauthHostOptions::authorization_hooks, which are in force
+	// from the first statement. Kept for compatibility.
 	void RegisterAuthorizationHook(QuackOauthAuthorizationHook hook);
 	// The gateway's own connection, marked as gw_host_context (I4).
 	Connection &HostConnection();

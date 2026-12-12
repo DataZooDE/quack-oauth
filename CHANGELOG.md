@@ -20,6 +20,39 @@
     policy (`quack:read` / `quack:write`) still match either list, so authorization
     decisions do not change.
 
+### Added
+
+- **Authorization hooks at Start** (erpl-gateway G4 review F4):
+  `QuackOauthHostOptions::authorization_hooks` (`vector<QuackOauthAuthorizationHook>`).
+  Start installs them before it sets quack's callbacks and before `quack_serve` opens the
+  port, so the very first statement is decided with them. An empty hook fails Start before
+  anything listens. `QuackOauthHost::RegisterAuthorizationHook` keeps working (it appends
+  after the options' hooks) but is deprecated: statements authorized before it returns ran
+  without the hook.
+- **Statement kind in the hook context** (G4 review F3): `QuackOauthAuthzContext::kind`,
+  enum `QuackOauthStatementKind { ToolCall, Transaction, Admin }`. Non-admin statements
+  passed the closed grammar (`ToolCall`: `pack`/`tool` set and allowed by the policy;
+  `Transaction`: BEGIN/COMMIT/ROLLBACK); `Admin`: an admin's SQL, which skips the grammar.
+  Rejected statements never reach a hook. Note that the quack client wraps a query on an
+  attached catalog in its own BEGIN/COMMIT, so hooks see `Transaction` around tool calls.
+- **Tool call-out denials with their own text** (G4): `QuackOauthPolicy::tool` returns
+  `QuackOauthToolAnswer`, which converts implicitly from `QuackOauthToolDecision` (a
+  call-out that returns the enum compiles and behaves as before).
+  `QuackOauthToolAnswer::Deny(error, what, detail)` denies with its own `<what>` and audit
+  detail; the code is clamped like a hook's (A005-A008, A011, anything else becomes GW-A005).
+  A bare `Denied` keeps the catalogue text.
+
+### Changed
+
+- **`roles` claim: a scalar string is one role** (G4 review F1), as flapi reads it, so the
+  same token gives the same roles on the SQL and the MCP door. An array keeps its string
+  items; absent or any other type means no roles. A `roles: null` claim no longer makes the
+  token unparseable.
+- **GW-A005 fix text** (G4 review F6): "Ask a gateway admin to grant the tool:
+  `policies.grants` in gateway.yaml, then `erpl-gateway policies reload`." (was
+  "... (Settings > Policies)", a page the gateway does not have yet). erpl-gateway's
+  `src/core/error_codes.inc` carries the same text.
+
 ### Fixed
 
 - A token issued in the future (`iat`, or `nbf`, beyond `clock_skew_s`) is reported as not

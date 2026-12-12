@@ -24,7 +24,10 @@ const Entry &Lookup(GwError e) {
 	    {"GW-A004", "unauthenticated", "the token was issued for another audience",
 	     "The token was issued for another application. Sign in through `%LOGIN%`."},
 	    {"GW-A005", "forbidden", "the policy does not allow this tool for this principal",
-	     "Ask a gateway admin to grant the tool (Settings > Policies)."},
+	     // Review F6 (erpl-gateway G4): until the gateway has a policies page. erpl-gateway's
+	     // src/core/error_codes.inc carries the same text byte for byte; change both together.
+	     "Ask a gateway admin to grant the tool: `policies.grants` in gateway.yaml, then "
+	     "`erpl-gateway policies reload`."},
 	    {"GW-A006", "forbidden", "this SQL is outside the allowed grammar",
 	     "Call a pack tool: `FROM <pack>.<tool>(...)` with literal arguments and simple filters. Raw SQL needs "
 	     "the admin role."},

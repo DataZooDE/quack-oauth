@@ -205,3 +205,44 @@ TEST_CASE("F7: planning on the database takes no process-wide lock", "[host][F7]
 	REQUIRE(r->HasError());
 	CHECK(r->GetError().find("GW-A011") != string::npos);
 }
+
+// erpl-gateway G4 review F4: a host used to register its authorization hook after Start returned, so
+// quack served for a moment without it. Hooks given in QuackOauthHostOptions are in the state before
+// quack_serve opens the port: the test parks Start right after quack_serve returned (quack listens) and
+// looks at the hook list from another thread.
+TEST_CASE("F4: hooks given in the options are in force before quack opens the port", "[host][F4]") {
+	auto db = OpenDb();
+	auto options = Options();
+	std::atomic<int> consulted {0};
+	options.authorization_hooks.push_back([&](const QuackOauthAuthzContext &) {
+		consulted++;
+		return QuackOauthAuthzDecision::Allow();
+	});
+	options.authorization_hooks.push_back(
+	    [](const QuackOauthAuthzContext &) { return QuackOauthAuthzDecision::Deny(quack_oauth::GwError::A005); });
+	hooks::Arm("start.after_serve", 0);
+	unique_ptr<QuackOauthHost> host;
+	std::thread starter([&] { host = QuackOauthHost::Start(*db->instance, options); });
+	REQUIRE(hooks::WaitParked("start.after_serve", 1, 30000));
+	CHECK(QuackServers(*db) == 1); // quack listens now
+	auto state = GetQuackOauthServer(*db->instance);
+	REQUIRE(state);
+	CHECK(QuackOauthAuthorizationHookCount(*state) == 2); // and the hooks are already there
+	hooks::Release("start.after_serve");
+	starter.join();
+	REQUIRE(host);
+	CHECK(QuackOauthAuthorizationHookCount(host->State()) == 2);
+	// the compatibility path still appends after the options' hooks
+	host->RegisterAuthorizationHook([](const QuackOauthAuthzContext &) { return QuackOauthAuthzDecision::Allow(); });
+	CHECK(QuackOauthAuthorizationHookCount(host->State()) == 3);
+	CHECK(consulted.load() == 0); // no client: nothing was authorized
+}
+
+TEST_CASE("F4: an empty hook in the options fails Start before anything listens", "[host][F4]") {
+	auto db = OpenDb();
+	auto options = Options();
+	options.authorization_hooks.push_back(QuackOauthAuthorizationHook());
+	CHECK_THROWS_WITH(QuackOauthHost::Start(*db->instance, options), Catch::Contains("must be callable"));
+	CHECK(QuackServers(*db) == 0);
+	CHECK_FALSE(GetQuackOauthServer(*db->instance));
+}
