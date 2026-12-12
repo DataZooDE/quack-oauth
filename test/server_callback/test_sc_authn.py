@@ -484,6 +484,9 @@ def test_server_token_appears_nowhere(host, client, keycloak, tmp_path):
     query_log = h.query("SELECT message FROM duckdb_logs WHERE type = 'QueryLog'")
     assert any("quack_oauth_server_authenticate" in row[0] for row in query_log), "authn is in the QueryLog"
     hmacs = {a["session_hmac"] for a in h.audit() if a["session_hmac"]}
+    # erpl-gateway G7: authz records carry the statement's SHA-256, also 64 hex digits (the exact-token
+    # scan below covers that field too)
+    hmacs |= {a["sql_sha256"] for a in h.audit() if a.get("sql_sha256")}
     for name, value in surfaces.items():
         text = value if isinstance(value, str) else json.dumps(value)
         path = tmp_path / f"surface-{name}.txt"

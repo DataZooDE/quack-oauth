@@ -344,15 +344,41 @@ bool HasQuackSession(ClientContext &context) {
 
 namespace {
 
+// What authorization knew about a statement when it decided (erpl-gateway G7): copied into its record.
+struct StatementFacts {
+	vector<string> roles;
+	string kind;
+	string object;
+	string sql_sha256;
+};
+
 void AuditDenied(QuackOauthServerState &state, const char *event, GwError error, const string &principal,
-                 const string &connection_id, const string &detail = string()) {
+                 const string &connection_id, const string &detail = string(),
+                 const StatementFacts *facts = nullptr) {
 	QuackOauthAuditRecord record;
 	record.event = event;
 	record.error_id = quack_oauth::GwErrorId(error);
 	record.code = quack_oauth::GwErrorCode(error);
 	record.principal = principal;
 	record.detail = detail;
+	if (facts) {
+		record.kind = facts->kind;
+		record.object = facts->object;
+		record.sql_sha256 = facts->sql_sha256;
+		record.roles = facts->roles;
+	}
 	QuackOauthAudit(state, std::move(record), connection_id);
+}
+
+// SHA-256 (hex) of a statement's text, only when someone audits it.
+string StatementHash(QuackOauthServerState &state, const string &sql) {
+	if (!state.config.audit_sink) {
+		return string();
+	}
+	unsigned char digest[EVP_MAX_MD_SIZE];
+	unsigned int len = 0;
+	EVP_Digest(sql.data(), sql.size(), digest, &len, EVP_sha256(), nullptr);
+	return HexEncode(digest, len);
 }
 
 // `detail` goes to the audit only; `client_what` / `client_fix` replace the catalogue's <what> / <fix>
@@ -697,6 +723,7 @@ void Authenticate(QuackOauthServerState &state, const string &connection_id, con
 	QuackOauthAuditRecord ok;
 	ok.event = "authn_ok";
 	ok.principal = principal;
+	ok.roles.assign(verified.roles.begin(), verified.roles.end());
 	QuackOauthAudit(state, std::move(ok), connection_id);
 }
 
@@ -836,23 +863,25 @@ string RunAuthorizationHooks(QuackOauthServerState &state, const QuackOauthPrinc
 }
 
 string Authorize(QuackOauthServerState &state, const string &connection_id, const string &sql) {
+	StatementFacts facts;
+	facts.sql_sha256 = StatementHash(state, sql);
 	quack_oauth::SessionEntry entry;
 	auto status = state.registry.Touch(connection_id, QuackOauthNowS(), QuackOauthNowMs(), &entry);
 	switch (status) {
 	case quack_oauth::LookupStatus::Ok:
 		break;
 	case quack_oauth::LookupStatus::Expired:
-		AuditDenied(state, "authz_denied", GwError::A003, string(), connection_id);
+		AuditDenied(state, "authz_denied", GwError::A003, string(), connection_id, string(), &facts);
 		QuackOauthRequestSweep(state);
 		Deny(GwError::A003);
 	case quack_oauth::LookupStatus::Terminating:
 		// §8: the host ends the session with quack's CANCEL + DISCONNECT; until quack has dropped it,
 		// every statement is refused here: the session ended (expired, revoked or idle).
-		AuditDenied(state, "authz_denied", GwError::A008, string(), connection_id, "session terminating");
+		AuditDenied(state, "authz_denied", GwError::A008, string(), connection_id, "session terminating", &facts);
 		Deny(GwError::A008);
 	default:
 		// F7: quack only asks for ids it holds, so an unknown one is a probe (or the orphan window, I3).
-		AuditDenied(state, "authz_denied", GwError::A012, string(), connection_id, "unknown connection id");
+		AuditDenied(state, "authz_denied", GwError::A012, string(), connection_id, "unknown connection id", &facts);
 		Deny(GwError::A012);
 	}
 	QuackOauthPrincipal who;
@@ -862,8 +891,9 @@ string Authorize(QuackOauthServerState &state, const string &connection_id, cons
 	who.roles.assign(entry.roles.begin(), entry.roles.end());
 	who.scopes.assign(entry.scopes.begin(), entry.scopes.end());
 	who.exp_s = entry.exp_s;
+	facts.roles = who.roles;
 	auto deny = [&](GwError error, const string &audit_detail, const string &client_what = string()) {
-		AuditDenied(state, "authz_denied", error, entry.principal, connection_id, audit_detail);
+		AuditDenied(state, "authz_denied", error, entry.principal, connection_id, audit_detail, &facts);
 		Deny(error, client_what);
 	};
 
@@ -883,6 +913,7 @@ string Authorize(QuackOauthServerState &state, const string &connection_id, cons
 	string effective = sql;
 	int introspection = statements.size() == 1 ? quack_oauth::MatchIntrospection(*statements[0]) : -1;
 	if (introspection >= 0) {
+		facts.kind = "introspection";
 		// §3: quack's ATTACH introspection, rewritten for everyone, whoever sent the text.
 		auto packs = policy.visible_packs
 		                 ? PolicyCall<vector<string>>([&] { return policy.visible_packs(who); }, deny)
@@ -892,10 +923,14 @@ string Authorize(QuackOauthServerState &state, const string &connection_id, cons
 		record.event = "introspection_rewritten";
 		record.principal = entry.principal;
 		record.detail = introspection == 0 ? "schemas" : "tables";
+		record.kind = facts.kind;
+		record.sql_sha256 = facts.sql_sha256;
 		QuackOauthAudit(state, std::move(record), connection_id);
 	} else {
 		quack_oauth::GrammarVerdict grammar;
-		if (!admin) {
+		if (admin) {
+			facts.kind = "admin";
+		} else {
 			// §3: the closed grammar for non-admins.
 			if (statements.size() != 1) {
 				deny(GwError::A007, "several statements");
@@ -903,6 +938,12 @@ string Authorize(QuackOauthServerState &state, const string &connection_id, cons
 			grammar = quack_oauth::CheckNonAdminGrammar(*statements[0]);
 			if (grammar.kind == quack_oauth::GrammarVerdict::Kind::Reject) {
 				deny(GwError::A006, grammar.detail);
+			}
+			if (grammar.kind == quack_oauth::GrammarVerdict::Kind::ToolCall) {
+				facts.kind = "tool_call";
+				facts.object = grammar.pack + "." + grammar.tool;
+			} else if (grammar.kind == quack_oauth::GrammarVerdict::Kind::Transaction) {
+				facts.kind = "transaction";
 			}
 			if (grammar.kind == quack_oauth::GrammarVerdict::Kind::ToolCall) {
 				auto answer =
@@ -942,6 +983,16 @@ string Authorize(QuackOauthServerState &state, const string &connection_id, cons
 		deny(GwError::A008, "session ended during authorization");
 	}
 	QUACK_OAUTH_PAUSE("authz.after_recheck");
+	if (state.config.audit_allowed && introspection < 0) {
+		QuackOauthAuditRecord ok;
+		ok.event = "authz_ok";
+		ok.principal = entry.principal;
+		ok.kind = facts.kind;
+		ok.object = facts.object;
+		ok.sql_sha256 = facts.sql_sha256;
+		ok.roles = facts.roles;
+		QuackOauthAudit(state, std::move(ok), connection_id);
+	}
 	return effective;
 }
 

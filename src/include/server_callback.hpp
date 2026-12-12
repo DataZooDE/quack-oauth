@@ -57,6 +57,16 @@ struct QuackOauthAuditRecord {
 	// "" (informational), "warning" or "critical": how urgently an operator should look (review F4:
 	// a termination that cannot be delivered escalates to critical).
 	string severity;
+	// authz_ok, authz_denied and introspection_rewritten (erpl-gateway G7): what the statement was, as far
+	// as authorization got before it decided. `kind`: "tool_call", "transaction", "admin",
+	// "introspection", or empty when the statement was refused before it was classified. `object`:
+	// "<pack>.<tool>" for a tool call, as written. `sql_sha256`: the SHA-256 (hex) of the request text
+	// as quack received it; the text itself is never in a record.
+	string kind;
+	string object;
+	string sql_sha256;
+	// authn_ok, authz_ok and authz_denied of a bound session: the token's `roles` claim, as bound.
+	vector<string> roles;
 };
 
 // One issuer's result of QuackOauthHost::PrefetchJwks.
@@ -159,6 +169,10 @@ struct QuackOauthServerConfig {
 	// host lock held. A call-out: it must not call back into the host (refused, see
 	// QuackOauthHookReentry) and should not block for long, since a request or a sweep waits for it.
 	std::function<void(const QuackOauthAuditRecord &)> audit_sink;
+	// erpl-gateway G7: also audit every statement authorization lets through, as `authz_ok` (principal,
+	// session HMAC, kind, object, sql_sha256), after the final re-check. Off: only refusals are audited,
+	// as before. ATTACH's introspection statements keep their own `introspection_rewritten` record.
+	bool audit_allowed = false;
 	// The command the fix texts point at.
 	string login_command = "erpl-gateway login <gateway>";
 	QuackOauthPolicy policy;
