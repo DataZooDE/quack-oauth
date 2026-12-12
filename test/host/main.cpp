@@ -82,6 +82,14 @@ string Json(const string &s) {
 	return out + "\"";
 }
 
+string JsonList(const vector<string> &items) {
+	string out = "[";
+	for (idx_t i = 0; i < items.size(); i++) {
+		out += (i ? "," : "") + Json(items[i]);
+	}
+	return out + "]";
+}
+
 void Reply(const string &line) {
 	std::lock_guard<std::mutex> guard(g_out_mu);
 	std::cout << line << std::endl;
@@ -438,9 +446,16 @@ int main(int argc, char **argv) {
 			args.tools[tool] = {"gw-user", "gw-admin"};
 		}
 	}
+	// "<role>" matches the token's roles claim; "scope:<name>" matches its scopes (scope/scp), which a
+	// policy must ask for explicitly: roles never include scopes.
 	auto has_role = [](const QuackOauthPrincipal &who, const std::set<string> &roles) {
 		for (auto &role : who.roles) {
 			if (roles.count(role)) {
+				return true;
+			}
+		}
+		for (auto &scope : who.scopes) {
+			if (roles.count("scope:" + scope)) {
 				return true;
 			}
 		}
@@ -606,7 +621,8 @@ int main(int argc, char **argv) {
 					first = false;
 					out += "{\"hmac\":" + Json(s.session_hmac) + ",\"principal\":" + Json(s.principal) +
 					       ",\"state\":" + Json(s.state) + ",\"exp\":" + std::to_string(s.exp_s) +
-					       ",\"idle_ms\":" + std::to_string(s.idle_ms) + "}";
+					       ",\"idle_ms\":" + std::to_string(s.idle_ms) + ",\"roles\":" + JsonList(s.roles) +
+					       ",\"scopes\":" + JsonList(s.scopes) + "}";
 				}
 				Reply(out + "]");
 			} else if (cmd == "live") {

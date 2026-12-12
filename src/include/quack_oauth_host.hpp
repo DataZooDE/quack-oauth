@@ -83,6 +83,8 @@ struct QuackOauthSessionInfo {
 	string session_hmac; // never the raw connection id (I8)
 	string principal;
 	string state;
+	vector<string> roles;  // the token's `roles` claim
+	vector<string> scopes; // its `scope` and `scp`
 	int64_t exp_s = 0;
 	int64_t age_ms = 0;
 	int64_t idle_ms = 0;
@@ -277,8 +279,13 @@ public:
 	const string &Principal() const {
 		return entry.principal;
 	}
+	// The token's `roles` claim only.
 	const std::vector<std::string> &Roles() const {
 		return entry.roles;
+	}
+	// The token's `scope` (space-split) and `scp`, kept apart from Roles().
+	const std::vector<std::string> &Scopes() const {
+		return entry.scopes;
 	}
 	int64_t ExpS() const {
 		return entry.exp_s;

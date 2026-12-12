@@ -954,6 +954,8 @@ vector<QuackOauthSessionInfo> QuackOauthHost::Sessions() {
 		QuackOauthSessionInfo info;
 		info.session_hmac = QuackOauthSessionHmac(*state, kv.first);
 		info.principal = kv.second.principal;
+		info.roles.assign(kv.second.roles.begin(), kv.second.roles.end());
+		info.scopes.assign(kv.second.scopes.begin(), kv.second.scopes.end());
 		info.state = quack_oauth::SessionStateName(kv.second.state);
 		info.exp_s = kv.second.exp_s;
 		info.age_ms = now_ms - kv.second.created_ms;

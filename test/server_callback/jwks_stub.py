@@ -59,11 +59,14 @@ class JwksStub:
         return {"keys": [{"kty": "RSA", "kid": self.kid, "alg": "RS256", "use": "sig",
                           "n": _int_b64(pub.n), "e": _int_b64(pub.e)}]}
 
-    def token(self, sub, lifetime=300, sign_with=None):
-        now = int(time.time())
+    def token(self, sub, lifetime=300, sign_with=None, iat_offset=0, claims=None):
+        """`iat_offset` shifts iat (and exp with it) against this machine's clock: an IdP whose clock
+        runs ahead (> 0) or a token issued long ago (< 0). `claims` adds or overrides payload claims."""
+        now = int(time.time()) + iat_offset
         head = b64url(json.dumps({"alg": "RS256", "typ": "JWT", "kid": self.kid}).encode())
-        body = b64url(json.dumps({"iss": self.issuer, "aud": AUDIENCE, "sub": sub, "iat": now,
-                                  "exp": now + lifetime}).encode())
+        payload = {"iss": self.issuer, "aud": AUDIENCE, "sub": sub, "iat": now, "exp": now + lifetime}
+        payload.update(claims or {})
+        body = b64url(json.dumps(payload).encode())
         key = sign_with or self.key
         sig = key.sign(f"{head}.{body}".encode(), padding.PKCS1v15(), hashes.SHA256())
         return f"{head}.{body}.{b64url(sig)}"

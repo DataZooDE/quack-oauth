@@ -221,37 +221,6 @@ static ServerConfig LoadServerConfig(ClientContext &context) {
 	return cfg;
 }
 
-// (cont'd) Build a Principal from a parsed JWT for the authz path.
-// `scope` (space-delimited), `scp[]` (Microsoft delegated) and `roles[]`
-// (Entra app roles / Auth0 RBAC) are merged into a single vector. The
-// policy table's `any_scope` predicate then matches either OAuth scopes
-// or app roles uniformly.
-static quack_oauth::Principal PrincipalFromJwt(const quack_oauth::JwtParsed &jwt) {
-	quack_oauth::Principal p;
-	p.subject = jwt.subject;
-	p.issuer = jwt.issuer;
-	p.exp = jwt.exp;
-	if (!jwt.scope.empty()) {
-		std::size_t start = 0;
-		while (start < jwt.scope.size()) {
-			auto end = jwt.scope.find(' ', start);
-			if (end == std::string::npos)
-				end = jwt.scope.size();
-			if (end > start) {
-				p.scopes.emplace_back(jwt.scope.substr(start, end - start));
-			}
-			start = end + 1;
-		}
-	}
-	for (const auto &s : jwt.scp) {
-		p.scopes.push_back(s);
-	}
-	for (const auto &r : jwt.roles) {
-		p.scopes.push_back(r);
-	}
-	return p;
-}
-
 static const char *VerifyResultReason(quack_oauth::VerifyResult r) {
 	switch (r) {
 	case quack_oauth::VerifyResult::Ok:
@@ -601,7 +570,7 @@ static void ValidateChunk(Vector &tokens, idx_t count, Vector &result, ClientCon
 			                  if (r.outcome == quack_oauth::VerifyResult::Ok) {
 				                  const auto parsed = quack_oauth::ParseJwt(token_str);
 				                  if (parsed.has_value()) {
-					                  r.principal = PrincipalFromJwt(*parsed);
+					                  r.principal = quack_oauth::PrincipalFromJwt(*parsed);
 					                  r.have_principal = true;
 				                  }
 			                  }

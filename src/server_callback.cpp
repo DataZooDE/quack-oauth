@@ -646,10 +646,9 @@ void Authenticate(QuackOauthServerState &state, const string &connection_id, con
 	verified.subject = parsed->subject;
 	verified.iat_s = parsed->iat;
 	verified.exp_s = parsed->exp;
+	// Roles from the roles claim only; scopes apart (a scope never grants a role, e.g. admin_role).
 	verified.roles = parsed->roles;
-	for (auto &scope : parsed->scp) {
-		verified.roles.push_back(scope);
-	}
+	verified.scopes = quack_oauth::ScopesFromJwt(*parsed);
 	QUACK_OAUTH_PAUSE("authn.before_admit");
 	// exp is re-checked here without skew, so a session never starts already expired
 	switch (state.registry.ReserveAndBind(connection_id, verified, QuackOauthNowS(), QuackOauthNowMs())) {
@@ -836,6 +835,7 @@ string Authorize(QuackOauthServerState &state, const string &connection_id, cons
 	who.issuer = entry.issuer;
 	who.subject = entry.subject;
 	who.roles.assign(entry.roles.begin(), entry.roles.end());
+	who.scopes.assign(entry.scopes.begin(), entry.scopes.end());
 	who.exp_s = entry.exp_s;
 	auto deny = [&](GwError error, const string &audit_detail, const string &client_what = string()) {
 		AuditDenied(state, "authz_denied", error, entry.principal, connection_id, audit_detail);

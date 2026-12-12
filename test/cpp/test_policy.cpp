@@ -345,3 +345,25 @@ TEST_CASE("EvaluatePolicy: backward compat -- rules without object/column match 
 	CHECK(EvaluatePolicy(d, p, ReqObj(Action::Scan, "main.audit", {"subject", "issuer"})).decision == Decision::Allow);
 	CHECK(EvaluatePolicy(d, p, ReqObj(Action::Scan, "main.trips_enriched")).decision == Decision::Allow);
 }
+
+TEST_CASE("EvaluatePolicy: any_scope matches an app role held in Principal::roles", "[policy][roles]") {
+	// Entra client_credentials tokens carry `roles`, no scopes. Since roles are kept apart from scopes,
+	// any_scope matches them through the roles field explicitly (README: "App-only flows").
+	PolicyDocument d;
+	{
+		PolicyRule r;
+		r.any_scope = {"quack.access"};
+		r.actions = {Action::Attach, Action::Scan};
+		r.allow = true;
+		d.rules.push_back(r);
+	}
+	Principal app;
+	app.subject = "sp-12345";
+	app.roles = {"quack.access"};
+	REQUIRE(app.scopes.empty());
+	CHECK(EvaluatePolicy(d, app, ReqAction(Action::Scan)).decision == Decision::Allow);
+	Principal other;
+	other.subject = "sp-67890";
+	other.roles = {"quack.other"};
+	CHECK(EvaluatePolicy(d, other, ReqAction(Action::Scan)).decision == Decision::Deny);
+}

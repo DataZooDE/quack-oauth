@@ -19,3 +19,12 @@ SELECT typeof(session_id), typeof(subject), typeof(issuer),
 FROM quack_oauth_current_principal()
 LIMIT 1;
 ----
+
+# roles (the token's `roles` claim) is a column of its own, after exp; scopes holds only
+# `scope` and `scp`.
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM quack_oauth_current_principal())
+WHERE column_name IN ('scopes', 'roles') ORDER BY column_name;
+----
+roles	VARCHAR[]
+scopes	VARCHAR[]

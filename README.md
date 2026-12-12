@@ -249,7 +249,10 @@ The preset (v2.0) resolves internally to:
 - `jwks_uri = https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys`
 
 **App-only flows (client_credentials) populate `roles`, not `scope`.**
-Policy rules for service-to-service callers therefore name the role:
+The principal keeps the two apart: `roles` holds the token's `roles`
+claim, `scopes` holds `scope` (space-split) and `scp`. The policy
+table's `any_scope` predicate matches either list, so rules for
+service-to-service callers name the role:
 
 ```sql
 INSERT INTO main.policies VALUES
@@ -337,7 +340,7 @@ Modes:
 
 Authorization runs **after** authentication on every request that
 quack forwards. The principal extracted from the JWT (`subject`,
-`issuer`, `scopes`, `exp`) is paired with an **action** detected from
+`issuer`, `scopes`, `roles`, `exp`) is paired with an **action** detected from
 the SQL of the incoming request, and a policy decides allow / deny.
 
 ### Actions
@@ -474,7 +477,8 @@ every non-empty condition matches:
 - `subject` — if set, the principal's `sub` claim must equal it
   **exactly**. NULL means "any subject".
 - `any_scope` — if non-empty, the principal must hold **at least one**
-  of the listed scopes. NULL/empty means "any scope set".
+  of the listed values among its scopes (`scope`, `scp`) or its roles
+  (`roles` claim). NULL/empty means "any scope set".
 - `actions` — if non-empty, the request's action must be in the
   list. NULL/empty means "any action".
 - `object_pattern` — if set, the touched object name must glob-match

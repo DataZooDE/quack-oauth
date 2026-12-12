@@ -153,6 +153,44 @@ def test_a014_nbf_in_the_future(host, client, keycloak):
     assert_gw(r["error"], "GW-A014", "unauthenticated")
 
 
+CLOCK_SKEW_WHAT = "the token is not valid yet (issued in the future)"
+CLOCK_SKEW_FIX = ("The clocks of the gateway host and the identity provider differ by more than `clock_skew_s`. "
+                  "Sync the clocks (NTP).")
+
+
+def test_a014_token_issued_in_the_future_says_the_clocks_differ(host, client):
+    """An IdP whose clock runs ahead issues a token with iat (no nbf) beyond the skew: the client is told
+    the token is not valid yet and the clocks differ, never that it has expired."""
+    from jwks_stub import JwksStub
+
+    stub = JwksStub()
+    try:
+        h = host("--issuer", stub.issuer_arg(), issuer=False)
+        token = stub.token("alice", iat_offset=600)
+        assert "nbf" not in claims(token)
+        _, r = connect(client, h, token)
+        assert_gw(r["error"], "GW-A014", "unauthenticated", what=CLOCK_SKEW_WHAT, fix=CLOCK_SKEW_FIX)
+        assert "expired" not in r["error"]
+        # control: the same IdP's token issued now is accepted
+        _, r = connect(client, h, stub.token("alice"))
+        assert r["ok"], r
+    finally:
+        stub.close()
+
+
+def test_a003_expired_token_still_says_expired(host, client):
+    from jwks_stub import JwksStub
+
+    stub = JwksStub()
+    try:
+        h = host("--issuer", stub.issuer_arg(), issuer=False)
+        _, r = connect(client, h, stub.token("alice", lifetime=60, iat_offset=-600))
+        assert_gw(r["error"], "GW-A003", "unauthenticated")
+        assert "the token has expired" in r["error"] and "not valid yet" not in r["error"]
+    finally:
+        stub.close()
+
+
 def test_raw_validation_text_never_reaches_the_client(host, client, keycloak):
     h = host()
     _, r = connect(client, h, "not-a-jwt")
