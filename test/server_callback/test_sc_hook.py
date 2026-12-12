@@ -231,3 +231,54 @@ def test_a_tool_call_out_denial_with_a_non_authorization_code_is_clamped_to_a005
     assert f"GW-{gw_id}" not in r["error"]
     assert audit_detail(h, "GW-A005") == [f"policy: custom (policy denied with GW-{gw_id}, clamped)"]
     assert sapcalls(h) == 0
+
+
+def test_audit_allowed_records_every_statement_with_its_hash(host, client, keycloak):
+    """erpl-gateway G7: with `audit_allowed`, every statement authorization lets through is an `authz_ok`
+    record (principal, session HMAC, kind, object, SHA-256 of the text quack received), and refusals
+    carry the same facts. The text itself is never in a record."""
+    import hashlib
+
+    def sha(sql):
+        return hashlib.sha256(sql.encode()).hexdigest()
+
+    h = with_packs(host, "--audit-allowed")
+    alice = connect(client, h, keycloak.token("alice"))
+    tool_sql = "SELECT * FROM demo.orders(3)"
+    assert raw(alice, tool_sql)["ok"]
+    refused_sql = "SELECT * FROM main.private"
+    assert not raw(alice, refused_sql)["ok"]
+    admin = connect(client, h, keycloak.token("gwadmin"))
+    admin_sql = "SELECT count(*) AS n FROM main.private"
+    assert raw(admin, admin_sql)["ok"]
+
+    def records():
+        return [a for a in h.audit() if a["event"] in ("authz_ok", "authz_denied", "introspection_rewritten")]
+    h.wait_for(lambda: any(a.get("sql_sha256") == sha(admin_sql) for a in records()))
+    by_hash = {a["sql_sha256"]: a for a in records() if a["event"] != "introspection_rewritten"}
+    ok = by_hash[sha(tool_sql)]
+    assert (ok["event"], ok["kind"], ok["object"]) == ("authz_ok", "tool_call", "demo.orders"), ok
+    assert "#" in ok["principal"], ok
+    assert len(ok["session_hmac"]) == 64 and ok["key_id"] == "test-k1", ok
+    assert "gw-user" in ok["roles"], ok  # the roles the session was bound with
+    signin = [a for a in h.audit() if a["event"] == "authn_ok" and a["session_hmac"] == ok["session_hmac"]]
+    assert signin and signin[0]["roles"] == ok["roles"], signin
+    denied = by_hash[sha(refused_sql)]
+    assert denied["event"] == "authz_denied" and denied["error_id"] == "GW-A006", denied
+    assert denied["session_hmac"] == ok["session_hmac"]  # the same session
+    adm = by_hash[sha(admin_sql)]
+    assert (adm["event"], adm["kind"], adm["object"]) == ("authz_ok", "admin", ""), adm
+    assert adm["session_hmac"] != ok["session_hmac"]
+    attach = [a for a in records() if a["event"] == "introspection_rewritten"]
+    assert attach and all(a["kind"] == "introspection" and len(a["sql_sha256"]) == 64 for a in attach), attach
+    text = h.audit_path.read_text()
+    assert "main.private" not in text and "demo.orders(3)" not in text  # never the SQL text
+
+
+def test_without_audit_allowed_only_refusals_are_audited(host, client, keycloak):
+    h = with_packs(host)
+    alice = connect(client, h, keycloak.token("alice"))
+    assert raw(alice, "SELECT * FROM demo.orders(3)")["ok"]
+    assert not raw(alice, "SELECT * FROM main.private")["ok"]
+    h.wait_for(lambda: any(a["event"] == "authz_denied" for a in h.audit()))
+    assert not [a for a in h.audit() if a["event"] == "authz_ok"]

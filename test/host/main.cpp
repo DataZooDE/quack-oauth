@@ -177,6 +177,7 @@ struct Args {
 	bool force_mbedtls_unsafe = false;
 	bool preset_mbedtls_util = false;
 	string audit_file;
+	bool audit_allowed = false; // erpl-gateway G7: authz_ok records too
 	string all_logging; // directory for profiler output; empty = off
 	string late_profiling; // directory: a profiling callback registered after Start (I1 test)
 	int64_t jwks_wait_ms = -1;
@@ -290,6 +291,8 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 			args.preset_mbedtls_util = true;
 		} else if (a == "--audit-file") {
 			args.audit_file = next();
+		} else if (a == "--audit-allowed") {
+			args.audit_allowed = true;
 		} else if (a == "--all-logging") {
 			args.all_logging = next();
 		} else if (a == "--late-profiling") {
@@ -452,6 +455,7 @@ int main(int argc, char **argv) {
 	}
 	options.identity.audit_key = "test-host-audit-key";
 	options.identity.audit_key_id = "test-k1";
+	options.identity.audit_allowed = args.audit_allowed;
 	options.identity.audit_sink = [&](const QuackOauthAuditRecord &r) {
 		std::lock_guard<std::mutex> guard(audit_mu);
 		if (!audit.is_open()) {
@@ -460,7 +464,13 @@ int main(int argc, char **argv) {
 		audit << "{\"ts\":" << r.ts_s << ",\"event\":" << Json(r.event) << ",\"error_id\":" << Json(r.error_id)
 		      << ",\"code\":" << Json(r.code) << ",\"principal\":" << Json(r.principal)
 		      << ",\"session_hmac\":" << Json(r.session_hmac) << ",\"key_id\":" << Json(r.key_id)
-		      << ",\"detail\":" << Json(r.detail) << ",\"severity\":" << Json(r.severity) << "}" << std::endl;
+		      << ",\"detail\":" << Json(r.detail) << ",\"severity\":" << Json(r.severity)
+		      << ",\"kind\":" << Json(r.kind) << ",\"object\":" << Json(r.object)
+		      << ",\"sql_sha256\":" << Json(r.sql_sha256) << ",\"roles\":[";
+		for (size_t i = 0; i < r.roles.size(); i++) {
+			audit << (i ? "," : "") << Json(r.roles[i]);
+		}
+		audit << "]}" << std::endl;
 	};
 
 	for (auto tool : {"gwtest.whoami", "gwtest.sap"}) {
