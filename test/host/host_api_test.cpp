@@ -45,3 +45,31 @@ TEST_CASE("F8: the gateway is told when the host stops serving, outside the host
 	CHECK_FALSE(host->StopQuackServer("again (test)")); // not serving: nothing to stop, no second call
 	CHECK(reasons.size() == 1);
 }
+
+TEST_CASE("F6: the GW-A005 fix names gateway.yaml and the reload command", "[host][F6]") {
+	// erpl-gateway G4 mirrors this text byte for byte in src/core/error_codes.inc (a gateway test compares
+	// the two copies). Change both together.
+	CHECK(quack_oauth::GwErrorText(quack_oauth::GwError::A005) ==
+	      "GW-A005 forbidden: the policy does not allow this tool for this principal - Ask a gateway admin to "
+	      "grant the tool: `policies.grants` in gateway.yaml, then `erpl-gateway policies reload`.");
+}
+
+TEST_CASE("G4: a tool call-out returning the bare QuackOauthToolDecision still works", "[host][G4]") {
+	QuackOauthPolicy policy;
+	// the gateway's shape before QuackOauthToolAnswer: the lambda returns the enum
+	policy.tool = [](const QuackOauthPrincipal &, const string &, const string &tool) {
+		return tool == "orders" ? QuackOauthToolDecision::Allowed : QuackOauthToolDecision::Denied;
+	};
+	QuackOauthPrincipal who;
+	auto allowed = policy.tool(who, "demo", "orders");
+	CHECK(allowed == QuackOauthToolDecision::Allowed);
+	auto denied = policy.tool(who, "demo", "secret");
+	CHECK(denied == QuackOauthToolDecision::Denied);
+	CHECK(denied.error == quack_oauth::GwError::A005); // a bare Denied: catalogue code and text
+	CHECK(denied.what.empty());
+	CHECK(denied.detail.empty());
+	auto custom = QuackOauthToolAnswer::Deny(quack_oauth::GwError::A005, "needs sap-analyst", "audit");
+	CHECK(custom == QuackOauthToolDecision::Denied);
+	CHECK(custom.what == "needs sap-analyst");
+	CHECK(custom.detail == "audit");
+}

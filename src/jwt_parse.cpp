@@ -79,17 +79,24 @@ static void ExtractScopes(const jwt::decoded_jwt<TraitsT> &decoded, JwtParsed &o
 			}
 		}
 	}
-	// `roles` (Entra app roles, Auth0 RBAC): array of strings. Required
-	// for client_credentials flows -- those tokens carry NO `scope`/`scp`,
-	// only `roles` from the App registration's "App roles" definitions.
-	if (decoded.has_payload_claim("roles")) {
-		const auto claim = decoded.get_payload_claim("roles");
-		if (claim.get_type() == jwt::json::type::array) {
-			for (const auto &v : claim.as_array()) {
+	// `roles` (Entra app roles, Auth0 RBAC). Required for client_credentials flows -- those tokens
+	// carry NO `scope`/`scp`, only `roles` from the App registration's "App roles" definitions.
+	// Review F1 (erpl-gateway G4): read exactly as flapi's getClaimArray reads it, so one token gives
+	// the same roles on the SQL and the MCP door: an array keeps its string items, a scalar string is a
+	// one-element list, absent or any other type (number, bool, null, object) is no roles. Read from
+	// the raw JSON value: jwt-cpp's get_type() throws on null, which must not fail the whole token.
+	const auto payload = decoded.get_payload_json();
+	const auto roles = payload.find("roles");
+	if (roles != payload.end()) {
+		const auto &value = roles->second;
+		if (value.is<TraitsT::array_type>()) {
+			for (const auto &v : value.get<TraitsT::array_type>()) {
 				if (v.is<std::string>()) {
 					out.roles.push_back(v.get<std::string>());
 				}
 			}
+		} else if (value.is<std::string>()) {
+			out.roles.push_back(value.get<std::string>());
 		}
 	}
 }

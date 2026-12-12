@@ -193,3 +193,84 @@ TEST_CASE("ScopesFromJwt splits `scope` on runs of spaces", "[jwt][parse][scope]
 	p.scp = {"c"};
 	CHECK(quack_oauth::ScopesFromJwt(p) == std::vector<std::string> {"a", "b", "c"});
 }
+
+// Review F1 (erpl-gateway G4): `roles` parity with flapi's getClaimArray. The same token must give the
+// same roles on the SQL door (quack-oauth) and the MCP door (flapi): an array keeps its string items, a
+// scalar string is a one-element list, absent is empty, and any other type is empty.
+namespace {
+
+std::string B64Url(const std::string &in) {
+	static const char *alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+	std::string out;
+	size_t i = 0;
+	for (; i + 2 < in.size(); i += 3) {
+		const unsigned n = (static_cast<unsigned char>(in[i]) << 16) | (static_cast<unsigned char>(in[i + 1]) << 8) |
+		                   static_cast<unsigned char>(in[i + 2]);
+		out += alphabet[(n >> 18) & 63];
+		out += alphabet[(n >> 12) & 63];
+		out += alphabet[(n >> 6) & 63];
+		out += alphabet[n & 63];
+	}
+	if (i + 1 == in.size()) {
+		const unsigned n = static_cast<unsigned char>(in[i]) << 16;
+		out += alphabet[(n >> 18) & 63];
+		out += alphabet[(n >> 12) & 63];
+	} else if (i + 2 == in.size()) {
+		const unsigned n = (static_cast<unsigned char>(in[i]) << 16) | (static_cast<unsigned char>(in[i + 1]) << 8);
+		out += alphabet[(n >> 18) & 63];
+		out += alphabet[(n >> 12) & 63];
+		out += alphabet[(n >> 6) & 63];
+	}
+	return out;
+}
+
+// An unsigned token (the parse-only path does not verify) whose payload carries `roles_json` as the
+// value of `roles`, or no `roles` claim when it is empty.
+std::string TokenWithRoles(const std::string &roles_json) {
+	std::string payload = R"({"sub":"dave","iss":"https://idp.example","aud":"api://quack","exp":1735689600)";
+	if (!roles_json.empty()) {
+		payload += R"(,"roles":)" + roles_json;
+	}
+	payload += "}";
+	return B64Url(R"({"alg":"RS256","typ":"JWT","kid":"key-5"})") + "." + B64Url(payload) + ".sig";
+}
+
+std::vector<std::string> RolesOf(const std::string &roles_json) {
+	const auto p = ParseJwt(TokenWithRoles(roles_json));
+	REQUIRE(p.has_value());
+	return p->roles;
+}
+
+} // namespace
+
+TEST_CASE("F1: an array `roles` claim keeps its string items", "[jwt][parse][roles][F1]") {
+	CHECK(RolesOf(R"(["sap-analyst","gw-admin"])") == std::vector<std::string> {"sap-analyst", "gw-admin"});
+	// non-string items are skipped, as flapi does
+	CHECK(RolesOf(R"(["sap-analyst",7,null,{"a":1}])") == std::vector<std::string> {"sap-analyst"});
+}
+
+TEST_CASE("F1: a scalar string `roles` claim is a one-element list (flapi parity)", "[jwt][parse][roles][F1]") {
+	CHECK(RolesOf(R"("sap-analyst")") == std::vector<std::string> {"sap-analyst"});
+	// a role name with a space stays one role: `roles` is not space-split like `scope`
+	CHECK(RolesOf(R"("sap analyst")") == std::vector<std::string> {"sap analyst"});
+}
+
+TEST_CASE("F1: an absent `roles` claim gives no roles", "[jwt][parse][roles][F1]") {
+	CHECK(RolesOf("").empty());
+}
+
+TEST_CASE("F1: a `roles` claim of any other type gives no roles", "[jwt][parse][roles][F1]") {
+	CHECK(RolesOf("42").empty());
+	CHECK(RolesOf("4.5").empty());
+	CHECK(RolesOf("true").empty());
+	CHECK(RolesOf("null").empty());
+	CHECK(RolesOf(R"({"role":"sap-analyst"})").empty());
+}
+
+TEST_CASE("F1: PrincipalFromJwt carries a scalar `roles` claim as one role", "[jwt][parse][roles][F1]") {
+	const auto p = ParseJwt(TokenWithRoles(R"("gw-admin")"));
+	REQUIRE(p.has_value());
+	const auto principal = quack_oauth::PrincipalFromJwt(*p);
+	CHECK(principal.roles == std::vector<std::string> {"gw-admin"});
+	CHECK(principal.scopes.empty());
+}

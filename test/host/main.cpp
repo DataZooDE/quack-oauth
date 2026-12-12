@@ -190,6 +190,14 @@ struct Args {
 	// SQL contains text; "pack.tool=<sql>" rewrites to sql; "pack.tool" throws.
 	vector<std::pair<string, string>> hook_limit, hook_deny, hook_rewrite;
 	vector<string> hook_throw;
+	// Review F4/F3 (QuackOauthHostOptions::authorization_hooks, installed before quack serves):
+	// "--hook-deny-at-start text=A0nn" as --hook-deny; "--hook-record" logs each statement's kind,
+	// admin flag and pack.tool (the `hook-log` command prints them).
+	vector<std::pair<string, string>> hook_deny_at_start;
+	// "--tool-deny pack.tool=A0nn:what": the G4 tool call-out denies that tool with its own code and
+	// <what> (QuackOauthToolAnswer::Deny); audit detail "policy: custom".
+	std::map<string, std::pair<string, string>> tool_deny;
+	bool hook_record = false;
 	// "--hook-reenter <method>": on demo.orders the hook calls a host method (F8 re-entry test):
 	// sweep, stop-quack, stop or register.
 	vector<string> hook_reenter;
@@ -239,6 +247,20 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 			auto eq = spec.find('=');
 			auto &list = a == "--hook-limit" ? args.hook_limit : a == "--hook-deny" ? args.hook_deny : args.hook_rewrite;
 			list.emplace_back(spec.substr(0, eq), eq == string::npos ? string() : spec.substr(eq + 1));
+		} else if (a == "--hook-deny-at-start") {
+			auto spec = next();
+			auto eq = spec.find('=');
+			args.hook_deny_at_start.emplace_back(spec.substr(0, eq), eq == string::npos ? string() : spec.substr(eq + 1));
+		} else if (a == "--tool-deny") {
+			auto spec = next();
+			auto eq = spec.find('=');
+			auto colon = spec.find(':', eq);
+			if (eq == string::npos || colon == string::npos) {
+				throw std::runtime_error("--tool-deny wants pack.tool=A0nn:what");
+			}
+			args.tool_deny[spec.substr(0, eq)] = {spec.substr(eq + 1, colon - eq - 1), spec.substr(colon + 1)};
+		} else if (a == "--hook-record") {
+			args.hook_record = true;
 		} else if (a == "--hook-throw") {
 			args.hook_throw.push_back(next());
 		} else if (a == "--hook-reenter") {
@@ -461,7 +483,23 @@ int main(int argc, char **argv) {
 		}
 		return false;
 	};
-	options.identity.policy.tool = [&](const QuackOauthPrincipal &who, const string &pack, const string &tool) {
+	auto gw_error_of = [](const string &id) {
+		auto error = quack_oauth::GwError::A005;
+		for (int i = 0; i <= static_cast<int>(quack_oauth::GwError::A020); i++) {
+			auto e = static_cast<quack_oauth::GwError>(i);
+			if (string(quack_oauth::GwErrorId(e)) == "GW-" + id) {
+				error = e;
+			}
+		}
+		return error;
+	};
+	options.identity.policy.tool = [&](const QuackOauthPrincipal &who, const string &pack,
+	                                   const string &tool) -> QuackOauthToolAnswer {
+		auto denied = args.tool_deny.find(pack + "." + tool);
+		if (denied != args.tool_deny.end()) {
+			return QuackOauthToolAnswer::Deny(gw_error_of(denied->second.first), denied->second.second,
+			                                  "policy: custom");
+		}
 		auto it = args.tools.find(pack + "." + tool);
 		if (it == args.tools.end()) {
 			return QuackOauthToolDecision::NotATool;
@@ -494,6 +532,39 @@ int main(int argc, char **argv) {
 			}
 			return false;
 		};
+	}
+
+	// Review F4: hooks handed to Start, in force before quack opens its port.
+	std::mutex hook_log_mu;
+	vector<string> hook_log;
+	if (args.hook_record) {
+		options.authorization_hooks.push_back([&hook_log_mu, &hook_log](const QuackOauthAuthzContext &ctx) {
+			string kind;
+			switch (ctx.kind) {
+			case QuackOauthStatementKind::ToolCall:
+				kind = "ToolCall";
+				break;
+			case QuackOauthStatementKind::Transaction:
+				kind = "Transaction";
+				break;
+			case QuackOauthStatementKind::Admin:
+				kind = "Admin";
+				break;
+			}
+			std::lock_guard<std::mutex> guard(hook_log_mu);
+			hook_log.push_back("{\"kind\":" + Json(kind) + ",\"admin\":" + (ctx.admin ? "true" : "false") +
+			                   ",\"pack\":" + Json(ctx.pack) + ",\"tool\":" + Json(ctx.tool) + "}");
+			return QuackOauthAuthzDecision::Allow();
+		});
+	}
+	for (auto &kv : args.hook_deny_at_start) {
+		auto error = gw_error_of(kv.second);
+		options.authorization_hooks.push_back([kv, error](const QuackOauthAuthzContext &ctx) {
+			if (ctx.sql.find(kv.first) == string::npos) {
+				return QuackOauthAuthzDecision::Allow();
+			}
+			return QuackOauthAuthzDecision::Deny(error, string(), "host hook: " + kv.first);
+		});
 	}
 
 	unique_ptr<QuackOauthHost> host;
@@ -649,6 +720,13 @@ int main(int argc, char **argv) {
 				Reply("OK {\"termination_undelivered_total\":" + std::to_string(m.termination_undelivered_total) +
 				      ",\"sessions_undelivered\":" + std::to_string(m.sessions_undelivered) +
 				      ",\"oldest_undelivered_ms\":" + std::to_string(m.oldest_undelivered_ms) + "}");
+			} else if (cmd == "hook-log") {
+				std::lock_guard<std::mutex> guard(hook_log_mu);
+				string out = "OK [";
+				for (idx_t i = 0; i < hook_log.size(); i++) {
+					out += (i ? "," : "") + hook_log[i];
+				}
+				Reply(out + "]");
 			} else if (cmd == "sapcalls") {
 				Reply("OK " + std::to_string(g_sap_calls.load()));
 			} else if (cmd == "force-stop-async") {

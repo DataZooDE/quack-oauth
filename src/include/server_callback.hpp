@@ -81,12 +81,43 @@ struct QuackOauthPrincipal {
 // G4's answer for one `<pack>.<tool>` (§3). NotATool: not a registered tool (GW-A006).
 enum class QuackOauthToolDecision { NotATool, Allowed, Denied };
 
+// What QuackOauthPolicy::tool returns: a QuackOauthToolDecision (it converts implicitly, so a call-out
+// that returns the enum keeps working), or a denial with its own text (erpl-gateway G4: the policy
+// decides alone, and the client still gets the gateway's GW-A005 line). The denial has the shape of a
+// hook's QuackOauthAuthzDecision::Deny and the same clamp: `error` may be GW-A005, A006, A007, A008 or
+// A011; any other code reaches the client as GW-A005, and the audit detail notes the code.
+// A bare Denied keeps the catalogue's text ("the policy does not allow this tool for this principal").
+struct QuackOauthToolAnswer {
+	QuackOauthToolDecision decision = QuackOauthToolDecision::NotATool;
+	quack_oauth::GwError error = quack_oauth::GwError::A005; // Denied: the GW id the client sees
+	string what;   // Denied: replaces the catalogue's <what>; empty: keep it
+	string detail; // Denied: audit only, never shown to the client; empty: "policy denies <pack>.<tool>"
+
+	QuackOauthToolAnswer() = default;
+	QuackOauthToolAnswer(QuackOauthToolDecision decision) : decision(decision) { // NOLINT: implicit on purpose
+	}
+	static QuackOauthToolAnswer Deny(quack_oauth::GwError error, string what = string(), string detail = string()) {
+		QuackOauthToolAnswer a(QuackOauthToolDecision::Denied);
+		a.error = error;
+		a.what = std::move(what);
+		a.detail = std::move(detail);
+		return a;
+	}
+	bool operator==(QuackOauthToolDecision other) const {
+		return decision == other;
+	}
+	bool operator!=(QuackOauthToolDecision other) const {
+		return decision != other;
+	}
+};
+
 // The gateway's policy (G4), asked on every statement; nothing is cached here (I6). Call-outs on quack's
 // request threads (see QuackOauthHookReentry): a function that throws denies the statement with
 // GW-A005, one that calls back into the host too. A blocking store read holds one HTTP worker.
 struct QuackOauthPolicy {
-	// Unset: nothing is a tool.
-	std::function<QuackOauthToolDecision(const QuackOauthPrincipal &, const string &pack, const string &tool)> tool;
+	// Unset: nothing is a tool. Returns a QuackOauthToolDecision or a QuackOauthToolAnswer::Deny with its
+	// own text (see QuackOauthToolAnswer).
+	std::function<QuackOauthToolAnswer(const QuackOauthPrincipal &, const string &pack, const string &tool)> tool;
 	// The pack schemas the principal may see in ATTACH introspection. Unset: none.
 	std::function<vector<string>(const QuackOauthPrincipal &)> visible_packs;
 	// Unset: the principal is an admin when its roles contain `admin_role` (roles only, never scopes).
@@ -149,12 +180,34 @@ void RegisterQuackOauthServerCallbacks(ExtensionLoader &loader);
 // pinned ATTACH introspection (already rewritten). It can only narrow: allow, rewrite, or deny.
 // Valid only for the duration of the hook call: `principal` and `sql` are references into the
 // authorization callback's frame. A hook that keeps anything for later (async work, a cache) copies it.
+//
+// Review F3 (erpl-gateway G4): which kind of statement the hook sees. quack-oauth decides it before any
+// hook runs, so a host switches on it instead of inferring it (from an empty pack, say). A non-admin
+// statement has passed the closed §3 grammar (one statement; Reject never reaches a hook, it is denied
+// with GW-A006 first); an admin's statements skip that grammar. Fail closed in a host: deny any kind
+// your switch does not know, since a later quack-oauth may add one (for example a read-only DESCRIBE).
+enum class QuackOauthStatementKind {
+	// Non-admin, one tool call: `FROM <pack>.<tool>(...)` (also as `SELECT ... FROM`, with simple
+	// filters) or `CALL <pack>.<tool>(...)`, literal arguments only. `pack` and `tool` are set, and the G4
+	// policy (QuackOauthPolicy::tool) has already answered Allowed for them.
+	ToolCall,
+	// Non-admin, one transaction statement: BEGIN [TRANSACTION], COMMIT, ROLLBACK, ABORT. `pack` and
+	// `tool` are empty; no policy was asked (it runs no tool).
+	Transaction,
+	// An admin (QuackOauthPolicy::is_admin, or the admin role): any SQL that passed I4 deny by kind,
+	// possibly several statements in one request. `pack` and `tool` are empty: the grammar was not
+	// applied, so a tool call by an admin is not recognised as one.
+	Admin,
+};
+
+// Valid only for the duration of the hook call (see above).
 struct QuackOauthAuthzContext {
 	const QuackOauthPrincipal &principal;
-	bool admin;
+	bool admin;        // the same as kind == QuackOauthStatementKind::Admin
 	const string &sql; // the statement as it would run (after earlier hooks)
-	string pack;       // non-admin tool call: the tool's schema and name, as written; empty otherwise
+	string pack;       // ToolCall: the tool's schema and name, as written; empty otherwise
 	string tool;
+	QuackOauthStatementKind kind; // review F3: see QuackOauthStatementKind
 };
 
 struct QuackOauthAuthzDecision {
@@ -219,8 +272,11 @@ bool QuackOauthInAuthorizationHook();
 void QuackOauthRefuseFromHook(const char *method);
 
 // Appends `hook`; hooks run in registration order, each on the previous one's rewrite. Safe while
-// serving: a statement uses the hook list as it was when its authorization started.
+// serving: a statement uses the hook list as it was when its authorization started. A host passes its
+// hooks in QuackOauthHostOptions::authorization_hooks instead, so they are in force before quack serves.
 void RegisterAuthorizationHook(QuackOauthServerState &state, QuackOauthAuthorizationHook hook);
+// The number of hooks installed (tests).
+idx_t QuackOauthAuthorizationHookCount(QuackOauthServerState &state);
 
 
 } // namespace duckdb

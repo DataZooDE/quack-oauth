@@ -431,6 +431,11 @@ void QuackOauthHost::StartInternal() {
 		// F3: one host per database, checked before anything is changed. Registers the I4 second layer
 		// (the bound-plan guard), before quack can accept a connection.
 		state = InstallQuackOauthServer(db, options.identity, token, BoundPlanGuard);
+		// Review F4: the host's hooks are in force before quack's callbacks are ours and before
+		// quack_serve opens the port. Checked up front, so a bad one fails Start before anything listens.
+		for (auto &hook : options.authorization_hooks) {
+			::duckdb::RegisterAuthorizationHook(*state, hook);
+		}
 		// Installed only where DuckDB has no random source yet; one that is there already, or the
 		// force_mbedtls_unsafe switch, makes the start fail below (RandomSourceIsOurs).
 		if (!db_config.encryption_util && !db_config.options.force_mbedtls) {
@@ -525,6 +530,7 @@ void QuackOauthHost::StartInternal() {
 		}
 		listen_uri = served.rows[0][0].ToString();
 		created = true;
+		QUACK_OAUTH_PAUSE("start.after_serve"); // review F4 test: quack listens, Start not returned
 		QUACK_OAUTH_FAIL_POINT("start.after_serve");
 		auto port_rows = Run(*host_connection, "SELECT (quack_uri_parser($1, $2)).port",
 		                     {Value(listen_uri), Value::BOOLEAN(options.tls)});

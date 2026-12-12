@@ -5,6 +5,8 @@ in B5/B6: the test-only static host (CreateServer), real Keycloak, stock DuckDB 
 client processes. The hooks are the test host's `--hook-*` stand-ins for the gateway's.
 """
 
+import json
+
 import pytest
 
 from conftest import assert_gw
@@ -136,3 +138,96 @@ def test_a_policy_call_that_re_enters_the_host_is_refused_with_a005(host, client
     r = client().attach(h.uri, keycloak.token("alice"))
     assert_gw(r["error"], "GW-A005", "forbidden")
     assert "policy call re-entered the host" in audit_detail(h, "GW-A005")
+
+
+# --- erpl-gateway G4 review F3/F4: hooks given at Start, and the statement kind ---------------------
+
+
+def hook_log(h):
+    """What the `--hook-record` hook saw, one {"kind", "admin", "pack", "tool"} per statement."""
+    return json.loads(h.ok("hook-log"))
+
+
+def test_a_hook_given_in_the_options_sees_the_first_statement(host, client, keycloak):
+    """Review F4: QuackOauthHostOptions::authorization_hooks are installed before quack opens its port,
+    so there is no window after Start in which a statement skips them. The very first client
+    statement after LISTEN is consulted (the deterministic window check is host_test's [F4])."""
+    h = with_packs(host, "--hook-record")
+    assert hook_log(h) == []  # the host's own setup SQL is not client SQL
+    c = connect(client, h, keycloak.token("alice"))
+    assert c.query("SELECT * FROM gw.demo.orders(2)")["ok"]
+    # the quack client wraps a query on an attached catalog in its own transaction: the first statement
+    # the server sees is that BEGIN, and the hook was consulted for it
+    tool = {"kind": "ToolCall", "admin": False, "pack": "demo", "tool": "orders"}
+    tx = {"kind": "Transaction", "admin": False, "pack": "", "tool": ""}
+    assert hook_log(h) == [tx, tool, tx]
+
+
+def test_a_hook_given_in_the_options_denies_the_first_statement(host, client, keycloak):
+    """Review F4: a deny hook given at Start is in force for the first statement, with no race."""
+    h = with_packs(host, "--hook-deny-at-start", "orders(7)=A005")
+    c = connect(client, h, keycloak.token("alice"))
+    r = c.query("SELECT * FROM gw.demo.orders(7)")
+    assert_gw(r["error"], "GW-A005", "forbidden")
+    assert audit_detail(h, "GW-A005") == ["host hook: orders(7)"]
+    assert sapcalls(h) == 0
+
+
+def test_the_hook_sees_the_statement_kind(host, client, keycloak):
+    """Review F3: QuackOauthAuthzContext::kind is the §3 grammar kind for non-admins (ToolCall or
+    Transaction; Reject never reaches a hook) and Admin for admins, whose SQL skips the grammar."""
+    h = with_packs(host, "--hook-record")
+    alice = connect(client, h, keycloak.token("alice"))
+    assert alice.query("SELECT * FROM gw.demo.orders(1)")["ok"]
+    for sql in ["BEGIN TRANSACTION", "SELECT * FROM demo.orders(1)", "COMMIT", "ROLLBACK"]:
+        r = raw(alice, sql)
+        assert r["ok"] or sql == "ROLLBACK", (sql, r)  # ROLLBACK without a transaction may fail at run time
+    assert_gw(raw(alice, "SELECT * FROM main.private")["error"], "GW-A006", "forbidden")  # Reject: no hook
+    admin = connect(client, h, keycloak.token("gwadmin"))
+    assert raw(admin, "SELECT count(*) FROM main.private")["ok"]
+    assert raw(admin, "SELECT * FROM demo.orders(1)")["ok"]
+
+    tool = {"kind": "ToolCall", "admin": False, "pack": "demo", "tool": "orders"}
+    tx = {"kind": "Transaction", "admin": False, "pack": "", "tool": ""}
+    adm = {"kind": "Admin", "admin": True, "pack": "", "tool": ""}
+    log = hook_log(h)
+    # the client's own BEGIN/COMMIT around the attached-catalog query, then the raw statements one by
+    # one (the rejected SELECT never reaches a hook); an admin's tool call is Admin, without pack/tool
+    assert log == [tx, tool, tx, tx, tool, tx, tx, adm, adm], json.dumps([e["kind"] for e in log])
+
+
+# --- erpl-gateway G4: the tool call-out denies with its own text ------------------------------------
+
+
+def test_a_tool_call_out_denial_reaches_the_client_verbatim(host, client, keycloak):
+    """QuackOauthToolAnswer::Deny: the G4 policy alone decides and the client gets its own <what>
+    with GW-A005; the detail stays in the audit log."""
+    what = "the tool demo.orders needs the role sap-analyst"
+    h = with_packs(host, "--tool-deny", f"demo.orders=A005:{what}")
+    c = connect(client, h, keycloak.token("alice"))
+    r = c.query("SELECT * FROM gw.demo.orders(2)")
+    assert_gw(r["error"], "GW-A005", "forbidden", what=what)
+    assert "policy: custom" not in r["error"]
+    assert audit_detail(h, "GW-A005") == ["policy: custom"]
+    assert sapcalls(h) == 0
+
+
+def test_a_bare_denied_from_the_tool_call_out_keeps_the_catalogue_text(host, client, keycloak):
+    h = with_packs(host)
+    c = connect(client, h, keycloak.token("alice"))
+    r = c.query("SELECT * FROM gw.demo.secret()")  # registered, granted to nobody: a bare Denied
+    assert_gw(r["error"], "GW-A005", "forbidden")
+    assert "the policy does not allow this tool for this principal" in r["error"]
+    assert audit_detail(h, "GW-A005") == ["policy denies demo.secret"]
+
+
+@pytest.mark.parametrize("gw_id", ["A002", "A010", "A020"])
+def test_a_tool_call_out_denial_with_a_non_authorization_code_is_clamped_to_a005(host, client, keycloak, gw_id):
+    what = "the tool demo.orders is switched off"
+    h = with_packs(host, "--tool-deny", f"demo.orders={gw_id}:{what}")
+    c = connect(client, h, keycloak.token("alice"))
+    r = c.query("SELECT * FROM gw.demo.orders(2)")
+    assert_gw(r["error"], "GW-A005", "forbidden", what=what)
+    assert f"GW-{gw_id}" not in r["error"]
+    assert audit_detail(h, "GW-A005") == [f"policy: custom (policy denied with GW-{gw_id}, clamped)"]
+    assert sapcalls(h) == 0
