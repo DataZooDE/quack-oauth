@@ -331,8 +331,9 @@ CATALOGUE = {
                 "Ask a gateway admin to grant the tool: `policies.grants` in gateway.yaml, then "
                 "`erpl-gateway policies reload`."),
     "GW-A006": ("forbidden", "this SQL is outside the allowed grammar",
-                "Call a pack tool: `FROM <pack>.<tool>(...)` with literal arguments and simple filters. "
-                "Raw SQL needs the admin role."),
+                "Call a pack tool: `FROM gw.<pack>.<tool>(...)` with literal arguments and simple filters. To count, "
+                "group or join, fetch the rows first (`CREATE TEMP TABLE t AS FROM gw.<pack>.<tool>(...)` calls the "
+                "tool once) and work on t. Raw SQL needs the admin role."),
     "GW-A007": ("forbidden", "the request contains several statements", "Send one statement per request."),
     "GW-A008": ("unauthenticated", "the session ended (expired, revoked or idle)",
                 "Your session ended. Sign in again and rerun the query."),
