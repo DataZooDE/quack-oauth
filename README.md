@@ -902,6 +902,7 @@ exercising the wiring no in-process test can.
 
 ## Documentation
 
+- **[OAuth Security Principles & Architecture](docs/background/01-oauth-security-principles.md)** — first-principles guide to AuthN/AuthZ, JWT/JWKS attacks, token flows, session binding, and multi-hop confused-deputy defense (index: [docs/background/README.md](docs/background/README.md)).
 - **[API_REFERENCE.md](API_REFERENCE.md)** — complete function / SECRET / setting reference.
 - **[Key Rotation Guide](API_REFERENCE.md#key-rotation)** — in-flight key rotation, corroborated eviction, and multi-tenant cache isolation.
 - **[requirements.md](requirements.md)** — functional spec.
