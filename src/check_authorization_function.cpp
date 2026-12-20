@@ -63,6 +63,22 @@ static int64_t LookupClockSkew(ClientContext &context) {
 	return std::clamp<int64_t>(static_cast<int64_t>(v.GetValue<int32_t>()), 0, 3600);
 }
 
+void LoadActivePolicy(ClientContext &context, std::optional<quack_oauth::PolicyDocument> &out_policy,
+                      bool &out_load_failed) {
+	out_policy.reset();
+	out_load_failed = false;
+	const auto policy_table = LookupPolicyTable(context);
+	const auto default_allow = LookupDefaultAllow(context);
+	if (!policy_table.empty()) {
+		out_policy = LoadPolicyFromTable(context, policy_table);
+		if (!out_policy.has_value()) {
+			out_load_failed = true;
+		} else {
+			out_policy->default_allow = default_allow;
+		}
+	}
+}
+
 static void CheckAuthorizationScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	QUACK_OAUTH_REQUIRE_GATEWAY_CONTEXT(state.GetContext());
 #ifndef __EMSCRIPTEN__
@@ -76,18 +92,9 @@ static void CheckAuthorizationScalarFun(DataChunk &args, ExpressionState &state,
 	// schema, malformed action name), we default-deny rather than silently
 	// falling back to the default scope policy -- safer for accidental
 	// typos than failing open.
-	const auto policy_table = LookupPolicyTable(context);
-	const auto default_allow = LookupDefaultAllow(context);
 	std::optional<quack_oauth::PolicyDocument> policy;
 	bool policy_load_failed = false;
-	if (!policy_table.empty()) {
-		policy = LoadPolicyFromTable(context, policy_table);
-		if (!policy.has_value()) {
-			policy_load_failed = true;
-		} else {
-			policy->default_allow = default_allow;
-		}
-	}
+	LoadActivePolicy(context, policy, policy_load_failed);
 
 	const int64_t now_s =
 	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();

@@ -22,6 +22,7 @@ WHERE function_name LIKE 'quack_oauth%';
 - [Scalar functions](#scalar-functions)
   - [`quack_oauth_check_token`](#quack_oauth_check_token)
   - [`quack_oauth_check_authorization`](#quack_oauth_check_authorization)
+  - [`quack_oauth_authorize_sql`](#quack_oauth_authorize_sql)
   - [`quack_oauth_acquire`](#quack_oauth_acquire)
   - [`quack_oauth_login`](#quack_oauth_login)
   - [`quack_oauth_refresh`](#quack_oauth_refresh)
@@ -47,6 +48,7 @@ WHERE function_name LIKE 'quack_oauth%';
 | `quack_oauth_check_token(token)` | scalar | Validate a bearer token via JWKS / introspection / tokeninfo |
 | `quack_oauth_check_token(session_id, auth_string, ignored_psk)` | scalar | quack callback shape — validates + caches Principal by session |
 | `quack_oauth_check_authorization(session_id, query_string)` | scalar | Action-aware policy check against the cached Principal |
+| `quack_oauth_authorize_sql(token, query_string)` | scalar | Stateless one-shot AuthN + SQL AST AuthZ returning a structured decision |
 | `quack_oauth_acquire(secret_name)` | scalar | One-stop client orchestrator; returns valid access token for `ATTACH` |
 | `quack_oauth_login(secret_name)` | scalar | RFC 6749 §4.4 `client_credentials` grant |
 | `quack_oauth_refresh(secret_name)` | scalar | RFC 6749 §6 `refresh_token` grant |
@@ -171,6 +173,42 @@ Returns `false` for unknown `session_id`.
 SELECT quack_oauth_check_authorization('sess-42', 'SELECT * FROM t');           -- Scan
 SELECT quack_oauth_check_authorization('sess-42', 'COPY t TO ''out.csv''');     -- CopyTo
 SELECT quack_oauth_check_authorization('sess-42', 'ATTACH ''quack:rs'' AS r');  -- Attach
+```
+
+---
+
+### `quack_oauth_authorize_sql`
+
+`quack_oauth_authorize_sql(token VARCHAR, query_string VARCHAR) → STRUCT(allowed BOOLEAN, reason VARCHAR, subject VARCHAR, action VARCHAR)`
+
+| Parameter      | Type    | Description |
+|----------------|---------|-------------|
+| `token`        | VARCHAR | Bearer access token (JWT or opaque, per validation mode; optional `Bearer ` prefix stripped). |
+| `query_string` | VARCHAR | SQL statement to authorize, or `NULL` / `''` for AuthN-only verification. |
+
+Stateless one-shot authentication and SQL AST authorization sharing the exact
+same plaintext guard, server `SECRET` config, validation mode (`jwks`,
+`introspect`, `tokeninfo`, `github_check`), decision cache, clock skew, policy
+loader, policy evaluator, audit sink, and token scrubbing as
+`quack_oauth_check_token` and `quack_oauth_check_authorization` — **without**
+populating `session_principals`.
+
+- **AuthN failure** (including `NULL` / empty / malformed / expired token):
+  returns `{allowed: false, reason: 'authn:<reason>', subject: '', action: ''}`
+  and emits `token_rejected`.
+- **AuthN-only mode** (`query_string IS NULL` or `''`):
+  returns `{allowed: true, reason: 'ok', subject: <sub/>, action: ''}` and emits
+  `token_accepted` without running SQL AuthZ.
+- **SQL AuthZ mode** (non-empty `query_string`):
+  inspects the SQL AST and evaluates `policy_table` (honoring
+  `quack_oauth_policy_default`) or the default scope policy, emitting
+  `authz_allow` / `authz_deny`. Fails closed with
+  `reason: 'authz:policy_load_failed'` when a configured `policy_table` cannot
+  be loaded, and `reason: 'authz:parse_error'` on unsafe SQL or parse errors.
+
+```sql
+SELECT quack_oauth_authorize_sql('eyJhbGciOiJSUzI1NiIs...', 'SELECT * FROM t');
+SELECT quack_oauth_authorize_sql('eyJhbGciOiJSUzI1NiIs...', NULL);  -- AuthN-only
 ```
 
 ---

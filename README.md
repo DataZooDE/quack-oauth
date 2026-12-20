@@ -762,6 +762,26 @@ SELECT * FROM quack_oauth_diagnose();
 The `token_hash` column is always the first 8 hex of `sha256(token)` —
 **never** the raw bearer.
 
+### Stateless one-shot authorization
+
+Embedders that verify a bearer token and SQL statement in a single call
+without storing per-session state (for example `quack-mesh`) can call
+`quack_oauth_authorize_sql(token, query_string)`:
+
+```sql
+-- Full AuthN + SQL AST AuthZ (emits token_* and authz_* audit events;
+-- never populates session_principals).
+SELECT quack_oauth_authorize_sql('eyJhbGciOiJSUzI1NiIs...', 'SELECT * FROM main.orders');
+
+-- AuthN-only mode (NULL or empty query_string).
+SELECT quack_oauth_authorize_sql('eyJhbGciOiJSUzI1NiIs...', NULL);
+```
+
+It returns `STRUCT(allowed BOOLEAN, reason VARCHAR, subject VARCHAR, action VARCHAR)`
+and shares the exact same plaintext guard, validator, caches, policy loader,
+`quack_oauth_policy_default`, audit sink, and token scrubbing as
+`quack_oauth_check_token` and `quack_oauth_check_authorization`.
+
 ## Feedback
 
 If `quack_oauth` misbehaves or does something surprising, please

@@ -10,7 +10,7 @@ SELECT parameter_types::VARCHAR, return_type
 FROM duckdb_functions()
 WHERE function_name = 'quack_oauth_authorize_sql';
 ----
-[VARCHAR, VARCHAR]	STRUCT(allowed BOOLEAN, reason VARCHAR, subject VARCHAR, action VARCHAR)
+[VARCHAR, VARCHAR]	STRUCT(allowed BOOLEAN, reason VARCHAR, subject VARCHAR, "action" VARCHAR)
 
 # Without quack_oauth_server_secret_name set, raises a clear operator error.
 statement error

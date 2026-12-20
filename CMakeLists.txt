@@ -137,6 +137,7 @@ set(DUCKDB_WASM_SAFE_SOURCES
 # `#ifndef __EMSCRIPTEN__` so the wasm build links cleanly without them.
 set(DUCKDB_NATIVE_ONLY_SOURCES
     src/acquire_function.cpp
+    src/authorize_sql_function.cpp
     src/check_token_function.cpp
     src/device_login_function.cpp
     src/http_client_duckdb.cpp
