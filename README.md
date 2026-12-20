@@ -32,7 +32,7 @@ INSTALL 'quack_oauth' FROM 'http://get.erpl.io';
 LOAD 'quack_oauth';
 ```
 
-Available for Linux amd64/arm64, macOS amd64/arm64, Windows amd64, and wasm32 (server authz/policy/diagnostics). For source builds, see [Building from source](#building-from-source).
+Available for Linux amd64/arm64, macOS amd64/arm64, Windows amd64, and wasm32 (server authz/policy/diagnostics). For source builds, see [Building & Testing](#building--testing).
 
 > Upgrading from legacy 3-arg SQL session callbacks? See [Session Isolation & Migration](docs/SESSION_ISOLATION.md).
 
@@ -149,7 +149,7 @@ Built-in presets (`SET quack_oauth_provider = ...`): **`keycloak`**, **`entra`**
 | SQL `policy_table` | Production multi-tenant RBAC/ABAC, hot-reloadable via `INSERT`/`DELETE` | Yes (`schema.table`, `fn:<func>`, column globs) |
 | `quack_oauth_authorize_sql(token, query)` | Stateless verification inside `quack-mesh`, MCP servers, or embedders | Uses whichever layer above is configured |
 
-Column-level PII protection (Level 5) fits in 4 rules:
+Column-level PII protection (Level 5) fits in 3 rules:
 
 ```sql
 INSERT INTO main.policies VALUES
