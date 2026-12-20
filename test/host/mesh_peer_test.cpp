@@ -454,6 +454,36 @@ TEST_CASE("M2: peer session lifecycle, sweeper survival, cap, disconnect reap, a
 	}
 }
 
+TEST_CASE("M2: empty auth delegates to peer_authenticator (admit true, fall through GW-A001 on false)", "[m2][peer]") {
+	auto db = OpenDb();
+	auto opts = BaseOptions();
+	std::atomic<bool> admit_empty {false};
+	std::atomic<int> calls {0};
+	opts.peer_authenticator = [&](const string &, const string &token) {
+		calls++;
+		return token.empty() && admit_empty.load();
+	};
+	opts.peer_authorizer = [](const string &, const string &) { return true; };
+
+	auto host = QuackOauthHost::Start(*db->instance, opts);
+	auto req = quack_oauth::wire::EncodeConnectionRequest("", DuckDB::LibraryVersion(), DuckDB::Platform(),
+	                                                      "peer-empty", 3600);
+
+	// Empty auth returning false falls through to normal JWT authn -> GW-A001.
+	auto resp_deny = PostWire(host->ListenUri(), req);
+	CHECK(resp_deny.Is(quack_oauth::wire::MessageType::ERROR_RESPONSE));
+	CHECK(resp_deny.error.find("GW-A001") != string::npos);
+	CHECK(calls.load() == 1);
+
+	// Empty auth returning true is admitted into peer_sessions_ (flat gw_tunnel discovery mode).
+	admit_empty = true;
+	auto resp_ok = PostWire(host->ListenUri(), req);
+	CHECK(resp_ok.Is(quack_oauth::wire::MessageType::CONNECTION_RESPONSE));
+	CHECK(calls.load() == 2);
+	CHECK(host->Sessions().empty());
+	CHECK(host->QuackSessionCount() == 1);
+}
+
 TEST_CASE("M2: peer session Authorize strictly confines SQL to single SELECT ... FROM mesh_exec('<literal>')",
           "[m2][peer]") {
 	auto db = OpenDb();

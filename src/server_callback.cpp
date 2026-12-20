@@ -798,7 +798,7 @@ void Authenticate(QuackOauthServerState &state, const string &connection_id, con
 		peer_auth = state.peer_hooks.authenticator;
 		max_peer_sessions = state.peer_hooks.max_peer_sessions;
 	}
-	if (peer_auth && !auth.empty()) {
+	if (peer_auth) {
 		bool admitted = false;
 		bool failed = false;
 		bool reentered = false;
@@ -827,19 +827,27 @@ void Authenticate(QuackOauthServerState &state, const string &connection_id, con
 				            "connection id already registered as user session");
 				Deny(GwError::A012);
 			}
+			bool duplicate = false;
+			bool cap_full = false;
 			{
 				std::lock_guard<std::mutex> guard(state.peer_mu);
 				if (state.peer_sessions.count(connection_id) != 0) {
-					AuditDenied(state, "peer_authn_denied", GwError::A012, string(), connection_id,
-					            "peer connection id already registered");
-					Deny(GwError::A012);
+					duplicate = true;
+				} else if (state.peer_sessions.size() >= max_peer_sessions) {
+					cap_full = true;
+				} else {
+					state.peer_sessions.emplace(connection_id,
+					                            QuackOauthServerState::PeerSessionEntry {QuackOauthNowMs()});
 				}
-				if (state.peer_sessions.size() >= max_peer_sessions) {
-					AuditDenied(state, "peer_authn_denied", GwError::A009, string(), connection_id,
-					            "max_peer_sessions");
-					Deny(GwError::A009, "the peer session limit is reached");
-				}
-				state.peer_sessions.emplace(connection_id, QuackOauthServerState::PeerSessionEntry {QuackOauthNowMs()});
+			}
+			if (duplicate) {
+				AuditDenied(state, "peer_authn_denied", GwError::A012, string(), connection_id,
+				            "peer connection id already registered");
+				Deny(GwError::A012);
+			}
+			if (cap_full) {
+				AuditDenied(state, "peer_authn_denied", GwError::A009, string(), connection_id, "max_peer_sessions");
+				Deny(GwError::A009, "the peer session limit is reached");
 			}
 			QuackOauthAuditRecord ok;
 			ok.event = "peer_authn_ok";
