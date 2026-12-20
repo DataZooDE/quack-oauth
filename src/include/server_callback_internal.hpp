@@ -7,6 +7,7 @@
 // a registry entry).
 
 #include <chrono>
+#include <set>
 
 #include "duckdb/planner/planner_extension.hpp"
 
@@ -81,6 +82,23 @@ string QuackOauthTakeSentinelId(QuackOauthServerState &state);
 // wake-up runs or can start (F1). The wake-up must not take wake_mu or call RequestSweep.
 void QuackOauthSetWakeup(QuackOauthServerState &state, std::function<void()> wakeup);
 void QuackOauthRequestSweep(QuackOauthServerState &state);
+
+// Optional mesh peer-link hooks (default off). Installed by QuackOauthHost before quack_serve.
+struct QuackOauthPeerHooks {
+	std::function<bool(const string &connection_id, const string &token)> authenticator;
+	std::function<bool(const string &connection_id, const string &sql)> authorizer;
+	std::function<void(const string &connection_id)> on_disconnected;
+	idx_t max_peer_sessions = 64;
+};
+
+void QuackOauthSetPeerHooks(QuackOauthServerState &state, QuackOauthPeerHooks hooks);
+bool QuackOauthIsPeerSession(QuackOauthServerState &state, const string &connection_id);
+// Sweeps peer_sessions_ against quack's live_ids: active peers go into active_out (excluded from
+// orphan termination), peers absent past bind_grace_ms are erased and returned in reaped_out.
+void QuackOauthSweepPeerSessions(QuackOauthServerState &state, const std::set<string> &live_ids, int64_t now_ms,
+                                 int64_t bind_grace_ms, std::set<string> &active_out, vector<string> &reaped_out);
+vector<string> QuackOauthTakeAllPeerSessions(QuackOauthServerState &state);
+QuackOauthVerifyOutcome QuackOauthVerifyBearerToken(QuackOauthServerState &state, const string &bearer_token);
 
 bool IsGatewayHostContext(ClientContext &context);
 // True for a ClientContext quack created for a client session (it carries QuackSessionState).

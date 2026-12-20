@@ -645,6 +645,9 @@ const std::set<std::string> &DeniedFunctions() {
 	    // quack sessions and server lifecycle
 	    "quack_active_connections", "quack_cancel", "quack_clear_cache", "quack_server_list", "quack_serve",
 	    "quack_stop", "quack_generate_keys",
+	    // quack-mesh control and exec functions (mesh_exec table-get allowed only for admitted peer sessions)
+	    "mesh_up", "mesh_down", "mesh_invite", "mesh_join", "mesh_approve", "mesh_revoke", "mesh_discover",
+	    "mesh_reconcile", "mesh_rotate_key", "mesh_set_peer_uri", "mesh_exec",
 	    // logging and profiling
 	    "enable_logging", "disable_logging", "truncate_duckdb_logs", "duckdb_logs", "duckdb_logs_parsed",
 	    "duckdb_log_contexts", "enable_profiling", "disable_profiling", "enable_profile", "disable_profile",
@@ -1077,6 +1080,89 @@ GrammarVerdict CheckNonAdminGrammar(SQLStatement &statement) {
 	}
 }
 
+bool IsStrictMeshExecSelect(const ParsedStatements &statements, std::string &detail) {
+	detail.clear();
+	if (statements.size() != 1) {
+		detail = "peer session allows a single SELECT statement only";
+		return false;
+	}
+	if (statements[0]->type != StatementType::SELECT_STATEMENT) {
+		detail = "peer session allows SELECT FROM mesh_exec('<literal>') only";
+		return false;
+	}
+	auto &select = statements[0]->Cast<duckdb::SelectStatement>();
+	if (!select.node || select.node->type != duckdb::QueryNodeType::SELECT_NODE) {
+		detail = "peer session disallows set operations";
+		return false;
+	}
+	auto &node = select.node->Cast<duckdb::SelectNode>();
+	if (!node.cte_map.map.empty()) {
+		detail = "peer session disallows CTEs";
+		return false;
+	}
+	if (node.where_clause) {
+		detail = "peer session disallows WHERE";
+		return false;
+	}
+	if (!node.groups.group_expressions.empty() || !node.groups.grouping_sets.empty() || node.having || node.qualify ||
+	    node.sample || node.aggregate_handling != duckdb::AggregateHandling::STANDARD_HANDLING) {
+		detail = "peer session disallows GROUP BY, HAVING, QUALIFY, and SAMPLE";
+		return false;
+	}
+	if (!node.modifiers.empty()) {
+		detail = "peer session disallows query modifiers";
+		return false;
+	}
+	if (node.select_list.empty()) {
+		detail = "peer session requires a non-empty SELECT list";
+		return false;
+	}
+	for (auto &col : node.select_list) {
+		if (IsColumn(*col)) {
+			continue;
+		}
+		if (col->GetExpressionClass() == duckdb::ExpressionClass::STAR) {
+			auto &star = col->Cast<duckdb::StarExpression>();
+			if (star.ExcludeList().empty() && star.ReplaceList().empty() && star.RenameList().empty() &&
+			    !star.Expression() && !star.IsColumnsMutable()) {
+				continue;
+			}
+		}
+		detail = "peer session allows only * or column references in SELECT";
+		return false;
+	}
+	if (!node.from_table || node.from_table->type != duckdb::TableReferenceType::TABLE_FUNCTION) {
+		detail = "peer session requires FROM mesh_exec('<literal>')";
+		return false;
+	}
+	auto &ref = node.from_table->Cast<duckdb::TableFunctionRef>();
+	if (ref.subquery || ref.sample || !ref.function ||
+	    ref.function->GetExpressionClass() != duckdb::ExpressionClass::FUNCTION) {
+		detail = "peer session requires FROM mesh_exec('<literal>')";
+		return false;
+	}
+	auto &fn = ref.function->Cast<duckdb::FunctionExpression>();
+	auto &qn = fn.GetQualifiedName();
+	if (fn.IsOperator() || fn.Distinct() || fn.Filter() || (fn.OrderBy() && !fn.OrderBy()->orders.empty()) ||
+	    fn.ExportState() || !qn.Catalog().empty() || !qn.Schema().empty() ||
+	    Lower(qn.Name().GetIdentifierName()) != "mesh_exec") {
+		detail = "peer session may call unqualified mesh_exec only";
+		return false;
+	}
+	auto &args = fn.GetArguments();
+	if (args.size() != 1 || args[0].HasName() ||
+	    args[0].GetExpression().GetExpressionClass() != duckdb::ExpressionClass::CONSTANT) {
+		detail = "mesh_exec requires a single positional string literal argument";
+		return false;
+	}
+	auto &lit = args[0].GetExpression().Cast<duckdb::ConstantExpression>().GetLiteral();
+	if (lit.kind != duckdb::LiteralKind::STRING) {
+		detail = "mesh_exec argument must be a non-null string literal";
+		return false;
+	}
+	return true;
+}
+
 const std::vector<std::string> &PinnedIntrospectionTexts() {
 	static const std::vector<std::string> texts = {kSchemasQuery, kTablesQuery};
 	return texts;
@@ -1129,7 +1215,8 @@ namespace {
 // visitor leaves out) for table functions and scalar/aggregate/window functions on the deny list.
 class DeniedPlanFinder : public duckdb::LogicalOperatorVisitor {
 public:
-	explicit DeniedPlanFinder(bool allow_callbacks_p) : allow_callbacks(allow_callbacks_p) {
+	explicit DeniedPlanFinder(bool allow_callbacks_p, bool allow_mesh_exec_p)
+	    : allow_callbacks(allow_callbacks_p), allow_mesh_exec(allow_mesh_exec_p) {
 	}
 
 	std::string found;
@@ -1137,7 +1224,7 @@ public:
 	void VisitOperator(duckdb::LogicalOperator &op) override {
 		switch (op.type) {
 		case duckdb::LogicalOperatorType::LOGICAL_GET:
-			Check(op.Cast<duckdb::LogicalGet>().function.GetName().GetIdentifierName());
+			Check(op.Cast<duckdb::LogicalGet>().function.GetName().GetIdentifierName(), true);
 			break;
 		case duckdb::LogicalOperatorType::LOGICAL_INSERT:
 			VisitDefaults(op.Cast<duckdb::LogicalInsert>().bound_defaults);
@@ -1200,12 +1287,15 @@ private:
 		}
 	}
 
-	void Check(const std::string &raw) {
+	void Check(const std::string &raw, bool is_table_get = false) {
 		if (!found.empty()) {
 			return;
 		}
 		auto name = Lower(raw);
 		if (allow_callbacks && (name == "quack_oauth_server_authenticate" || name == "quack_oauth_server_authorize")) {
+			return;
+		}
+		if (allow_mesh_exec && is_table_get && name == "mesh_exec") {
 			return;
 		}
 		if (IsDeniedFunction(name)) {
@@ -1214,6 +1304,7 @@ private:
 	}
 
 	bool allow_callbacks;
+	bool allow_mesh_exec;
 };
 
 } // namespace
@@ -1222,8 +1313,8 @@ std::string DeniedFunctionClientWhat(const std::string &name) {
 	return DeniedFunctionDetail(name);
 }
 
-std::string FindDeniedInPlan(duckdb::LogicalOperator &plan, bool allow_callbacks) {
-	DeniedPlanFinder finder(allow_callbacks);
+std::string FindDeniedInPlan(duckdb::LogicalOperator &plan, bool allow_callbacks, bool allow_mesh_exec) {
+	DeniedPlanFinder finder(allow_callbacks, allow_mesh_exec);
 	finder.VisitOperator(plan);
 	return finder.found;
 }

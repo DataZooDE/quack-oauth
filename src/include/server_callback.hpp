@@ -88,6 +88,14 @@ struct QuackOauthPrincipal {
 	int64_t exp_s = 0;
 };
 
+// Result of QuackOauthHost::VerifyBearerToken (stateless, no session slot allocated).
+struct QuackOauthVerifyOutcome {
+	bool ok = false;
+	quack_oauth::GwError error = quack_oauth::GwError::A001;
+	string detail;
+	QuackOauthPrincipal principal;
+};
+
 // G4's answer for one `<pack>.<tool>` (§3). NotATool: not a registered tool (GW-A006).
 enum class QuackOauthToolDecision { NotATool, Allowed, Denied };
 

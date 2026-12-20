@@ -65,13 +65,16 @@ idx_t QuackServers(DuckDB &db) {
 }
 
 std::pair<string, int> ParseHostPort(const string &listen_uri) {
-	// quack:localhost:12345
+	// quack:localhost:12345 or quack://localhost:12345
 	auto first = listen_uri.find(':');
 	auto last = listen_uri.rfind(':');
 	REQUIRE(first != string::npos);
 	REQUIRE(last > first);
 	string host = listen_uri.substr(first + 1, last - first - 1);
-	if (host == "localhost") {
+	if (host.rfind("//", 0) == 0) {
+		host = host.substr(2);
+	}
+	if (host == "0.0.0.0") {
 		host = "127.0.0.1";
 	}
 	int port = std::stoi(listen_uri.substr(last + 1));
@@ -84,6 +87,8 @@ quack_oauth::wire::Response PostWire(const string &listen_uri, const string &bod
 	client.set_connection_timeout(5, 0);
 	client.set_read_timeout(10, 0);
 	auto res = client.Post("/quack", body.data(), body.size(), "application/vnd.duckdb");
+	INFO("listen_uri=" << listen_uri << " host=" << hp.first << " port=" << hp.second
+	                   << " err=" << (res ? "none" : host_http::to_string(res.error())));
 	REQUIRE(res);
 	REQUIRE(res->status == 200);
 	return quack_oauth::wire::DecodeResponse(res->body);
@@ -200,7 +205,12 @@ QuackOauthHostOptions BaseOptions(const string &jwks_uri = "http://127.0.0.1:9/j
 
 string CallAuthorize(DuckDB &db, const string &connection_id, const string &sql) {
 	Connection con(db);
-	auto r = con.Query("SELECT system.main.quack_oauth_server_authorize($1, $2)", connection_id, sql);
+	identifier_map_t<BoundParameterData> named;
+	named[Identifier("1")] = BoundParameterData(Value(connection_id));
+	named[Identifier("2")] = BoundParameterData(Value(sql));
+	QueryParameters params;
+	params.statement_args = named;
+	auto r = con.context->Query("SELECT system.main.quack_oauth_server_authorize($1, $2)", params);
 	if (r->HasError()) {
 		return "ERR:" + r->GetError();
 	}
@@ -211,8 +221,13 @@ string CallAuthorize(DuckDB &db, const string &connection_id, const string &sql)
 
 string CallAuthenticate(DuckDB &db, const string &connection_id, const string &auth, const string &server_token) {
 	Connection con(db);
-	auto r = con.Query("SELECT system.main.quack_oauth_server_authenticate($1, $2, $3)", connection_id, auth,
-	                   server_token);
+	identifier_map_t<BoundParameterData> named;
+	named[Identifier("1")] = BoundParameterData(Value(connection_id));
+	named[Identifier("2")] = BoundParameterData(Value(auth));
+	named[Identifier("3")] = BoundParameterData(Value(server_token));
+	QueryParameters params;
+	params.statement_args = named;
+	auto r = con.context->Query("SELECT system.main.quack_oauth_server_authenticate($1, $2, $3)", params);
 	if (r->HasError()) {
 		return "ERR:" + r->GetError();
 	}
@@ -222,9 +237,9 @@ string CallAuthenticate(DuckDB &db, const string &connection_id, const string &a
 // Stub table/scalar functions to test BoundPlanGuard for mesh_exec and mesh_up.
 struct StubBindData : public TableFunctionData {};
 unique_ptr<FunctionData> StubMeshExecBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &types,
-                                          vector<string> &names) {
+                                          vector<Identifier> &names) {
 	types.push_back(LogicalType::VARCHAR);
-	names.push_back("result");
+	names.emplace_back("result");
 	return make_uniq<StubBindData>();
 }
 void StubMeshExecFunc(ClientContext &, TableFunctionInput &, DataChunk &output) {

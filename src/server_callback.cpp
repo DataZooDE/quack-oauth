@@ -134,6 +134,14 @@ public:
 	// B7 host hooks, copy-on-write: Authorize takes a snapshot.
 	std::mutex hooks_mu;
 	shared_ptr<const vector<QuackOauthAuthorizationHook>> hooks = make_shared_ptr<vector<QuackOauthAuthorizationHook>>();
+	// Optional mesh peer-link hooks and separate peer_sessions_ set (leaf lock).
+	// Peer sessions are never inserted into SessionRegistry and never treated as admin.
+	struct PeerSessionEntry {
+		int64_t created_ms = 0;
+	};
+	std::mutex peer_mu;
+	QuackOauthPeerHooks peer_hooks;
+	std::unordered_map<string, PeerSessionEntry> peer_sessions;
 };
 
 namespace {
@@ -328,6 +336,44 @@ void QuackOauthRequestSweep(QuackOauthServerState &state) {
 		QUACK_OAUTH_PAUSE("sweep.wakeup");
 		state.wakeup();
 	}
+}
+
+void QuackOauthSetPeerHooks(QuackOauthServerState &state, QuackOauthPeerHooks hooks) {
+	std::lock_guard<std::mutex> guard(state.peer_mu);
+	state.peer_hooks = std::move(hooks);
+}
+
+bool QuackOauthIsPeerSession(QuackOauthServerState &state, const string &connection_id) {
+	std::lock_guard<std::mutex> guard(state.peer_mu);
+	return state.peer_sessions.count(connection_id) != 0;
+}
+
+void QuackOauthSweepPeerSessions(QuackOauthServerState &state, const std::set<string> &live_ids, int64_t now_ms,
+                                 int64_t bind_grace_ms, std::set<string> &active_out, vector<string> &reaped_out) {
+	std::lock_guard<std::mutex> guard(state.peer_mu);
+	for (auto it = state.peer_sessions.begin(); it != state.peer_sessions.end();) {
+		if (live_ids.count(it->first) != 0) {
+			active_out.insert(it->first);
+			++it;
+		} else if (now_ms - it->second.created_ms < bind_grace_ms) {
+			// Bind grace: authn inserts before quack adds the connection to quack_active_connections().
+			++it;
+		} else {
+			reaped_out.push_back(it->first);
+			it = state.peer_sessions.erase(it);
+		}
+	}
+}
+
+vector<string> QuackOauthTakeAllPeerSessions(QuackOauthServerState &state) {
+	vector<string> out;
+	std::lock_guard<std::mutex> guard(state.peer_mu);
+	out.reserve(state.peer_sessions.size());
+	for (auto &kv : state.peer_sessions) {
+		out.push_back(kv.first);
+	}
+	state.peer_sessions.clear();
+	return out;
 }
 
 void MarkGatewayHostContext(ClientContext &context) {
@@ -609,6 +655,122 @@ vector<QuackOauthJwksPrefetchResult> QuackOauthPrefetchJwks(QuackOauthServerStat
 
 namespace {
 
+// Shared JWT verification (reused by Authenticate and QuackOauthHost::VerifyBearerToken).
+// Does not touch SessionRegistry (caller either binds atomically or checks RevokedAt/min_iat_s).
+QuackOauthVerifyOutcome VerifyJwtAndClaims(QuackOauthServerState &state, const string &auth, int64_t &out_iat_s,
+                                            string &out_client_what, string &out_client_fix) {
+	QuackOauthVerifyOutcome res;
+	out_iat_s = 0;
+	out_client_what.clear();
+	out_client_fix.clear();
+
+	string bearer(quack_oauth::StripBearerPrefix(auth));
+	if (bearer.empty()) {
+		res.error = GwError::A001;
+		res.detail = "no bearer token";
+		return res;
+	}
+	auto parsed = quack_oauth::ParseJwt(bearer);
+	auto fail = [&](GwError error, string detail, string principal = string(), string what = string(),
+	                string fix = string()) {
+		quack_oauth::SecureScrub(bearer);
+		res.ok = false;
+		res.error = error;
+		res.detail = std::move(detail);
+		res.principal.principal = std::move(principal);
+		out_client_what = std::move(what);
+		out_client_fix = std::move(fix);
+		return res;
+	};
+	if (!parsed || parsed->subject.empty() || parsed->issuer.empty()) {
+		return fail(GwError::A002, "malformed token");
+	}
+	if (!quack_oauth::IsAlgorithmAllowed(parsed->alg, AllowedAlgorithms())) {
+		return fail(GwError::A002, "algorithm not allowed");
+	}
+	auto issuer = FindIssuer(state, parsed->issuer);
+	if (!issuer) {
+		return fail(GwError::A002, "issuer not trusted");
+	}
+	if (parsed->exp == 0) {
+		return fail(GwError::A002, "token has no exp");
+	}
+	if (parsed->iat == 0) {
+		return fail(GwError::A002, "token has no iat");
+	}
+	auto now_s = QuackOauthNowS();
+	auto outcome = VerifyWithIssuer(state, *issuer, bearer, parsed->kid, now_s);
+	quack_oauth::SecureScrub(bearer);
+	if (outcome != quack_oauth::VerifyResult::Ok) {
+		// Unverified claims must never be returned or audited.
+		return fail(MapVerifyResult(outcome), "token verification failed");
+	}
+	// From here the claims are verified.
+	const string principal = parsed->issuer + "#" + parsed->subject;
+	if (parsed->exp - parsed->iat > state.config.max_token_lifetime_s) {
+		return fail(GwError::A002, "token lifetime exceeds max_token_lifetime_s", principal,
+		            "the token lives longer than this gateway accepts",
+		            "Ask the identity provider's admin to issue access tokens that live at most "
+		            "`identity.max_token_lifetime_s`.");
+	}
+	if (parsed->iat > now_s + std::min<int64_t>(state.config.clock_skew_s, 60)) {
+		return fail(GwError::A014, "token issued in the future", principal);
+	}
+	out_iat_s = parsed->iat;
+	res.ok = true;
+	res.principal.principal = principal;
+	res.principal.issuer = parsed->issuer;
+	res.principal.subject = parsed->subject;
+	// Roles from the roles claim only; scopes apart (a scope never grants a role, e.g. admin_role).
+	res.principal.roles.assign(parsed->roles.begin(), parsed->roles.end());
+	auto scopes = quack_oauth::ScopesFromJwt(*parsed);
+	res.principal.scopes.assign(scopes.begin(), scopes.end());
+	res.principal.exp_s = parsed->exp;
+	return res;
+}
+
+} // namespace
+
+QuackOauthVerifyOutcome QuackOauthVerifyBearerToken(QuackOauthServerState &state, const string &bearer_token) {
+	int64_t iat_s = 0;
+	string client_what;
+	string client_fix;
+	auto outcome = VerifyJwtAndClaims(state, bearer_token, iat_s, client_what, client_fix);
+	if (!outcome.ok) {
+		// Never return unverified/partial principal on failure.
+		outcome.principal = QuackOauthPrincipal {};
+		return outcome;
+	}
+	const int64_t skew = std::max<int64_t>(0, std::min<int64_t>(state.config.clock_skew_s, 60));
+	const int64_t now_s = QuackOauthNowS();
+	if (state.config.min_iat_s > 0 && iat_s < state.config.min_iat_s + skew) {
+		const int64_t floor = state.config.min_iat_s + skew;
+		outcome.ok = false;
+		outcome.error = now_s < floor ? GwError::A016 : GwError::A003;
+		outcome.detail = "token issued before the gateway started";
+		outcome.principal = QuackOauthPrincipal {};
+		return outcome;
+	}
+	const int64_t revoked_at = state.registry.RevokedAt(outcome.principal.principal);
+	if (revoked_at > 0 && iat_s <= revoked_at + skew) {
+		outcome.ok = false;
+		outcome.error = GwError::A008;
+		outcome.detail = "token issued before a revocation";
+		outcome.principal = QuackOauthPrincipal {};
+		return outcome;
+	}
+	if (outcome.principal.exp_s <= now_s) {
+		outcome.ok = false;
+		outcome.error = GwError::A003;
+		outcome.detail = "token expired";
+		outcome.principal = QuackOauthPrincipal {};
+		return outcome;
+	}
+	return outcome;
+}
+
+namespace {
+
 // I2. Verify first, then admit in one registry step (F6): an unverified token never holds a slot.
 // Returns normally only after a successful admission; every other path throws a coded error.
 void Authenticate(QuackOauthServerState &state, const string &connection_id, const string &auth,
@@ -628,58 +790,84 @@ void Authenticate(QuackOauthServerState &state, const string &connection_id, con
 			return;
 		}
 	}
-	string bearer(quack_oauth::StripBearerPrefix(auth));
-	if (bearer.empty()) {
-		DenyAuthn(state, GwError::A001, string(), connection_id);
+	// Optional mesh peer-link admission (separate peer_sessions_ set; never SessionRegistry, never admin).
+	std::function<bool(const string &, const string &)> peer_auth;
+	idx_t max_peer_sessions = 64;
+	{
+		std::lock_guard<std::mutex> guard(state.peer_mu);
+		peer_auth = state.peer_hooks.authenticator;
+		max_peer_sessions = state.peer_hooks.max_peer_sessions;
 	}
-	auto parsed = quack_oauth::ParseJwt(bearer);
-	auto refuse = [&](GwError error, const string &principal, const string &detail) {
-		quack_oauth::SecureScrub(bearer);
-		DenyAuthn(state, error, principal, connection_id, detail);
-	};
-	if (!parsed || parsed->subject.empty() || parsed->issuer.empty()) {
-		refuse(GwError::A002, string(), "malformed token");
+	if (peer_auth && !auth.empty()) {
+		bool admitted = false;
+		bool failed = false;
+		bool reentered = false;
+		{
+			QuackOauthCalloutScope scope;
+			try {
+				admitted = peer_auth(connection_id, auth);
+			} catch (...) {
+				failed = true;
+			}
+			reentered = scope.Reentered();
+		}
+		if (reentered) {
+			AuditDenied(state, "peer_authn_denied", GwError::A002, string(), connection_id,
+			            "peer authenticator re-entered the host");
+			Deny(GwError::A002);
+		}
+		if (failed) {
+			AuditDenied(state, "peer_authn_denied", GwError::A002, string(), connection_id,
+			            "peer authenticator failed");
+			Deny(GwError::A002);
+		}
+		if (admitted) {
+			if (state.registry.Lookup(connection_id, nullptr)) {
+				AuditDenied(state, "peer_authn_denied", GwError::A012, string(), connection_id,
+				            "connection id already registered as user session");
+				Deny(GwError::A012);
+			}
+			{
+				std::lock_guard<std::mutex> guard(state.peer_mu);
+				if (state.peer_sessions.count(connection_id) != 0) {
+					AuditDenied(state, "peer_authn_denied", GwError::A012, string(), connection_id,
+					            "peer connection id already registered");
+					Deny(GwError::A012);
+				}
+				if (state.peer_sessions.size() >= max_peer_sessions) {
+					AuditDenied(state, "peer_authn_denied", GwError::A009, string(), connection_id,
+					            "max_peer_sessions");
+					Deny(GwError::A009, "the peer session limit is reached");
+				}
+				state.peer_sessions.emplace(connection_id, QuackOauthServerState::PeerSessionEntry {QuackOauthNowMs()});
+			}
+			QuackOauthAuditRecord ok;
+			ok.event = "peer_authn_ok";
+			QuackOauthAudit(state, std::move(ok), connection_id);
+			return;
+		}
 	}
-	if (!quack_oauth::IsAlgorithmAllowed(parsed->alg, AllowedAlgorithms())) {
-		refuse(GwError::A002, string(), "algorithm not allowed");
+	int64_t iat_s = 0;
+	string client_what;
+	string client_fix;
+	auto check = VerifyJwtAndClaims(state, auth, iat_s, client_what, client_fix);
+	if (!check.ok) {
+		DenyAuthn(state, check.error, check.principal.principal, connection_id, check.detail, client_what,
+		          client_fix);
 	}
-	auto issuer = FindIssuer(state, parsed->issuer);
-	if (!issuer) {
-		refuse(GwError::A002, string(), "issuer not trusted");
+	if (QuackOauthIsPeerSession(state, connection_id)) {
+		DenyAuthn(state, GwError::A012, check.principal.principal, connection_id,
+		          "connection id already registered as peer session");
 	}
-	if (parsed->exp == 0) {
-		refuse(GwError::A002, string(), "token has no exp");
-	}
-	if (parsed->iat == 0) {
-		refuse(GwError::A002, string(), "token has no iat");
-	}
-	auto now_s = QuackOauthNowS();
-	auto outcome = VerifyWithIssuer(state, *issuer, bearer, parsed->kid, now_s);
-	quack_oauth::SecureScrub(bearer);
-	if (outcome != quack_oauth::VerifyResult::Ok) {
-		// the claims are unverified: never put them into the audit
-		DenyAuthn(state, MapVerifyResult(outcome), string(), connection_id);
-	}
-	// From here the claims are verified.
-	const string principal = parsed->issuer + "#" + parsed->subject;
-	if (parsed->exp - parsed->iat > state.config.max_token_lifetime_s) {
-		DenyAuthn(state, GwError::A002, principal, connection_id, "token lifetime exceeds max_token_lifetime_s",
-		          "the token lives longer than this gateway accepts",
-		          "Ask the identity provider's admin to issue access tokens that live at most "
-		          "`identity.max_token_lifetime_s`.");
-	}
-	if (parsed->iat > now_s + std::min<int64_t>(state.config.clock_skew_s, 60)) {
-		DenyAuthn(state, GwError::A014, principal, connection_id, "token issued in the future");
-	}
+	const string &principal = check.principal.principal;
 	quack_oauth::SessionEntry verified;
-	verified.principal = principal;
-	verified.issuer = parsed->issuer;
-	verified.subject = parsed->subject;
-	verified.iat_s = parsed->iat;
-	verified.exp_s = parsed->exp;
-	// Roles from the roles claim only; scopes apart (a scope never grants a role, e.g. admin_role).
-	verified.roles = parsed->roles;
-	verified.scopes = quack_oauth::ScopesFromJwt(*parsed);
+	verified.principal = check.principal.principal;
+	verified.issuer = check.principal.issuer;
+	verified.subject = check.principal.subject;
+	verified.iat_s = iat_s;
+	verified.exp_s = check.principal.exp_s;
+	verified.roles.assign(check.principal.roles.begin(), check.principal.roles.end());
+	verified.scopes.assign(check.principal.scopes.begin(), check.principal.scopes.end());
 	QUACK_OAUTH_PAUSE("authn.before_admit");
 	// exp is re-checked here without skew, so a session never starts already expired
 	switch (state.registry.ReserveAndBind(connection_id, verified, QuackOauthNowS(), QuackOauthNowMs())) {
@@ -865,6 +1053,63 @@ string RunAuthorizationHooks(QuackOauthServerState &state, const QuackOauthPrinc
 string Authorize(QuackOauthServerState &state, const string &connection_id, const string &sql) {
 	StatementFacts facts;
 	facts.sql_sha256 = StatementHash(state, sql);
+	// Peer sessions bypass user/admin/introspection paths completely and are strictly confined to a
+	// single SELECT ... FROM mesh_exec('<string literal>') plus the peer_authorizer callback.
+	if (QuackOauthIsPeerSession(state, connection_id)) {
+		facts.kind = "peer_exec";
+		auto deny_peer = [&](GwError error, const string &audit_detail) {
+			AuditDenied(state, "peer_authz_denied", error, string(), connection_id, audit_detail, &facts);
+			Deny(error);
+		};
+		quack_oauth::ParsedStatements statements;
+		if (!quack_oauth::ParseRequest(sql, statements) || statements.empty()) {
+			deny_peer(GwError::A006, "peer SQL does not parse");
+		}
+		string ast_detail;
+		if (!quack_oauth::IsStrictMeshExecSelect(statements, ast_detail)) {
+			deny_peer(GwError::A006, ast_detail);
+		}
+		std::function<bool(const string &, const string &)> peer_authz;
+		{
+			std::lock_guard<std::mutex> guard(state.peer_mu);
+			peer_authz = state.peer_hooks.authorizer;
+		}
+		if (!peer_authz) {
+			deny_peer(GwError::A005, "peer authorizer not configured");
+		}
+		bool allowed = false;
+		bool failed = false;
+		bool reentered = false;
+		{
+			QuackOauthCalloutScope scope;
+			try {
+				allowed = peer_authz(connection_id, sql);
+			} catch (...) {
+				failed = true;
+			}
+			reentered = scope.Reentered();
+		}
+		if (reentered) {
+			deny_peer(GwError::A005, "peer authorizer re-entered the host");
+		}
+		if (failed) {
+			deny_peer(GwError::A005, "peer authorizer failed");
+		}
+		if (!allowed) {
+			deny_peer(GwError::A005, "peer authorizer denied query");
+		}
+		if (!QuackOauthIsPeerSession(state, connection_id)) {
+			deny_peer(GwError::A008, "peer session ended during authorization");
+		}
+		if (state.config.audit_allowed) {
+			QuackOauthAuditRecord ok;
+			ok.event = "peer_authz_ok";
+			ok.kind = facts.kind;
+			ok.sql_sha256 = facts.sql_sha256;
+			QuackOauthAudit(state, std::move(ok), connection_id);
+		}
+		return sql;
+	}
 	quack_oauth::SessionEntry entry;
 	auto status = state.registry.Touch(connection_id, QuackOauthNowS(), QuackOauthNowMs(), &entry);
 	switch (status) {

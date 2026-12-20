@@ -65,30 +65,34 @@ void BoundPlanGuard(PlannerExtensionInput &input, BoundStatement &statement) {
 		return;
 	}
 	auto session = QuackSessionState::Get(context);
+	bool is_peer = false;
 	if (session) {
-		// Review F3: every client statement, admin SQL included, plans only on a BOUND, unexpired
-		// session. Closes the window between authz's last check and the plan (a revoke, an expiry).
-		quack_oauth::SessionEntry entry;
-		auto &registry = QuackOauthRegistry(*state);
-		const bool known = registry.Lookup(session->ConnectionId(), &entry);
-		if (!known || entry.state != quack_oauth::SessionState::Bound || QuackOauthNowS() >= entry.exp_s) {
-			const auto error = !known ? GwError::A012 : entry.state == quack_oauth::SessionState::Bound
-			                                                ? GwError::A003
-			                                                : GwError::A008;
-			QuackOauthAuditRecord record;
-			record.event = "plan_denied";
-			record.error_id = quack_oauth::GwErrorId(error);
-			record.code = quack_oauth::GwErrorCode(error);
-			record.principal = entry.principal;
-			record.detail = !known ? "unknown connection id" : "session not live at plan time";
-			QuackOauthAudit(*state, record, session->ConnectionId());
-			if (error == GwError::A003) {
-				QuackOauthRequestSweep(*state);
+		is_peer = QuackOauthIsPeerSession(*state, session->ConnectionId());
+		if (!is_peer) {
+			// Review F3: every client statement, admin SQL included, plans only on a BOUND, unexpired
+			// session. Closes the window between authz's last check and the plan (a revoke, an expiry).
+			quack_oauth::SessionEntry entry;
+			auto &registry = QuackOauthRegistry(*state);
+			const bool known = registry.Lookup(session->ConnectionId(), &entry);
+			if (!known || entry.state != quack_oauth::SessionState::Bound || QuackOauthNowS() >= entry.exp_s) {
+				const auto error = !known ? GwError::A012 : entry.state == quack_oauth::SessionState::Bound
+				                                                ? GwError::A003
+				                                                : GwError::A008;
+				QuackOauthAuditRecord record;
+				record.event = "plan_denied";
+				record.error_id = quack_oauth::GwErrorId(error);
+				record.code = quack_oauth::GwErrorCode(error);
+				record.principal = entry.principal;
+				record.detail = !known ? "unknown connection id" : "session not live at plan time";
+				QuackOauthAudit(*state, record, session->ConnectionId());
+				if (error == GwError::A003) {
+					QuackOauthRequestSweep(*state);
+				}
+				throw InvalidInputException(GwErrorText(error));
 			}
-			throw InvalidInputException(GwErrorText(error));
 		}
 	}
-	auto denied = quack_oauth::FindDeniedInPlan(*statement.plan, !session);
+	auto denied = quack_oauth::FindDeniedInPlan(*statement.plan, !session, is_peer);
 	if (denied.empty()) {
 		return;
 	}
@@ -423,6 +427,14 @@ void QuackOauthHost::PlantSentinel() {
 }
 
 void QuackOauthHost::StartInternal() {
+	if (options.peer_authenticator) {
+		if (!options.peer_authorizer) {
+			throw InvalidInputException("quack_oauth: peer_authorizer is required when peer_authenticator is set");
+		}
+		if (options.max_peer_sessions == 0) {
+			throw InvalidInputException("quack_oauth: max_peer_sessions must be positive when peer_authenticator is set");
+		}
+	}
 	auto &db_config = DBConfig::GetConfig(db);
 	auto token = RandomHexToken();
 	// Whether quack_serve succeeded: from then on a failure must stop quack's server again (F3).
@@ -435,6 +447,14 @@ void QuackOauthHost::StartInternal() {
 		// quack_serve opens the port. Checked up front, so a bad one fails Start before anything listens.
 		for (auto &hook : options.authorization_hooks) {
 			::duckdb::RegisterAuthorizationHook(*state, hook);
+		}
+		if (options.peer_authenticator) {
+			QuackOauthPeerHooks peer_hooks;
+			peer_hooks.authenticator = options.peer_authenticator;
+			peer_hooks.authorizer = options.peer_authorizer;
+			peer_hooks.on_disconnected = options.on_peer_disconnected;
+			peer_hooks.max_peer_sessions = options.max_peer_sessions;
+			QuackOauthSetPeerHooks(*state, std::move(peer_hooks));
 		}
 		// Installed only where DuckDB has no random source yet; one that is there already, or the
 		// force_mbedtls_unsafe switch, makes the start fail below (RandomSourceIsOurs).
@@ -484,7 +504,8 @@ void QuackOauthHost::StartInternal() {
 
 		// I0: ours, set once. I6: no reconnect cache, short result TTL. I7: the HTTP pool outgrows the
 		// session cap, so slow FETCHes cannot starve new connects.
-		auto pool = 2 * QuackOauthConfig(*state).max_sessions + 32;
+		auto pool = 2 * QuackOauthConfig(*state).max_sessions + 32 +
+		            (options.peer_authenticator ? 2 * options.max_peer_sessions : 0);
 		RunHostSql(state.get(), *host_connection, StringUtil::Format("SET GLOBAL quack_authentication_function = '%s'",
 		                                                QUACK_OAUTH_AUTHN_FUNCTION));
 		RunHostSql(state.get(), *host_connection, StringUtil::Format("SET GLOBAL quack_authorization_function = '%s'",
@@ -626,11 +647,15 @@ void QuackOauthHost::StopInternal() {
 	if (sweeper.joinable()) {
 		sweeper.join();
 	}
+	vector<string> disconnected_peers;
 	{
 		std::lock_guard<std::mutex> guard(tick_mu);
 		if (serving) {
 			serving = false;
 			QuackStopLocked();
+		}
+		if (state) {
+			disconnected_peers = QuackOauthTakeAllPeerSessions(*state);
 		}
 	}
 	{
@@ -641,20 +666,37 @@ void QuackOauthHost::StopInternal() {
 	if (cleaner.joinable()) {
 		cleaner.join(); // drains every queued teardown first
 	}
+	if (state && !disconnected_peers.empty()) {
+		QuackOauthAuditBuffer audit;
+		for (auto &id : disconnected_peers) {
+			QuackOauthAuditRecord record;
+			record.event = "peer_disconnected";
+			record.detail = "host stopped";
+			audit.Add(std::move(record), id);
+		}
+		audit.EmitTo(*state);
+		for (auto &id : disconnected_peers) {
+			NotifyPeerDisconnected(id);
+		}
+	}
 }
 
 bool QuackOauthHost::StopQuackServer(const string &reason) {
 	QuackOauthRefuseFromHook("QuackOauthHost::StopQuackServer");
 	QuackOauthAuditBuffer audit;
+	vector<string> disconnected_peers;
 	bool stopped = false;
 	{
 		std::lock_guard<std::mutex> guard(tick_mu);
 		if (!serving) {
 			return false; // F9: whatever listens on our URI now is not ours to stop
 		}
-		stopped = StopServingLocked(reason, audit);
+		stopped = StopServingLocked(reason, audit, disconnected_peers);
 	}
 	audit.EmitTo(*state);
+	for (auto &id : disconnected_peers) {
+		NotifyPeerDisconnected(id);
+	}
 	NotifyServingStopped(reason);
 	return stopped;
 }
@@ -668,6 +710,18 @@ void QuackOauthHost::NotifyServingStopped(const string &reason) {
 		options.on_serving_stopped(reason);
 	} catch (...) {
 		// the gateway's notification must not change the host's state
+	}
+}
+
+void QuackOauthHost::NotifyPeerDisconnected(const string &connection_id) {
+	if (!options.on_peer_disconnected) {
+		return;
+	}
+	QuackOauthCalloutScope scope; // a call-out: no host lock held, host methods refuse to run
+	try {
+		options.on_peer_disconnected(connection_id);
+	} catch (...) {
+		// peer disconnect notification must not change the host's state
 	}
 }
 
@@ -685,6 +739,16 @@ Connection &QuackOauthHost::HostConnection() {
 
 void QuackOauthHost::RegisterAuthorizationHook(QuackOauthAuthorizationHook hook) {
 	::duckdb::RegisterAuthorizationHook(*state, std::move(hook));
+}
+
+QuackOauthVerifyOutcome QuackOauthHost::VerifyBearerToken(const string &bearer_token) {
+	if (!state) {
+		QuackOauthVerifyOutcome out;
+		out.error = GwError::A020;
+		out.detail = "host is not started";
+		return out;
+	}
+	return QuackOauthVerifyBearerToken(*state, bearer_token);
 }
 
 #ifdef QUACK_OAUTH_TEST_HOOKS
@@ -748,7 +812,8 @@ void QuackOauthHost::SweepNow() {
 	Tick();
 }
 
-bool QuackOauthHost::StopServingLocked(const string &reason, QuackOauthAuditBuffer &audit) {
+bool QuackOauthHost::StopServingLocked(const string &reason, QuackOauthAuditBuffer &audit,
+                                       vector<string> &disconnected_peers) {
 	QuackOauthAuditRecord record;
 	record.event = "serving_stopped";
 	record.error_id = quack_oauth::GwErrorId(GwError::A020);
@@ -756,6 +821,16 @@ bool QuackOauthHost::StopServingLocked(const string &reason, QuackOauthAuditBuff
 	record.detail = reason;
 	audit.Add(std::move(record));
 	serving = false;
+	if (state) {
+		auto remaining = QuackOauthTakeAllPeerSessions(*state);
+		for (auto &id : remaining) {
+			QuackOauthAuditRecord p;
+			p.event = "peer_disconnected";
+			p.detail = reason;
+			audit.Add(std::move(p), id);
+			disconnected_peers.push_back(std::move(id));
+		}
+	}
 	// Removes whatever quack serves on our URI now (ours, or one that replaced it).
 	return QuackStopLocked();
 }
@@ -825,12 +900,16 @@ void QuackOauthHost::Tick() {
 	vector<Termination> work;
 	QuackOauthAuditBuffer audit;
 	string stopped_reason;
+	vector<string> disconnected_peers;
 	{
 		std::lock_guard<std::mutex> guard(tick_mu);
-		TickLocked(work, audit, stopped_reason);
+		TickLocked(work, audit, stopped_reason, disconnected_peers);
 	}
 	// F2: the audit sink and the gateway's notification are call-outs, never run under tick_mu.
 	audit.EmitTo(*state);
+	for (auto &id : disconnected_peers) {
+		NotifyPeerDisconnected(id);
+	}
 	if (!stopped_reason.empty()) {
 		NotifyServingStopped(stopped_reason);
 	}
@@ -841,14 +920,15 @@ void QuackOauthHost::Tick() {
 	}
 }
 
-void QuackOauthHost::TickLocked(vector<Termination> &out, QuackOauthAuditBuffer &audit, string &stopped_reason) {
+void QuackOauthHost::TickLocked(vector<Termination> &out, QuackOauthAuditBuffer &audit, string &stopped_reason,
+                                vector<string> &disconnected_peers) {
 	if (!serving) {
 		return;
 	}
 	string which;
 	if (!CallbacksAreOurs(which)) {
 		stopped_reason = which + " drifted";
-		StopServingLocked(stopped_reason, audit);
+		StopServingLocked(stopped_reason, audit, disconnected_peers);
 		return;
 	}
 	// Re-resolve the server on every tick, by instance (F3). quack exposes no instance id, so our server
@@ -898,7 +978,7 @@ void QuackOauthHost::TickLocked(vector<Termination> &out, QuackOauthAuditBuffer 
 	if (!ours) {
 		// fail closed: stop whatever now listens on our URI
 		stopped_reason = "the quack server was replaced";
-		StopServingLocked(stopped_reason, audit);
+		StopServingLocked(stopped_reason, audit, disconnected_peers);
 		return;
 	}
 	// §8: a loaded quack exposes no lease state (it checks a lease only when a message arrives); a
@@ -910,6 +990,20 @@ void QuackOauthHost::TickLocked(vector<Termination> &out, QuackOauthAuditBuffer 
 	// F4: a session authn bound is not listed by quack until authn returns; give it time (a slow audit
 	// sink, a busy scheduler) before calling it stale.
 	input.bind_grace_ms = 0; // the registry's default: max(2 x interval, 5 s)
+	const int64_t peer_grace_ms = std::max<int64_t>(2 * input.interval_ms, 5000);
+	std::set<string> active_peers;
+	vector<string> reaped_peers;
+	QuackOauthSweepPeerSessions(*state, input.live_ids, input.now_ms, peer_grace_ms, active_peers, reaped_peers);
+	for (auto &id : active_peers) {
+		input.live_ids.erase(id); // exclude live peer links from user orphan termination
+	}
+	for (auto &id : reaped_peers) {
+		QuackOauthAuditRecord record;
+		record.event = "peer_disconnected";
+		record.detail = "peer absent from live connections";
+		audit.Add(std::move(record), id);
+		disconnected_peers.push_back(std::move(id));
+	}
 	auto plan = QuackOauthRegistry(*state).Plan(input);
 	for (auto &item : plan.terminate) {
 		out.push_back({item.first, item.second});
