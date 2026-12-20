@@ -22,6 +22,8 @@
 
 ### Added
 
+- **Stateless one-shot authorization (`quack_oauth_authorize_sql`)**:
+  New native scalar function `quack_oauth_authorize_sql(token VARCHAR, query_string VARCHAR) -> STRUCT(allowed BOOLEAN, reason VARCHAR, subject VARCHAR, action VARCHAR)` sharing 100% of token validation (`EnforcePlaintextGuard`, `LoadServerConfig`, `jwks` / `introspect` / `tokeninfo` / `github_check`, `decision_cache`, `clock_skew_s`, audit emission, and `SecureScrub`) and policy loading (`policy_table` + `quack_oauth_policy_default`) with `quack_oauth_check_token` and `quack_oauth_check_authorization` without mutating `session_principals`. Supports AuthN-only mode when `query_string` is `NULL` or `''` and fails closed on token failures (`authn:*`), policy load failures (`authz:policy_load_failed`), and unsafe SQL / parse errors (`authz:parse_error`).
 - **Authorization hooks at Start** (erpl-gateway G4 review F4):
   `QuackOauthHostOptions::authorization_hooks` (`vector<QuackOauthAuthorizationHook>`).
   Start installs them before it sets quack's callbacks and before `quack_serve` opens the

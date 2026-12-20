@@ -1,0 +1,124 @@
+# name: test/sql/authorize_sql.test
+# description: quack_oauth_authorize_sql wiring -- signature, bind-time errors, fail-closed AuthN paths, audit log, and zero session_principals leakage.
+# group: [sql]
+
+require quack_oauth
+
+# Exact 2-arg signature and STRUCT return type.
+query II
+SELECT parameter_types::VARCHAR, return_type
+FROM duckdb_functions()
+WHERE function_name = 'quack_oauth_authorize_sql';
+----
+[VARCHAR, VARCHAR]	STRUCT(allowed BOOLEAN, reason VARCHAR, subject VARCHAR, "action" VARCHAR)
+
+# Without quack_oauth_server_secret_name set, raises a clear operator error.
+statement error
+SELECT quack_oauth_authorize_sql('any-token-value', 'SELECT 1');
+----
+quack_oauth_server_secret_name
+
+# Missing named SECRET also raises a fail-loud configuration error.
+statement ok
+SET quack_oauth_server_secret_name = 'does_not_exist';
+
+statement error
+SELECT quack_oauth_authorize_sql('any-token-value', 'SELECT 1');
+----
+SECRET 'does_not_exist' not found
+
+# Configure a server SECRET pointing at an unroutable `.invalid` host so any
+# unexpected network access fails fast.
+statement ok
+CREATE SECRET rs_authz_sql (
+    TYPE quack_oauth_server,
+    issuer 'https://idp.test',
+    audience 'api://quack',
+    jwks_uri 'https://idp.nonexistent.invalid/.well-known/jwks.json'
+);
+
+statement ok
+SET quack_oauth_server_secret_name = 'rs_authz_sql';
+
+# Malformed JWT fails closed with authn:malformed.
+query IIII
+SELECT r.allowed, r.reason, r.subject, r.action
+FROM (SELECT quack_oauth_authorize_sql('not-a-jwt', 'SELECT 1') AS r);
+----
+false	authn:malformed	(empty)	(empty)
+
+# Empty token fails closed with authn:malformed.
+query IIII
+SELECT r.allowed, r.reason, r.subject, r.action
+FROM (SELECT quack_oauth_authorize_sql('', 'SELECT 1') AS r);
+----
+false	authn:malformed	(empty)	(empty)
+
+# NULL token fails closed with authn:malformed (SPECIAL_HANDLING, not SQL NULL).
+query IIII
+SELECT r.allowed, r.reason, r.subject, r.action
+FROM (SELECT quack_oauth_authorize_sql(NULL, 'SELECT 1') AS r);
+----
+false	authn:malformed	(empty)	(empty)
+
+# AuthN-only with NULL query_string still runs AuthN (must NOT return SQL NULL).
+query IIII
+SELECT r.allowed, r.reason, r.subject, r.action
+FROM (SELECT quack_oauth_authorize_sql('not-a-jwt', NULL) AS r);
+----
+false	authn:malformed	(empty)	(empty)
+
+# AuthN-only with empty query_string still runs AuthN.
+query IIII
+SELECT r.allowed, r.reason, r.subject, r.action
+FROM (SELECT quack_oauth_authorize_sql('not-a-jwt', '') AS r);
+----
+false	authn:malformed	(empty)	(empty)
+
+# HS256 token is rejected by algorithm allowlist without touching the network.
+query IIII
+SELECT r.allowed, r.reason, r.subject, r.action
+FROM (SELECT quack_oauth_authorize_sql('eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c', 'SELECT 1') AS r);
+----
+false	authn:disallowed_algorithm	(empty)	(empty)
+
+# Bearer prefix is stripped before validation.
+query IIII
+SELECT r.allowed, r.reason, r.subject, r.action
+FROM (SELECT quack_oauth_authorize_sql('Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c', 'SELECT 1') AS r);
+----
+false	authn:disallowed_algorithm	(empty)	(empty)
+
+# Batch invocation works cleanly across multiple rows.
+query IIII
+SELECT r.allowed, r.reason, r.subject, r.action
+FROM (
+    SELECT quack_oauth_authorize_sql(t, q) AS r
+    FROM (VALUES ('a', 'SELECT 1'), ('', NULL), (NULL, '')) v(t, q)
+);
+----
+false	authn:malformed	(empty)	(empty)
+false	authn:malformed	(empty)	(empty)
+false	authn:malformed	(empty)	(empty)
+
+# Official audit log recorded token_rejected events.
+query I
+SELECT count(*) >= 8
+FROM quack_oauth_audit_log()
+WHERE event_type = 'token_rejected';
+----
+true
+
+# session_principals remains completely untouched.
+query I
+SELECT count(*)
+FROM quack_oauth_current_principal();
+----
+0
+
+# Cleanup.
+statement ok
+DROP SECRET rs_authz_sql;
+
+statement ok
+SET quack_oauth_server_secret_name = '';

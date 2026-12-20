@@ -98,6 +98,13 @@ CASES = (
     "validation_caches_are_database_local",
     "connection_cannot_be_rebound_to_another_session",
     "authorization_cannot_select_another_sessions_principal",
+    "authorize_sql_valid_select_allowed_and_audited",
+    "authorize_sql_denied_delete_and_table",
+    "authorize_sql_authn_only_null_and_empty",
+    "authorize_sql_default_scope_policy",
+    "authorize_sql_policy_default_and_load_failure",
+    "authorize_sql_invalid_and_null_tokens",
+    "authorize_sql_unsafe_sql_fails_closed",
 )
 
 

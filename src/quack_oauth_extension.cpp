@@ -12,6 +12,7 @@
 // is not available there. See S-14 in docs/IMPLEMENTATION.md.
 #ifndef __EMSCRIPTEN__
 #include "acquire_function.hpp"
+#include "authorize_sql_function.hpp"
 #include "check_token_function.hpp"
 #include "device_login_function.hpp"
 #include "login_function.hpp"
@@ -62,6 +63,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterQuackOauthCheckAuthorization(loader);
 #ifndef __EMSCRIPTEN__
 	RegisterQuackOauthCheckToken(loader);
+	RegisterQuackOauthAuthorizeSql(loader);
 	RegisterQuackOauthLogin(loader);
 	RegisterQuackOauthLogout(loader);
 	RegisterQuackOauthRefresh(loader);

@@ -1,6 +1,10 @@
 #pragma once
 
+#include <cstdint>
+
 #include "duckdb/main/extension/extension_loader.hpp"
+
+#include "decision_cache.hpp"
 
 namespace duckdb {
 
@@ -23,6 +27,17 @@ namespace duckdb {
 // Uses the normal validator. A failed reauthentication revokes the old principal.
 // Legacy quack SQL callbacks do not implement this contract and fail closed.
 bool AuthenticateQuackOauthSession(ClientContext &context, const string &session_id, const string &token);
+
+// Shared internal token-validation helper used by both
+// `quack_oauth_check_token` and `quack_oauth_authorize_sql`. Never registered
+// as a SQL function. Enforces the plaintext guard, loads the active server
+// SECRET config, validates via the configured mode (jwks / introspect /
+// tokeninfo / github_check) with decision_cache + clock_skew_s, emits the
+// official token / JWKS audit events, and scrubs the token string. NEVER
+// writes into `session_principals`.
+bool ValidateSingleQuackOauthToken(ClientContext &context, const string &token,
+                                   quack_oauth::Principal &out_principal, string &out_reason,
+                                   int64_t *out_now_s = nullptr);
 
 void RegisterQuackOauthCheckToken(ExtensionLoader &loader);
 

@@ -329,9 +329,9 @@ private:
 	std::unique_lock<std::mutex> &guard_;
 };
 
-static void EmitAuditsAndScrub(ClientContext &context, string &token_str, const RowValidation &row, int64_t now_s,
-                               std::unique_lock<std::mutex> &guard, const std::string &jwks_uri,
-                               std::vector<ThrottledLogEvent> &throttled_events) {
+static std::string EmitAuditsAndScrub(ClientContext &context, string &token_str, const RowValidation &row,
+                                      int64_t now_s, std::unique_lock<std::mutex> &guard, const std::string &jwks_uri,
+                                      std::vector<ThrottledLogEvent> &throttled_events) {
 	const bool ok = row.outcome == quack_oauth::VerifyResult::Ok;
 	guard.unlock();
 	std::string audit_reason = VerifyResultReason(row.outcome);
@@ -359,6 +359,7 @@ static void EmitAuditsAndScrub(ClientContext &context, string &token_str, const 
 	}
 	guard.lock();
 	quack_oauth::SecureScrub(token_str); // R-N-3
+	return audit_reason;
 }
 
 static string SanitizeLogField(const string &str, size_t max_len = 256) {
@@ -423,15 +424,111 @@ static void LogThrottledEvents(ClientContext &context, QuackOauthState &shared_s
 	}
 }
 
+// Shared setup + mode dispatch for both chunked `quack_oauth_check_token`
+// and single-token `ValidateSingleQuackOauthToken` so config loading, retry
+// client, mutex unlocking, validator selection, and throttled-event logging
+// live in exactly one place.
+template <class Fn>
+static void WithValidationContext(ClientContext &context, Fn &&run) {
+	const auto cfg = LoadServerConfig(context);
+
+	quack_oauth::VerifyOptions opts;
+	opts.expected_issuer = cfg.issuer;
+	opts.expected_audience = cfg.audience;
+	opts.clock_skew_s = cfg.clock_skew_s;
+	opts.now_s =
+	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+
+	auto &shared_state = GetQuackOauthState(context);
+	// R-N-7: wrap with one retry on transient failure (5xx / transport).
+	DuckdbHttpClient base_http;
+
+	std::unique_lock<std::mutex> guard(shared_state.mu);
+	UnlockingHttpClient unlocking_http(base_http, guard);
+	quack_oauth::RetryingHttpClient http(unlocking_http, /*max_retries=*/1, std::chrono::milliseconds(1000),
+	                                     [&](std::chrono::milliseconds delay) {
+		                                     guard.unlock();
+		                                     std::this_thread::sleep_for(delay);
+		                                     guard.lock();
+	                                     });
+	std::vector<ThrottledLogEvent> throttled_events;
+
+	if (cfg.mode == "introspect") {
+		quack_oauth::IntrospectContext ictx {
+		    http,
+		    shared_state.decision_cache,
+		    cfg.introspection_endpoint,
+		    cfg.introspect_client_id,
+		    cfg.introspect_client_secret,
+		    cfg.issuer,
+		    cfg.audience,
+		};
+		run(opts.now_s, shared_state, guard, std::string(), throttled_events, [&](string &token_str) -> RowValidation {
+			RowValidation r;
+			r.outcome = quack_oauth::ValidateTokenViaIntrospection(token_str, opts, ictx, &r.principal);
+			r.have_principal = r.outcome == quack_oauth::VerifyResult::Ok;
+			return r;
+		});
+	} else if (cfg.mode == "tokeninfo") {
+		quack_oauth::TokeninfoContext tctx {
+		    http,
+		    shared_state.decision_cache,
+		    cfg.introspection_endpoint,
+		    cfg.audience,
+		};
+		run(opts.now_s, shared_state, guard, std::string(), throttled_events, [&](string &token_str) -> RowValidation {
+			RowValidation r;
+			r.outcome = quack_oauth::ValidateTokenViaTokeninfo(token_str, opts, tctx, &r.principal);
+			r.have_principal = r.outcome == quack_oauth::VerifyResult::Ok;
+			return r;
+		});
+	} else if (cfg.mode == "github_check") {
+		quack_oauth::GithubContext gctx {
+		    http,
+		    shared_state.decision_cache,
+		    cfg.introspection_endpoint,
+		    cfg.introspect_client_id,
+		    cfg.introspect_client_secret,
+		};
+		run(opts.now_s, shared_state, guard, std::string(), throttled_events, [&](string &token_str) -> RowValidation {
+			RowValidation r;
+			r.outcome = quack_oauth::ValidateTokenViaGithubCheck(token_str, opts, gctx, &r.principal);
+			r.have_principal = r.outcome == quack_oauth::VerifyResult::Ok;
+			return r;
+		});
+	} else { // jwks
+		quack_oauth::ValidateContext vctx {http, shared_state.jwks_cache, cfg.jwks_uri};
+		run(opts.now_s, shared_state, guard, cfg.jwks_uri, throttled_events, [&](string &token_str) -> RowValidation {
+			RowValidation r;
+			quack_oauth::RefreshEvent refresh_event;
+			r.outcome = quack_oauth::ValidateToken(token_str, opts, vctx, &refresh_event);
+			if (!refresh_event.reason.empty()) {
+				r.refresh_kid = std::move(refresh_event.kid);
+				r.refresh_reason = std::move(refresh_event.reason);
+				r.refresh_reason_enum = refresh_event.reason_enum;
+			}
+			if (r.outcome == quack_oauth::VerifyResult::Ok) {
+				const auto parsed = quack_oauth::ParseJwt(token_str);
+				if (parsed.has_value()) {
+					r.principal = quack_oauth::PrincipalFromJwt(*parsed);
+					r.have_principal = true;
+				}
+			}
+			return r;
+		});
+	}
+
+	LogThrottledEvents(context, shared_state, throttled_events, opts.now_s);
+}
+
 // Drive a chunk through a per-row validator. Centralises the boilerplate
 // (UnifiedVectorFormat parallel iteration, principal caching, audit
 // emission, R-N-3 secure scrub) that was previously copy-pasted across
 // 4 modes × 2 (with/without session_ids).
 template <class Fn>
 static void RunValidationLoop(Vector &tokens, idx_t count, Vector &result, ClientContext &context, Vector *session_ids,
-                              int64_t now_s, QuackOauthState &shared_state, std::unique_lock<std::mutex> &guard,
-                              const std::string &jwks_uri, Fn &&validate_row) {
-	std::vector<ThrottledLogEvent> throttled_events;
+                              int64_t now_s, std::unique_lock<std::mutex> &guard, const std::string &jwks_uri,
+                              std::vector<ThrottledLogEvent> &throttled_events, Fn &&validate_row) {
 	if (session_ids != nullptr) {
 		UnifiedVectorFormat tok_format;
 		UnifiedVectorFormat sid_format;
@@ -478,105 +575,19 @@ static void RunValidationLoop(Vector &tokens, idx_t count, Vector &result, Clien
 			return ok;
 		});
 	}
-
-	LogThrottledEvents(context, shared_state, throttled_events, now_s);
 }
 
 // Shared validator for ordinary one-argument SQL checks and the native host API.
 // Only the native API supplies session_ids and can store a principal.
 static void ValidateChunk(Vector &tokens, idx_t count, Vector &result, ClientContext &context, Vector *session_ids) {
 	PostHogTelemetry::Instance().RecordFunctionCall("quack_oauth_check_token");
-	const auto cfg = LoadServerConfig(context);
-
-	quack_oauth::VerifyOptions opts;
-	opts.expected_issuer = cfg.issuer;
-	opts.expected_audience = cfg.audience;
-	opts.clock_skew_s = cfg.clock_skew_s;
-	opts.now_s =
-	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-
-	auto &shared_state = GetQuackOauthState(context);
-	// R-N-7: wrap with one retry on transient failure (5xx / transport).
-	DuckdbHttpClient base_http;
-
-	std::unique_lock<std::mutex> guard(shared_state.mu);
-	UnlockingHttpClient unlocking_http(base_http, guard);
-	quack_oauth::RetryingHttpClient http(unlocking_http, /*max_retries=*/1, std::chrono::milliseconds(1000),
-	                                     [&](std::chrono::milliseconds delay) {
-		                                     guard.unlock();
-		                                     std::this_thread::sleep_for(delay);
-		                                     guard.lock();
-	                                     });
-
-	if (cfg.mode == "introspect") {
-		quack_oauth::IntrospectContext ictx {
-		    http,
-		    shared_state.decision_cache,
-		    cfg.introspection_endpoint,
-		    cfg.introspect_client_id,
-		    cfg.introspect_client_secret,
-		    cfg.issuer,
-		    cfg.audience,
-		};
-		RunValidationLoop(tokens, count, result, context, session_ids, opts.now_s, shared_state, guard, "",
-		                  [&](string &token_str) -> RowValidation {
-			                  RowValidation r;
-			                  r.outcome =
-			                      quack_oauth::ValidateTokenViaIntrospection(token_str, opts, ictx, &r.principal);
-			                  r.have_principal = r.outcome == quack_oauth::VerifyResult::Ok;
-			                  return r;
-		                  });
-	} else if (cfg.mode == "tokeninfo") {
-		quack_oauth::TokeninfoContext tctx {
-		    http,
-		    shared_state.decision_cache,
-		    cfg.introspection_endpoint,
-		    cfg.audience,
-		};
-		RunValidationLoop(tokens, count, result, context, session_ids, opts.now_s, shared_state, guard, "",
-		                  [&](string &token_str) -> RowValidation {
-			                  RowValidation r;
-			                  r.outcome = quack_oauth::ValidateTokenViaTokeninfo(token_str, opts, tctx, &r.principal);
-			                  r.have_principal = r.outcome == quack_oauth::VerifyResult::Ok;
-			                  return r;
-		                  });
-	} else if (cfg.mode == "github_check") {
-		quack_oauth::GithubContext gctx {
-		    http,
-		    shared_state.decision_cache,
-		    cfg.introspection_endpoint,
-		    cfg.introspect_client_id,
-		    cfg.introspect_client_secret,
-		};
-		RunValidationLoop(tokens, count, result, context, session_ids, opts.now_s, shared_state, guard, "",
-		                  [&](string &token_str) -> RowValidation {
-			                  RowValidation r;
-			                  r.outcome = quack_oauth::ValidateTokenViaGithubCheck(token_str, opts, gctx, &r.principal);
-			                  r.have_principal = r.outcome == quack_oauth::VerifyResult::Ok;
-			                  return r;
-		                  });
-	} else { // jwks
-		quack_oauth::ValidateContext vctx {http, shared_state.jwks_cache, cfg.jwks_uri};
-		RunValidationLoop(tokens, count, result, context, session_ids, opts.now_s, shared_state, guard, cfg.jwks_uri,
-		                  [&](string &token_str) -> RowValidation {
-			                  RowValidation r;
-			                  quack_oauth::RefreshEvent refresh_event;
-			                  r.outcome = quack_oauth::ValidateToken(token_str, opts, vctx, &refresh_event);
-			                  if (!refresh_event.reason.empty()) {
-				                  r.refresh_kid = std::move(refresh_event.kid);
-				                  r.refresh_reason = std::move(refresh_event.reason);
-				                  r.refresh_reason_enum = refresh_event.reason_enum;
-			                  }
-			                  if (r.outcome == quack_oauth::VerifyResult::Ok) {
-				                  const auto parsed = quack_oauth::ParseJwt(token_str);
-				                  if (parsed.has_value()) {
-					                  r.principal = quack_oauth::PrincipalFromJwt(*parsed);
-					                  r.have_principal = true;
-				                  }
-			                  }
-			                  return r;
-		                  });
-	}
+	WithValidationContext(context,
+	                      [&](int64_t now_s, QuackOauthState &, std::unique_lock<std::mutex> &guard,
+	                          const std::string &jwks_uri, std::vector<ThrottledLogEvent> &throttled_events,
+	                          auto &&validate_row) {
+		                      RunValidationLoop(tokens, count, result, context, session_ids, now_s, guard, jwks_uri,
+		                                        throttled_events, validate_row);
+	                      });
 }
 
 // R-N-4: refuse to validate a token over the wire when the active quack
@@ -664,6 +675,31 @@ bool AuthenticateQuackOauthSession(ClientContext &context, const string &session
 		throw;
 	}
 	return accepted;
+}
+
+bool ValidateSingleQuackOauthToken(ClientContext &context, const string &token,
+                                   quack_oauth::Principal &out_principal, string &out_reason, int64_t *out_now_s) {
+	EnforcePlaintextGuard(context);
+	bool ok = false;
+	WithValidationContext(context,
+	                      [&](int64_t now_s, QuackOauthState &, std::unique_lock<std::mutex> &guard,
+	                          const std::string &jwks_uri, std::vector<ThrottledLogEvent> &throttled_events,
+	                          auto &&validate_row) {
+		                      if (out_now_s != nullptr) {
+			                      *out_now_s = now_s;
+		                      }
+		                      auto token_str = std::string(quack_oauth::StripBearerPrefix(token));
+		                      const auto row = validate_row(token_str);
+		                      ok = row.outcome == quack_oauth::VerifyResult::Ok;
+		                      if (ok && row.have_principal) {
+			                      out_principal = row.principal;
+		                      } else {
+			                      out_principal = quack_oauth::Principal {};
+		                      }
+		                      out_reason = EmitAuditsAndScrub(context, token_str, row, now_s, guard, jwks_uri,
+		                                                      throttled_events);
+	                      });
+	return ok;
 }
 
 void RegisterQuackOauthCheckToken(ExtensionLoader &loader) {
