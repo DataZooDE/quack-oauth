@@ -1,0 +1,213 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="360" viewBox="0 0 960 360" role="img" aria-label="quack-oauth validates OAuth 2.1 / OIDC bearer tokens from clients, AI agents, and quack-mesh peers against IdPs, inspects DuckDB SQL ASTs, evaluates SQL-table ABAC policies, and emits redacted audit logs">
+  <title>quack-oauth: OAuth 2.1 / OIDC authentication and SQL-table RBAC/ABAC authorization for DuckDB Quack</title>
+  <defs>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 Z" fill="#00897B"/>
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 Z" fill="#E65100"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 Z" fill="#64748B"/>
+    </marker>
+    <marker id="arrow-slate-rev" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 10 1.2 L 1 5 L 10 8.8 Z" fill="#64748B"/>
+    </marker>
+  </defs>
+
+  <!-- DataZoo warm cream canvas -->
+  <rect x="1" y="1" width="958" height="358" rx="10" fill="#FFF8E1" stroke="#1A1A1A" stroke-width="2"/>
+
+  <!-- Subtle architectural dot grid -->
+  <g fill="#E6DEC3" opacity="0.75">
+    <circle cx="276" cy="40" r="1.5"/><circle cx="296" cy="40" r="1.5"/><circle cx="670" cy="40" r="1.5"/><circle cx="690" cy="40" r="1.5"/>
+    <circle cx="276" cy="140" r="1.5"/><circle cx="296" cy="140" r="1.5"/><circle cx="670" cy="140" r="1.5"/><circle cx="690" cy="140" r="1.5"/>
+    <circle cx="276" cy="240" r="1.5"/><circle cx="296" cy="240" r="1.5"/><circle cx="670" cy="240" r="1.5"/><circle cx="690" cy="240" r="1.5"/>
+  </g>
+
+  <!-- ==================== CONNECTORS ==================== -->
+  <!-- IdP <-> Stage 1 (JWKS / Introspect): straight horizontal, zero crossings -->
+  <path d="M 248 92 L 309 92" fill="none" stroke="#64748B" stroke-width="2" stroke-dasharray="5,4" stroke-linecap="round" marker-start="url(#arrow-slate-rev)" marker-end="url(#arrow-slate)"/>
+  <g font-family="SF Mono, Consolas, Menlo, monospace" font-size="9.5" font-weight="700">
+    <rect x="255" y="70" width="48" height="16" rx="4" fill="#FFF8E1"/>
+    <text x="279" y="81" text-anchor="middle" fill="#334155">JWKS</text>
+  </g>
+
+  <!-- Client / AI Agent -> quack-oauth -->
+  <path d="M 248 156 L 309 156" fill="none" stroke="#00897B" stroke-width="2.8" stroke-linecap="round" marker-end="url(#arrow-teal)"/>
+  <g font-family="SF Mono, Consolas, Menlo, monospace" font-size="9.5" font-weight="700">
+    <rect x="255" y="134" width="48" height="16" rx="4" fill="#FFF8E1"/>
+    <text x="279" y="145" text-anchor="middle" fill="#00695C">JWT</text>
+  </g>
+
+  <!-- quack-mesh / Gateway -> quack-oauth -->
+  <path d="M 248 250 L 309 250" fill="none" stroke="#00897B" stroke-width="2.8" stroke-linecap="round" marker-end="url(#arrow-teal)"/>
+  <g font-family="SF Mono, Consolas, Menlo, monospace" font-size="9.5" font-weight="700">
+    <rect x="254" y="228" width="50" height="16" rx="4" fill="#FFF8E1"/>
+    <text x="279" y="239" text-anchor="middle" fill="#00695C">SQL</text>
+  </g>
+
+  <!-- quack-oauth -> ALLOW -->
+  <path d="M 651 69 L 708 69" fill="none" stroke="#00897B" stroke-width="3" stroke-linecap="round" marker-end="url(#arrow-teal)"/>
+  <g font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700">
+    <rect x="658" y="47" width="44" height="16" rx="8" fill="#00897B" stroke="#1A1A1A" stroke-width="1"/>
+    <text x="680" y="58" text-anchor="middle" fill="#FFFFFF">allow</text>
+  </g>
+
+  <!-- quack-oauth -> DENY -->
+  <path d="M 651 163 L 708 163" fill="none" stroke="#E65100" stroke-width="2.6" stroke-dasharray="6,4" stroke-linecap="round" marker-end="url(#arrow-orange)"/>
+  <g font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700">
+    <rect x="658" y="141" width="44" height="16" rx="8" fill="#E65100" stroke="#1A1A1A" stroke-width="1"/>
+    <text x="680" y="152" text-anchor="middle" fill="#FFFFFF">deny</text>
+  </g>
+
+  <!-- quack-oauth -> Audit Log -->
+  <path d="M 651 256 L 708 256" fill="none" stroke="#E65100" stroke-width="2.2" stroke-dasharray="4,3" stroke-linecap="round" marker-end="url(#arrow-orange)"/>
+  <g font-family="SF Mono, Consolas, Menlo, monospace" font-size="9" font-weight="700">
+    <rect x="656" y="236" width="46" height="15" rx="4" fill="#FFF8E1"/>
+    <text x="679" y="246.5" text-anchor="middle" fill="#BF360C">audit</text>
+  </g>
+
+  <!-- ==================== LEFT ZONE: CALLERS & IDP ==================== -->
+  <g font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" fill="#1A1A1A">
+
+    <!-- Card 1: Identity Providers -->
+    <g stroke="#1A1A1A" stroke-width="2">
+      <rect x="24" y="26" width="222" height="76" rx="8" fill="#FFFDF7"/>
+      <rect x="24" y="26" width="222" height="28" rx="8" fill="#E2E8F0"/>
+      <rect x="24" y="45" width="222" height="9" fill="#E2E8F0" stroke="none"/>
+      <line x1="24" y1="54" x2="246" y2="54" stroke="#1A1A1A" stroke-width="2"/>
+    </g>
+    <text x="36" y="45" font-size="12.5" font-weight="700">Identity Provider</text>
+    <rect x="192" y="31" width="44" height="18" rx="4" fill="#1A1A1A"/>
+    <text x="214" y="43.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#FFFFFF">OIDC</text>
+    <text x="36" y="73" font-size="10.5" font-weight="600" fill="#334155">Keycloak · Entra ID · Google</text>
+    <text x="36" y="91" font-size="10" fill="#475569">GitHub · Auth0 · Generic IdP</text>
+
+    <!-- Card 2: Client / AI Agent -->
+    <g stroke="#1A1A1A" stroke-width="2">
+      <rect x="24" y="118" width="222" height="76" rx="8" fill="#FFFDF7"/>
+      <rect x="24" y="118" width="222" height="28" rx="8" fill="#E2E8F0"/>
+      <rect x="24" y="137" width="222" height="9" fill="#E2E8F0" stroke="none"/>
+      <line x1="24" y1="146" x2="246" y2="146" stroke="#1A1A1A" stroke-width="2"/>
+    </g>
+    <text x="36" y="137" font-size="12.5" font-weight="700">Client / AI Agent</text>
+    <rect x="190" y="123" width="46" height="18" rx="4" fill="#1A1A1A"/>
+    <text x="213" y="135.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#FFFFFF">OAuth</text>
+    <text x="36" y="165" font-size="10.5" font-weight="600" font-family="SF Mono, Consolas, Menlo, monospace" fill="#00695C">quack_oauth_acquire()</text>
+    <text x="36" y="183" font-size="10" fill="#475569">client_creds · refresh · device</text>
+
+    <!-- Card 3: quack-mesh Peer -->
+    <g stroke="#1A1A1A" stroke-width="2">
+      <rect x="24" y="210" width="222" height="84" rx="8" fill="#FFFDE7"/>
+      <rect x="24" y="210" width="222" height="28" rx="8" fill="#FDD835"/>
+      <rect x="24" y="229" width="222" height="9" fill="#FDD835" stroke="none"/>
+      <line x1="24" y1="238" x2="246" y2="238" stroke="#1A1A1A" stroke-width="2"/>
+    </g>
+    <text x="36" y="229" font-size="12.5" font-weight="700">quack-mesh / Gateway</text>
+    <rect x="184" y="215" width="52" height="18" rx="4" fill="#1A1A1A"/>
+    <text x="210" y="227.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#FDD835">DuckDB</text>
+    <text x="36" y="259" font-size="10.5" font-weight="600" font-family="SF Mono, Consolas, Menlo, monospace" fill="#1A1A1A">quack_oauth_authorize_sql</text>
+    <text x="36" y="278" font-size="10" fill="#475569">Bearer token + SQL statement</text>
+  </g>
+
+  <!-- ==================== CENTER ZONE: QUACK-OAUTH ENGINE ==================== -->
+  <rect x="309" y="21" width="342" height="277" rx="10" fill="none" stroke="#00897B" stroke-width="2.5" opacity="0.45"/>
+  <g font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" fill="#1A1A1A">
+    <g stroke="#1A1A1A" stroke-width="2">
+      <rect x="312" y="24" width="336" height="271" rx="8" fill="#FFFDE7"/>
+      <rect x="312" y="24" width="336" height="34" rx="8" fill="#00897B"/>
+      <rect x="312" y="48" width="336" height="10" fill="#00897B" stroke="none"/>
+      <line x1="312" y1="58" x2="648" y2="58" stroke="#1A1A1A" stroke-width="2"/>
+    </g>
+    <text x="326" y="46" font-size="14" font-weight="700" fill="#FFFFFF">quack-oauth Engine</text>
+    <rect x="582" y="31.5" width="54" height="19" rx="4" fill="#FDD835"/>
+    <text x="609" y="44.5" text-anchor="middle" font-size="10" font-weight="700" fill="#1A1A1A">DuckDB</text>
+
+    <!-- Stage 1 -->
+    <rect x="328" y="72" width="304" height="54" rx="6" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.5"/>
+    <rect x="336" y="80" width="22" height="22" rx="11" fill="#FDD835" stroke="#1A1A1A" stroke-width="1.3"/>
+    <text x="347" y="95" text-anchor="middle" font-size="11" font-weight="700">1</text>
+    <text x="366" y="93" font-size="12" font-weight="700">Verify Token (AuthN)</text>
+    <text x="366" y="112" font-size="10" font-family="SF Mono, Consolas, Menlo, monospace" fill="#475569">jwks · introspect · tokeninfo · github</text>
+
+    <!-- Down arrow 1 -> 2 -->
+    <line x1="480" y1="126" x2="480" y2="140" stroke="#00897B" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+
+    <!-- Stage 2 -->
+    <rect x="328" y="143" width="304" height="54" rx="6" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.5"/>
+    <rect x="336" y="151" width="22" height="22" rx="11" fill="#00897B" stroke="#1A1A1A" stroke-width="1.3"/>
+    <text x="347" y="166" text-anchor="middle" font-size="11" font-weight="700" fill="#FFFFFF">2</text>
+    <text x="366" y="164" font-size="12" font-weight="700">Inspect SQL AST</text>
+    <text x="366" y="183" font-size="10" font-family="SF Mono, Consolas, Menlo, monospace" fill="#475569">action · schema.table · fn: · columns</text>
+
+    <!-- Down arrow 2 -> 3 -->
+    <line x1="480" y1="197" x2="480" y2="211" stroke="#00897B" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+
+    <!-- Stage 3 -->
+    <rect x="328" y="214" width="304" height="54" rx="6" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.5"/>
+    <rect x="336" y="222" width="22" height="22" rx="11" fill="#E65100" stroke="#1A1A1A" stroke-width="1.3"/>
+    <text x="347" y="237" text-anchor="middle" font-size="11" font-weight="700" fill="#FFFFFF">3</text>
+    <text x="366" y="235" font-size="12" font-weight="700">Evaluate Policy (ABAC)</text>
+    <text x="366" y="254" font-size="10" font-family="SF Mono, Consolas, Menlo, monospace" fill="#475569">main.policies (hot-reload) · scopes</text>
+
+    <text x="480" y="284" text-anchor="middle" font-size="9.5" font-weight="600" fill="#475569">Token scrubbed in memory · Fail-closed on parse or load error</text>
+  </g>
+
+  <!-- ==================== RIGHT ZONE: OUTCOMES & AUDIT ==================== -->
+  <g font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" fill="#1A1A1A">
+
+    <!-- ALLOW card -->
+    <g stroke="#1A1A1A" stroke-width="2">
+      <rect x="712" y="26" width="224" height="80" rx="8" fill="#FFFDE7"/>
+      <rect x="712" y="26" width="224" height="28" rx="8" fill="#00897B"/>
+      <rect x="712" y="45" width="224" height="9" fill="#00897B" stroke="none"/>
+      <line x1="712" y1="54" x2="936" y2="54" stroke="#1A1A1A" stroke-width="2"/>
+    </g>
+    <text x="724" y="45" font-size="12.5" font-weight="700" fill="#FFFFFF">ALLOW</text>
+    <rect x="866" y="31" width="60" height="18" rx="4" fill="#FDD835"/>
+    <text x="896" y="43.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1A1A1A">allowed</text>
+    <text x="724" y="74" font-size="10.5" font-family="SF Mono, Consolas, Menlo, monospace" fill="#00695C">reason: "ok" · Scan</text>
+    <text x="724" y="92" font-size="10" fill="#475569">Query proceeds for subject</text>
+
+    <!-- DENY card -->
+    <g stroke="#1A1A1A" stroke-width="2">
+      <rect x="712" y="122" width="224" height="80" rx="8" fill="#FFFDF7"/>
+      <rect x="712" y="122" width="224" height="28" rx="8" fill="#E65100"/>
+      <rect x="712" y="141" width="224" height="9" fill="#E65100" stroke="none"/>
+      <line x1="712" y1="150" x2="936" y2="150" stroke="#1A1A1A" stroke-width="2"/>
+    </g>
+    <text x="724" y="141" font-size="12.5" font-weight="700" fill="#FFFFFF">DENY</text>
+    <rect x="854" y="127" width="72" height="18" rx="4" fill="#1A1A1A"/>
+    <text x="890" y="139.5" text-anchor="middle" font-size="9" font-weight="700" fill="#FFFFFF">fail-closed</text>
+    <text x="724" y="170" font-size="10" font-family="SF Mono, Consolas, Menlo, monospace" fill="#BF360C">authn:expired · parse_error</text>
+    <text x="724" y="188" font-size="10" fill="#475569">requires quack:write / rule deny</text>
+
+    <!-- Audit terminal card -->
+    <rect x="712" y="216" width="224" height="79" rx="8" fill="#0D1117" stroke="#1A1A1A" stroke-width="2"/>
+    <rect x="713" y="217" width="222" height="21" rx="7" fill="#161B22"/>
+    <rect x="713" y="229" width="222" height="9" fill="#161B22"/>
+    <circle cx="726" cy="227.5" r="3.5" fill="#FF5F56"/><circle cx="738" cy="227.5" r="3.5" fill="#FFBD2E"/><circle cx="750" cy="227.5" r="3.5" fill="#27C93F"/>
+    <text x="830" y="231" text-anchor="middle" font-size="9.5" font-weight="600" fill="#8B949E" font-family="SF Mono, Consolas, Menlo, monospace">Redacted Audit Log</text>
+    <g font-family="SF Mono, Consolas, Menlo, monospace" font-size="9.5">
+      <text x="722" y="253" fill="#7EE787">authz_allow  sub=alice</text>
+      <text x="722" y="269" fill="#FFA657">authz_deny   action=Delete</text>
+      <text x="722" y="285" fill="#79C0FF">token=a9f3c210 (sha256[:8])</text>
+    </g>
+  </g>
+
+  <!-- ==================== BOTTOM LEGEND BAR ==================== -->
+  <rect x="24" y="318" width="912" height="28" rx="6" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.5"/>
+  <g font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#1A1A1A">
+    <line x1="40" y1="332" x2="66" y2="332" stroke="#00897B" stroke-width="3" marker-end="url(#arrow-teal)"/>
+    <text x="76" y="336">Bearer AuthN &amp; allow</text>
+
+    <line x1="224" y1="332" x2="250" y2="332" stroke="#E65100" stroke-width="2.5" stroke-dasharray="5,3" marker-end="url(#arrow-orange)"/>
+    <text x="260" y="336">Fail-closed deny &amp; audit</text>
+
+    <line x1="428" y1="332" x2="454" y2="332" stroke="#64748B" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrow-slate)"/>
+    <text x="464" y="336">IdP JWKS / Introspection</text>
+
+    <text x="920" y="336" text-anchor="end" fill="#475569">SQL policies · Zero YAML · No raw tokens logged</text>
+  </g>
+</svg>
