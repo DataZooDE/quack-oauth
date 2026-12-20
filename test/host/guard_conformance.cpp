@@ -244,3 +244,14 @@ TEST_CASE("every planned slot is refused by the bound-plan guard on its own (I4,
 		}
 	}
 }
+
+TEST_CASE("mesh_* control and exec functions are refused by the parser walk (I4, layer 1)", "[conformance][mesh]") {
+	for (const std::string &fn :
+	     {"mesh_up", "mesh_down", "mesh_invite", "mesh_join", "mesh_approve", "mesh_revoke", "mesh_discover",
+	      "mesh_reconcile", "mesh_rotate_key", "mesh_set_peer_uri", "mesh_exec"}) {
+		INFO("mesh function: " << fn);
+		auto verdict = quack_oauth::CheckDenyByKind("SELECT * FROM " + fn + "('x')");
+		CHECK(!verdict.allowed);
+		CHECK(quack_oauth::GwErrorId(verdict.error) == std::string("GW-A011"));
+	}
+}
