@@ -74,8 +74,194 @@ static void Configure(Connection &conn, const string &endpoint) {
 	Query(conn, "SET quack_oauth_validation_mode = 'introspect'");
 }
 
+struct AuthzSqlResult {
+	bool allowed = false;
+	string reason;
+	string subject;
+	string action;
+};
+
+static AuthzSqlResult CallAuthorizeSql(Connection &conn, const Value &token, const Value &sql) {
+	unique_ptr<QueryResult> result =
+	    conn.Query("SELECT r.allowed, r.reason, r.subject, r.action "
+	               "FROM (SELECT quack_oauth_authorize_sql(?, ?) AS r)",
+	               token, sql);
+	if (result->HasError()) {
+		throw std::runtime_error(result->GetError());
+	}
+	auto rows = duckdb_compat::FetchRows(*result);
+	if (result->HasError()) {
+		throw std::runtime_error(result->GetError());
+	}
+	Require(rows.size() == 1, "authorize_sql must return exactly one row");
+	const auto &row = rows[0];
+	Require(!row[0].IsNull() && !row[1].IsNull() && !row[2].IsNull() && !row[3].IsNull(),
+	        "authorize_sql struct fields must never be NULL");
+	return AuthzSqlResult {
+	    row[0].GetValue<bool>(),
+	    row[1].GetValue<string>(),
+	    row[2].GetValue<string>(),
+	    row[3].GetValue<string>(),
+	};
+}
+
+static idx_t TotalPrincipalCount(Connection &conn) {
+	return Query(conn, "SELECT count(*) FROM quack_oauth_current_principal()")
+	    .at(0).at(0)
+	    .GetValue<int64_t>();
+}
+
+static idx_t AuditEventCount(Connection &conn, const string &event_type) {
+	return Query(conn, "SELECT count(*) FROM quack_oauth_audit_log() WHERE event_type = ?", event_type)
+	    .at(0).at(0)
+	    .GetValue<int64_t>();
+}
+
+static idx_t AuditEventCountFor(Connection &conn, const string &event_type, const string &subject) {
+	return Query(conn, "SELECT count(*) FROM quack_oauth_audit_log() WHERE event_type = ? AND subject = ?", event_type,
+	             subject)
+	    .at(0).at(0)
+	    .GetValue<int64_t>();
+}
+
+static void RunAuthorizeSql(const string &test, const string &endpoint, const string &owner_token,
+                            const string &other_token, const string &subject, const string &other_subject) {
+	auto db = make_uniq<DuckDB>(nullptr);
+	db->LoadStaticExtension<QuackOauthExtension>();
+	Connection conn(*db);
+	Configure(conn, endpoint);
+	Query(conn, "CREATE TABLE isolation_marker AS SELECT 42 AS value");
+	Query(conn, "CREATE TABLE private_tbl AS SELECT 99 AS secret_val");
+
+	auto configure_policy_secret = [&](const string &policy_table) {
+		Query(conn, "DROP SECRET isolation_server");
+		Query(conn, "CREATE SECRET isolation_server (TYPE quack_oauth_server, "
+		            "issuer 'https://isolation.test', audience 'isolation-test', introspection_endpoint '" +
+		                endpoint + "', policy_table '" + policy_table + "')");
+	};
+
+	if (test == "authorize_sql_valid_select_allowed_and_audited") {
+		auto r = CallAuthorizeSql(conn, Value(owner_token), Value("SELECT value FROM isolation_marker"));
+		Require(r.allowed, "expected SELECT to be allowed, got reason=" + r.reason);
+		Require(r.reason == "ok", "expected reason 'ok', got " + r.reason);
+		Require(r.subject == subject, "expected subject " + subject + ", got " + r.subject);
+		Require(r.action == "Scan", "expected action 'Scan', got " + r.action);
+		Require(AuditEventCountFor(conn, "token_accepted", subject) == 1, "expected token_accepted audit event");
+		Require(AuditEventCountFor(conn, "authz_allow", subject) == 1, "expected authz_allow audit event");
+		// Call repeatedly and confirm zero session_principals entries leak.
+		for (int i = 0; i < 5; ++i) {
+			auto r2 = CallAuthorizeSql(conn, Value(owner_token), Value("SELECT value FROM isolation_marker"));
+			Require(r2.allowed, "repeat SELECT must be allowed");
+		}
+		Require(TotalPrincipalCount(conn) == 0, "authorize_sql must not populate session_principals");
+	} else if (test == "authorize_sql_denied_delete_and_table") {
+		auto d = CallAuthorizeSql(conn, Value(owner_token), Value("DELETE FROM isolation_marker WHERE value = 42"));
+		Require(!d.allowed, "read-only token DELETE must be denied");
+		Require(d.reason == "requires quack:write", "unexpected DELETE deny reason: " + d.reason);
+		Require(d.subject == subject, "expected subject on deny");
+		Require(d.action == "Delete", "expected action 'Delete', got " + d.action);
+		Require(AuditEventCountFor(conn, "authz_deny", subject) == 1, "expected authz_deny audit event for DELETE");
+
+		Query(conn, "CREATE TABLE authz_policies (priority INTEGER NOT NULL, subject VARCHAR, any_scope VARCHAR[], "
+		            "actions VARCHAR[], object_pattern VARCHAR, column_pattern VARCHAR, allow BOOLEAN NOT NULL)");
+		Query(conn, "INSERT INTO authz_policies VALUES "
+		            "(10, NULL, ['quack:read'], ['Scan'], 'main.isolation_marker', NULL, true)");
+		configure_policy_secret("main.authz_policies");
+
+		auto ok = CallAuthorizeSql(conn, Value(owner_token), Value("SELECT value FROM main.isolation_marker"));
+		Require(ok.allowed, "permitted table SELECT must be allowed");
+		auto denied = CallAuthorizeSql(conn, Value(owner_token), Value("SELECT secret_val FROM main.private_tbl"));
+		Require(!denied.allowed, "unpermitted table SELECT must be denied");
+		Require(denied.subject == subject, "expected subject on table deny");
+		Require(denied.action == "Scan", "expected action 'Scan' on table deny");
+		Require(AuditEventCountFor(conn, "authz_deny", subject) == 2, "expected second authz_deny audit event");
+		Require(TotalPrincipalCount(conn) == 0, "authorize_sql must not populate session_principals");
+	} else if (test == "authorize_sql_authn_only_null_and_empty") {
+		auto r_null = CallAuthorizeSql(conn, Value(owner_token), Value(LogicalType::VARCHAR));
+		Require(r_null.allowed && r_null.reason == "ok" && r_null.subject == subject && r_null.action.empty(),
+		        "NULL query_string must run AuthN-only and succeed");
+		auto r_empty = CallAuthorizeSql(conn, Value(owner_token), Value(""));
+		Require(r_empty.allowed && r_empty.reason == "ok" && r_empty.subject == subject && r_empty.action.empty(),
+		        "empty query_string must run AuthN-only and succeed");
+		Require(AuditEventCountFor(conn, "token_accepted", subject) == 2, "expected 2 token_accepted audit events");
+		Require(AuditEventCount(conn, "authz_allow") == 0, "AuthN-only must not emit authz_allow");
+		Require(AuditEventCount(conn, "authz_deny") == 0, "AuthN-only must not emit authz_deny");
+		Require(TotalPrincipalCount(conn) == 0, "AuthN-only must not populate session_principals");
+	} else if (test == "authorize_sql_default_scope_policy") {
+		auto r_read_ok = CallAuthorizeSql(conn, Value(owner_token), Value("SELECT value FROM isolation_marker"));
+		Require(r_read_ok.allowed && r_read_ok.action == "Scan", "quack:read must allow SELECT");
+		auto r_read_del = CallAuthorizeSql(conn, Value(owner_token), Value("DELETE FROM isolation_marker"));
+		Require(!r_read_del.allowed && r_read_del.action == "Delete", "quack:read must deny DELETE");
+		auto r_write_del = CallAuthorizeSql(conn, Value(other_token), Value("DELETE FROM isolation_marker"));
+		Require(r_write_del.allowed && r_write_del.subject == other_subject && r_write_del.action == "Delete",
+		        "quack:write must allow DELETE");
+		auto r_write_ddl = CallAuthorizeSql(conn, Value(other_token), Value("CREATE TABLE t2 (i INT)"));
+		Require(!r_write_ddl.allowed && r_write_ddl.action == "Ddl", "default policy must deny DDL for quack:write");
+		auto r_write_pragma = CallAuthorizeSql(conn, Value(other_token), Value("PRAGMA version"));
+		Require(!r_write_pragma.allowed && r_write_pragma.action == "Pragma",
+		        "default policy must deny PRAGMA for quack:write");
+		Require(TotalPrincipalCount(conn) == 0, "authorize_sql must not populate session_principals");
+	} else if (test == "authorize_sql_policy_default_and_load_failure") {
+		Query(conn, "CREATE TABLE empty_policies (priority INTEGER NOT NULL, subject VARCHAR, any_scope VARCHAR[], "
+		            "actions VARCHAR[], allow BOOLEAN NOT NULL)");
+		configure_policy_secret("main.empty_policies");
+
+		Query(conn, "SET quack_oauth_policy_default = 'deny'");
+		auto denied = CallAuthorizeSql(conn, Value(owner_token), Value("SELECT value FROM isolation_marker"));
+		Require(!denied.allowed, "empty policy table with default=deny must deny");
+
+		Query(conn, "SET quack_oauth_policy_default = 'allow'");
+		auto allowed = CallAuthorizeSql(conn, Value(owner_token), Value("SELECT value FROM isolation_marker"));
+		Require(allowed.allowed, "empty policy table with default=allow must allow");
+
+		// Missing/broken policy_table must fail closed even when default=allow.
+		configure_policy_secret("main.does_not_exist_policy");
+		auto fail_closed = CallAuthorizeSql(conn, Value(owner_token), Value("SELECT value FROM isolation_marker"));
+		Require(!fail_closed.allowed, "broken policy_table must fail closed");
+		Require(AuditEventCountFor(conn, "authz_deny", subject) >= 2, "expected authz_deny for policy denials");
+		Require(TotalPrincipalCount(conn) == 0, "authorize_sql must not populate session_principals");
+	} else if (test == "authorize_sql_invalid_and_null_tokens") {
+		auto bad = CallAuthorizeSql(conn, Value("synthetic-invalid-token"), Value("SELECT 1"));
+		Require(!bad.allowed && bad.reason.rfind("authn:", 0) == 0 && bad.subject.empty() && bad.action.empty(),
+		        "invalid token must fail with authn:* reason, got " + bad.reason);
+		auto bad_null_q = CallAuthorizeSql(conn, Value("synthetic-invalid-token"), Value(LogicalType::VARCHAR));
+		Require(!bad_null_q.allowed && bad_null_q.reason.rfind("authn:", 0) == 0 && bad_null_q.subject.empty() &&
+		            bad_null_q.action.empty(),
+		        "invalid token with NULL query must fail with authn:*");
+		auto null_tok = CallAuthorizeSql(conn, Value(LogicalType::VARCHAR), Value("SELECT 1"));
+		Require(!null_tok.allowed && null_tok.reason == "authn:malformed" && null_tok.subject.empty() &&
+		            null_tok.action.empty(),
+		        "NULL token must fail with authn:malformed");
+		auto empty_tok = CallAuthorizeSql(conn, Value(""), Value("SELECT 1"));
+		Require(!empty_tok.allowed && empty_tok.reason == "authn:malformed" && empty_tok.subject.empty() &&
+		            empty_tok.action.empty(),
+		        "empty token must fail with authn:malformed");
+		Require(AuditEventCount(conn, "token_rejected") >= 2, "expected token_rejected audit events");
+		Require(TotalPrincipalCount(conn) == 0, "invalid tokens must not populate session_principals");
+	} else if (test == "authorize_sql_unsafe_sql_fails_closed") {
+		auto pragma = CallAuthorizeSql(conn, Value(other_token), Value("PRAGMA database_list"));
+		Require(!pragma.allowed && pragma.reason == "authz:parse_error" && pragma.subject == other_subject,
+		        "non-allowlisted PRAGMA must fail with authz:parse_error, got " + pragma.reason);
+		auto sys_view = CallAuthorizeSql(conn, Value(other_token), Value("SELECT * FROM pg_catalog.pg_settings"));
+		Require(!sys_view.allowed && sys_view.reason == "authz:parse_error" && sys_view.subject == other_subject,
+		        "system view must fail with authz:parse_error, got " + sys_view.reason);
+		auto parse_err = CallAuthorizeSql(conn, Value(other_token), Value("this is not valid sql @@@"));
+		Require(!parse_err.allowed && parse_err.reason == "authz:parse_error" && parse_err.subject == other_subject,
+		        "parse error must fail with authz:parse_error, got " + parse_err.reason);
+		Require(AuditEventCountFor(conn, "authz_deny", other_subject) == 3,
+		        "expected 3 authz_deny audit events for unsafe SQL");
+		Require(TotalPrincipalCount(conn) == 0, "unsafe SQL must not populate session_principals");
+	} else {
+		throw std::runtime_error("unknown authorize_sql test case: " + test);
+	}
+}
+
 static void Run(const string &test, const string &endpoint, const string &owner_token, const string &other_token,
                 const string &subject, const string &other_subject) {
+	if (test.rfind("authorize_sql_", 0) == 0) {
+		RunAuthorizeSql(test, endpoint, owner_token, other_token, subject, other_subject);
+		return;
+	}
 	auto db = make_uniq<DuckDB>(nullptr);
 	DuckDB other_db(nullptr);
 	db->LoadStaticExtension<QuackOauthExtension>();
