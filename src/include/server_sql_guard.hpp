@@ -44,6 +44,11 @@ struct GrammarVerdict {
 };
 GrammarVerdict CheckNonAdminGrammar(duckdb::SQLStatement &statement);
 
+// Strict mesh peer-link SQL check: true iff `statements` is a single
+// `SELECT <*|col...> FROM mesh_exec('<non-null string literal>')` with no CTE, WHERE, GROUP BY,
+// HAVING, QUALIFY, SAMPLE, modifiers, set operations, subqueries, named args, or qualifiers.
+bool IsStrictMeshExecSelect(const ParsedStatements &statements, std::string &detail);
+
 // The ATTACH introspection statements of quack 3bc63c0 (pinned). Returns the index of the pinned
 // statement that `statement` equals as a normalized parse tree, or -1.
 int MatchIntrospection(duckdb::SQLStatement &statement);
@@ -60,7 +65,9 @@ bool IsReservedObjectName(const std::string &name);
 // first LogicalGet table function or bound scalar/aggregate/window function in `plan` that is on
 // the I4 deny list or named quack_*, or "" when there is none. `allow_callbacks` lets the two
 // quack_oauth_server_* callbacks through (quack's own callback connection calls them).
-std::string FindDeniedInPlan(duckdb::LogicalOperator &plan, bool allow_callbacks);
+// `allow_mesh_exec` lets the mesh_exec table function (LOGICAL_GET only) through for admitted peer
+// sessions; every other mesh_* or denied function remains refused.
+std::string FindDeniedInPlan(duckdb::LogicalOperator &plan, bool allow_callbacks, bool allow_mesh_exec = false);
 // What the client is told for a denied function `name` (the catalogue's <what> when empty).
 std::string DeniedFunctionClientWhat(const std::string &name);
 

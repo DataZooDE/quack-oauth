@@ -72,6 +72,14 @@ struct QuackOauthHostOptions {
 	// the very first statement a client sends is decided with them; there is no window in which quack
 	// serves without them. Each must be callable, or Start fails before anything listens.
 	vector<QuackOauthAuthorizationHook> authorization_hooks;
+	// Optional mesh peer-link hooks (default off). When peer_authenticator is set, peer_authorizer
+	// is required (else Start throws before anything listens). Admitted peer connections live in a
+	// separate peer_sessions_ set (never SessionRegistry, never admin), strictly confined to a single
+	// SELECT ... FROM mesh_exec('<string literal>'), and capped by max_peer_sessions.
+	std::function<bool(const string &connection_id, const string &token)> peer_authenticator;
+	std::function<bool(const string &connection_id, const string &sql)> peer_authorizer;
+	std::function<void(const string &connection_id)> on_peer_disconnected;
+	idx_t max_peer_sessions = 64;
 };
 
 // Counters for the gateway's metrics endpoint.
@@ -118,6 +126,8 @@ struct QuackOauthSessionInfo {
 //                                         snapshot in Authorize                       is taken)
 //   QuackOauthServerState::sentinel_mu (leaf) ArmSentinel/TakeSentinelId (Start),     nothing
 //                                         the authn callback
+//   QuackOauthServerState::peer_mu (leaf) peer_sessions_ lookups/admit/sweep/drain,   nothing
+//                                         peer_hooks snapshot
 //   install mutex (leaf, process-wide)    InstallQuackOauthServer, once per Start     nothing
 //
 // Orders that exist: tick_mu -> quack's locks -> (quack runs no quack-oauth code under them except
@@ -180,6 +190,11 @@ public:
 	// Deprecated (review F4): pass hooks in QuackOauthHostOptions::authorization_hooks, which are in force
 	// from the first statement. Kept for compatibility.
 	void RegisterAuthorizationHook(QuackOauthAuthorizationHook hook);
+	// Statelessly verifies a bearer token (raw JWT or "Bearer <jwt>") against the configured issuers,
+	// reusing cached JWKS (with single-flight refresh), AllowedAlgorithms(), max_token_lifetime_s,
+	// clock_skew_s, min_iat_s, and revocations (widened by clock_skew_s). Allocates no session slot
+	// and scrubs its copy of the token. Thread-safe.
+	QuackOauthVerifyOutcome VerifyBearerToken(const string &bearer_token);
 	// The gateway's own connection, marked as gw_host_context (I4).
 	Connection &HostConnection();
 #ifdef QUACK_OAUTH_TEST_HOOKS
@@ -201,8 +216,9 @@ private:
 	void Tick();
 	// Under tick_mu. Sessions to end go to `out`; their messages are sent after tick_mu (F8).
 	// Audit records go to `audit` and are written after tick_mu (F2); `stopped_reason` is set when this
-	// tick stopped serving.
-	void TickLocked(vector<Termination> &out, QuackOauthAuditBuffer &audit, string &stopped_reason);
+	// tick stopped serving; `disconnected_peers` receives reaped peer ids to notify after unlock.
+	void TickLocked(vector<Termination> &out, QuackOauthAuditBuffer &audit, string &stopped_reason,
+	                vector<string> &disconnected_peers);
 	bool CallbacksAreOurs(string &which);
 	bool RandomSourceIsOurs();
 	void RequireLoadedQuack();
@@ -210,9 +226,10 @@ private:
 	// Under tick_mu. quack_stop on our URI; true when quack had the server.
 	bool QuackStopLocked();
 	// Under tick_mu. Returns whether quack still had the server on our URI.
-	bool StopServingLocked(const string &reason, QuackOauthAuditBuffer &audit);
+	bool StopServingLocked(const string &reason, QuackOauthAuditBuffer &audit, vector<string> &disconnected_peers);
 	// No host lock held.
 	void NotifyServingStopped(const string &reason);
+	void NotifyPeerDisconnected(const string &connection_id);
 	// Hands a session to the cleanup worker, or sends its messages on this thread when the queue is
 	// full. A session already queued or in flight is skipped. Never called under tick_mu (F8).
 	void Dispose(Termination termination);
