@@ -241,6 +241,8 @@ shared_ptr<QuackOauthServerState> InstallQuackOauthServer(DatabaseInstance &db, 
 		OPENSSL_cleanse(key, sizeof(key));
 	}
 	quack_oauth::SetGwLoginCommand(config.login_command);
+	quack_oauth::SetGwCommandName(config.command_name);
+	quack_oauth::SetGwConfigName(config.config_name);
 	auto state = make_shared_ptr<QuackOauthServerState>(std::move(config), server_token);
 	for (auto &issuer : state->config.issuers) {
 		auto runtime = make_uniq<IssuerRuntime>();
