@@ -10,7 +10,7 @@ struct Entry {
 	const char *id;
 	const char *code;
 	const char *what;
-	const char *fix; // "%LOGIN%" is replaced by the configured login command
+	const char *fix; // "%LOGIN%", "%CLI%" and "%CONFIG%" are replaced by the configured values
 };
 
 const Entry &Lookup(GwError e) {
@@ -25,9 +25,9 @@ const Entry &Lookup(GwError e) {
 	     "The token was issued for another application. Sign in through `%LOGIN%`."},
 	    {"GW-A005", "forbidden", "the policy does not allow this tool for this principal",
 	     // Review F6 (erpl-gateway G4): until the gateway has a policies page. erpl-gateway's
-	     // src/core/error_codes.inc carries the same text byte for byte; change both together.
-	     "Ask a gateway admin to grant the tool: `policies.grants` in gateway.yaml, then "
-	     "`erpl-gateway policies reload`."},
+	     // src/core/error_codes.inc carries the same text byte for byte with defaults; change both together.
+	     "Ask a gateway admin to grant the tool: `policies.grants` in %CONFIG%, then "
+	     "`%CLI% policies reload`."},
 	    {"GW-A006", "forbidden", "this SQL is outside the allowed grammar",
 	     "Call a pack tool: `FROM gw.<pack>.<tool>(...)` with literal arguments and simple filters. To count, "
 	     "group or join, fetch the rows first (`CREATE TEMP TABLE t AS FROM gw.<pack>.<tool>(...)` calls the tool "
@@ -49,7 +49,7 @@ const Entry &Lookup(GwError e) {
 	     "The clocks of the gateway host and the identity provider differ by more than `clock_skew_s`. "
 	     "Sync the clocks (NTP)."},
 	    {"GW-A015", "unavailable", "the identity provider's signing keys could not be fetched",
-	     "Try again in a minute. If it persists, ask the gateway admin to run `erpl-gateway doctor`."},
+	     "Try again in a minute. If it persists, ask the gateway admin to run `%CLI% doctor`."},
 	    {"GW-A016", "unavailable", "the gateway restarted recently",
 	     "Try again in a few seconds with a fresh sign-in: run `%LOGIN%` and ATTACH again."},
 	    {"GW-A020", "unavailable", "the quack callback settings are not the gateway's",
@@ -57,6 +57,9 @@ const Entry &Lookup(GwError e) {
 	};
 	return entries[static_cast<int>(e)];
 }
+
+constexpr const char *kDefaultCommandName = "erpl-gateway";
+constexpr const char *kDefaultConfigName = "gateway.yaml";
 
 std::mutex &LoginMutex() {
 	static std::mutex mu;
@@ -66,6 +69,24 @@ std::mutex &LoginMutex() {
 std::string &LoginCommand() {
 	static std::string command = "erpl-gateway login <gateway>";
 	return command;
+}
+
+std::string &CommandName() {
+	static std::string command = kDefaultCommandName;
+	return command;
+}
+
+std::string &ConfigName() {
+	static std::string config = kDefaultConfigName;
+	return config;
+}
+
+void ReplaceAll(std::string &text, const std::string &marker, const std::string &value) {
+	size_t pos = 0;
+	while ((pos = text.find(marker, pos)) != std::string::npos) {
+		text.replace(pos, marker.size(), value);
+		pos += value.size();
+	}
 }
 
 } // namespace
@@ -83,17 +104,31 @@ void SetGwLoginCommand(const std::string &command) {
 	LoginCommand() = command;
 }
 
+void SetGwCommandName(const std::string &command) {
+	std::lock_guard<std::mutex> guard(LoginMutex());
+	CommandName() = command.empty() ? kDefaultCommandName : command;
+}
+
+void SetGwConfigName(const std::string &config) {
+	std::lock_guard<std::mutex> guard(LoginMutex());
+	ConfigName() = config.empty() ? kDefaultConfigName : config;
+}
+
 std::string GwErrorText(GwError e, const std::string &detail, const std::string &fix_override) {
 	const auto &entry = Lookup(e);
 	std::string fix = fix_override.empty() ? std::string(entry.fix) : fix_override;
+	std::string login;
+	std::string cli;
+	std::string config;
 	{
 		std::lock_guard<std::mutex> guard(LoginMutex());
-		const std::string marker = "%LOGIN%";
-		auto pos = fix.find(marker);
-		if (pos != std::string::npos) {
-			fix.replace(pos, marker.size(), LoginCommand());
-		}
+		login = LoginCommand();
+		cli = CommandName();
+		config = ConfigName();
 	}
+	ReplaceAll(fix, "%LOGIN%", login);
+	ReplaceAll(fix, "%CLI%", cli);
+	ReplaceAll(fix, "%CONFIG%", config);
 	return std::string(entry.id) + " " + entry.code + ": " + (detail.empty() ? entry.what : detail) + " - " + fix;
 }
 

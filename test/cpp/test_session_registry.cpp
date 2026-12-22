@@ -57,6 +57,48 @@ TEST_CASE("gw error texts follow the catalogue format", "[gw_errors]") {
 	}
 }
 
+TEST_CASE("gw error texts support configurable command and config names", "[gw_errors]") {
+	struct NameGuard {
+		~NameGuard() {
+			quack_oauth::SetGwCommandName("");
+			quack_oauth::SetGwConfigName("");
+			quack_oauth::SetGwLoginCommand("erpl-gateway login <gateway>");
+		}
+	} guard;
+
+	// Default rendering stays byte-for-byte compatible with erpl-gateway.
+	CHECK(quack_oauth::GwErrorText(GwError::A005) ==
+	      "GW-A005 forbidden: the policy does not allow this tool for this principal - Ask a gateway admin to grant "
+	      "the tool: `policies.grants` in gateway.yaml, then `erpl-gateway policies reload`.");
+	CHECK(quack_oauth::GwErrorText(GwError::A015) ==
+	      "GW-A015 unavailable: the identity provider's signing keys could not be fetched - Try again in a minute. "
+	      "If it persists, ask the gateway admin to run `erpl-gateway doctor`.");
+
+	// Customized command & config names expand in GW-A005 and GW-A015.
+	quack_oauth::SetGwCommandName("erpl-outpost");
+	quack_oauth::SetGwConfigName("outpost.yaml");
+	CHECK(quack_oauth::GwErrorText(GwError::A005) ==
+	      "GW-A005 forbidden: the policy does not allow this tool for this principal - Ask a gateway admin to grant "
+	      "the tool: `policies.grants` in outpost.yaml, then `erpl-outpost policies reload`.");
+	CHECK(quack_oauth::GwErrorText(GwError::A015) ==
+	      "GW-A015 unavailable: the identity provider's signing keys could not be fetched - Try again in a minute. "
+	      "If it persists, ask the gateway admin to run `erpl-outpost doctor`.");
+
+	// Every occurrence of %CLI%, %CONFIG%, and %LOGIN% is expanded in a loop.
+	quack_oauth::SetGwLoginCommand("erpl-outpost login");
+	CHECK(quack_oauth::GwErrorText(GwError::A015, "detail",
+	                               "%CLI% a %CLI% %CONFIG% b %CONFIG% %LOGIN% c %LOGIN%") ==
+	      "GW-A015 unavailable: detail - erpl-outpost a erpl-outpost outpost.yaml b outpost.yaml "
+	      "erpl-outpost login c erpl-outpost login");
+
+	// Empty values reset to defaults.
+	quack_oauth::SetGwCommandName("");
+	quack_oauth::SetGwConfigName("");
+	CHECK(quack_oauth::GwErrorText(GwError::A005).find("`policies.grants` in gateway.yaml, then "
+	                                                   "`erpl-gateway policies reload`.") != std::string::npos);
+	CHECK(quack_oauth::GwErrorText(GwError::A015).find("run `erpl-gateway doctor`.") != std::string::npos);
+}
+
 TEST_CASE("admission: verified entries only, first write wins (I3)", "[registry]") {
 	SessionRegistry reg(RegistryLimits {});
 	REQUIRE(reg.ReserveAndBind("id1", Verified("p", 100), 10, 1) == AdmitStatus::Ok);

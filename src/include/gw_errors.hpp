@@ -34,11 +34,14 @@ const char *GwErrorId(GwError e);
 // "unauthenticated" | "forbidden" | "unavailable"
 const char *GwErrorCode(GwError e);
 // The full client-visible text. `detail`, when given, replaces the default <what>, and `fix` the
-// default <fix> (where one denial needs a more specific fix; "%LOGIN%" is substituted there too). Neither
-// may carry a token, a connection id or raw validator output.
+// default <fix> (where one denial needs a more specific fix; "%LOGIN%", "%CLI%" and "%CONFIG%" are
+// substituted there too). Neither may carry a token, a connection id or raw validator output.
 std::string GwErrorText(GwError e, const std::string &detail = std::string(), const std::string &fix = std::string());
 
-// The login command the fix texts point at. The gateway sets it once at start.
+// The login command, CLI command name, and config file name the fix texts point at. The gateway sets
+// them once at start. Empty command/config names reset to their defaults ("erpl-gateway", "gateway.yaml").
 void SetGwLoginCommand(const std::string &command);
+void SetGwCommandName(const std::string &command);
+void SetGwConfigName(const std::string &config);
 
 } // namespace quack_oauth

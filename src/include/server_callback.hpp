@@ -181,8 +181,10 @@ struct QuackOauthServerConfig {
 	// session HMAC, kind, object, sql_sha256), after the final re-check. Off: only refusals are audited,
 	// as before. ATTACH's introspection statements keep their own `introspection_rewritten` record.
 	bool audit_allowed = false;
-	// The command the fix texts point at.
+	// The login command, CLI command name, and config file name the fix texts point at.
 	string login_command = "erpl-gateway login <gateway>";
+	string command_name = "erpl-gateway";
+	string config_name = "gateway.yaml";
 	QuackOauthPolicy policy;
 };
 
