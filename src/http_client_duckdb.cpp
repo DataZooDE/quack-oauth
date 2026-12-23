@@ -5,6 +5,7 @@
 
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #include "httplib.hpp"
+#include "sigpipe_guard.hpp"
 
 namespace duckdb {
 
@@ -103,13 +104,16 @@ std::optional<quack_oauth::IHttpClient::Response> DuckdbHttpClient::Get(std::str
 	if (!ParseUrl(url, u)) {
 		return std::nullopt;
 	}
+	HoldSigpipe hold; // before the client, so that it outlives it
 	if (u.scheme == "https") {
 		duckdb_httplib_openssl::SSLClient client(u.host, u.port);
 		client.enable_server_certificate_verification(true);
+		NoSigpipe(client);
 		return DoGet(client, u.path, connect_timeout, read_timeout, total_timeout);
 	}
 	if (u.scheme == "http") {
 		duckdb_httplib_openssl::Client client(u.host, u.port);
+		NoSigpipe(client);
 		return DoGet(client, u.path, connect_timeout, read_timeout, total_timeout);
 	}
 	return std::nullopt;
@@ -121,13 +125,16 @@ DuckdbHttpClient::Post(const quack_oauth::IHttpClient::PostRequest &req) {
 	if (!ParseUrl(req.url, u)) {
 		return std::nullopt;
 	}
+	HoldSigpipe hold; // before the client, so that it outlives it
 	if (u.scheme == "https") {
 		duckdb_httplib_openssl::SSLClient client(u.host, u.port);
 		client.enable_server_certificate_verification(true);
+		NoSigpipe(client);
 		return DoPost(client, u.path, req, connect_timeout, read_timeout);
 	}
 	if (u.scheme == "http") {
 		duckdb_httplib_openssl::Client client(u.host, u.port);
+		NoSigpipe(client);
 		return DoPost(client, u.path, req, connect_timeout, read_timeout);
 	}
 	return std::nullopt;

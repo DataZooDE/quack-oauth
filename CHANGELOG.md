@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- An identity provider that dropped a TLS connection ended the whole process without a
+  message (SIGPIPE on Linux and macOS): login, refresh, device login and token checks now
+  report an ordinary failure.
+
 ### Breaking
 
 - **Roles are kept apart from scopes.** The principal used to merge the token's scopes

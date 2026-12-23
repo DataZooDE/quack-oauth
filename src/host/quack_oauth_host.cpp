@@ -27,6 +27,7 @@
 #include "quack_session_state.hpp"
 
 #include "httplib.hpp"
+#include "sigpipe_guard.hpp"
 
 // DuckDB's bundled httplib, OpenSSL flavour (CPPHTTPLIB_OPENSSL_SUPPORT).
 namespace host_http = duckdb_httplib_openssl;
@@ -361,10 +362,12 @@ QuackOauthHost::SelfAnswer QuackOauthHost::SendToSelf(const string &body) {
 		return client.Post("/quack", body.data(), body.size(), "application/vnd.duckdb");
 	};
 	host_http::Result result;
+	HoldSigpipe hold; // before the clients, so that it outlives them
 	if (options.tls) {
 		// The host's own listener. With the operator's certificate, verify it; quack's self-signed pair
 		// has nothing to verify against (the target is our own listen address).
 		host_http::Client client("https://" + self_host + ":" + std::to_string(self_port));
+		NoSigpipe(client);
 		if (options.ssl_cert_file.empty()) {
 			client.enable_server_certificate_verification(false);
 		} else {
@@ -378,6 +381,7 @@ QuackOauthHost::SelfAnswer QuackOauthHost::SendToSelf(const string &body) {
 			plain_host = plain_host.substr(1, plain_host.size() - 2);
 		}
 		host_http::Client client(plain_host, self_port);
+		NoSigpipe(client);
 		result = post(client);
 	}
 	if (!result) {
