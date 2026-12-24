@@ -6,7 +6,11 @@
 #include "check_token_function.hpp"
 #include "quack_oauth_state.hpp"
 
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+
 #include <iostream>
+#include <map>
 #include <stdexcept>
 
 using namespace duckdb;
@@ -389,7 +393,127 @@ static void Run(const string &test, const string &endpoint, const string &owner_
 	}
 }
 
+// The statement harness of test_check_hardening.py: one database, any number of connections. Each input line is
+// "<connection>\t<SQL or !command>", each answer one line: "ok" and the rows, or "error" and the text.
+struct FakeListenerState : public GlobalTableFunctionState {
+	bool done = false;
+};
+static string fake_listener; // what the stand-in for quack's quack_server_list() answers; empty: it fails
+
+static unique_ptr<FunctionData> FakeListenerBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &types,
+                                                 duckdb_compat::BindNames &names) {
+	types = {LogicalType::VARCHAR};
+	names = {"listen_uri"};
+	return make_uniq<TableFunctionData>();
+}
+
+static unique_ptr<GlobalTableFunctionState> FakeListenerInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<FakeListenerState>();
+}
+
+static void FakeListenerScan(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+	if (fake_listener.empty()) {
+		throw IOException("the listener list is not available");
+	}
+	auto &state = input.global_state->Cast<FakeListenerState>();
+	if (!state.done) {
+		output.data[0].SetValue(0, Value(fake_listener));
+		duckdb_compat::SetChildCardinality(output, 1);
+		state.done = true;
+	}
+}
+
+static string OneLine(string text) {
+	for (auto &c : text) {
+		if (c == '\n' || c == '\r') {
+			c = ' ';
+		}
+	}
+	return text;
+}
+
+static string RunLine(DuckDB &db, Connection &conn, const string &text) {
+	auto after = [&](const string &command) {
+		return text.substr(command.size());
+	};
+	if (text == "!load") {
+		db.LoadStaticExtension<QuackOauthExtension>();
+		return "ok";
+	}
+	if (text.rfind("!listener ", 0) == 0) { // "!listener fails" or "!listener <uri>"
+		const bool registered = !Query(conn, "SELECT 1 FROM duckdb_functions() WHERE function_name = 'quack_server_list'").empty();
+		fake_listener = after("!listener ") == "fails" ? "" : after("!listener ");
+		if (!registered) {
+			ExtensionLoader loader(*db.instance, "fake_quack");
+			loader.RegisterFunction(
+			    TableFunction("quack_server_list", {}, FakeListenerScan, FakeListenerBind, FakeListenerInit));
+		}
+		return "ok";
+	}
+	if (text.rfind("!authenticate ", 0) == 0) { // "!authenticate <session> <token>"
+		const auto rest = after("!authenticate ");
+		const auto space = rest.find(' ');
+		const bool ok = AuthenticateQuackOauthSession(*conn.context, rest.substr(0, space), rest.substr(space + 1));
+		return ok ? "ok\ttrue" : "ok\tfalse";
+	}
+	unique_ptr<QueryResult> result;
+	if (text.rfind("!prepared ", 0) == 0) {
+		auto prepared = conn.Prepare(after("!prepared "));
+		if (prepared->HasError()) {
+			return "error\t" + OneLine(prepared->GetError());
+		}
+		result = prepared->Execute();
+	} else {
+		result = conn.Query(text);
+	}
+	if (result->HasError()) {
+		return "error\t" + OneLine(result->GetError());
+	}
+	auto rows = duckdb_compat::FetchRows(*result);
+	if (result->HasError()) {
+		return "error\t" + OneLine(result->GetError());
+	}
+	string out = "ok";
+	for (auto &row : rows) {
+		string line;
+		for (auto &value : row) {
+			line += (line.empty() ? "" : "|") + value.ToString();
+		}
+		out += "\t" + OneLine(line);
+	}
+	return out;
+}
+
+static int RunLines() {
+	DuckDB db(nullptr);
+	{ // no extension from outside, the real quack in particular
+		Connection conn(db);
+		Query(conn, "SET GLOBAL autoinstall_known_extensions = false");
+		Query(conn, "SET GLOBAL autoload_known_extensions = false");
+	}
+	std::map<string, unique_ptr<Connection>> connections;
+	string line;
+	while (std::getline(std::cin, line)) {
+		const auto tab = line.find('\t');
+		auto &conn = connections[line.substr(0, tab)];
+		if (!conn) {
+			conn = make_uniq<Connection>(db);
+		}
+		string answer;
+		try {
+			answer = RunLine(db, *conn, line.substr(tab + 1));
+		} catch (const std::exception &error) {
+			answer = "error\t" + OneLine(error.what());
+		}
+		std::cout << answer << std::endl;
+	}
+	return 0;
+}
+
 int main(int argc, char **argv) {
+	if (argc == 2 && string(argv[1]) == "statements") {
+		return RunLines();
+	}
 	try {
 		Require(argc == 7, "usage: security_tests CASE ENDPOINT OWNER_TOKEN OTHER_TOKEN OWNER_SUB OTHER_SUB");
 		Run(argv[1], argv[2], argv[3], argv[4], argv[5], argv[6]);

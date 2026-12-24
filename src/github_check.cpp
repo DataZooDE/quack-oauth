@@ -103,14 +103,14 @@ VerifyResult ValidateTokenViaGithubCheck(std::string_view token, const VerifyOpt
 	if (token.empty())
 		return VerifyResult::Malformed;
 
-	// Short-circuit on cache hit. Cache key is SHA-256 of the token so we
-	// never compare raw tokens (R-N-2). The TTL was capped at the
+	// Short-circuit on cache hit. The cache key is a SHA-256 over the token
+	// and this configuration, so we never compare raw tokens (R-N-2). The TTL was capped at the
 	// principal's exp on Store -- but GitHub's check-token response uses
 	// ISO-8601 `expires_at` which we don't parse into unix seconds, so
 	// Principal.exp stays 0 and the cache falls back to the default TTL
 	// (`quack_oauth_introspect_cache_s`, 30s by default). That's a fine
 	// upper bound: a revoked token surfaces as a cache miss within 30s.
-	const auto key = DecisionCache::KeyOf(std::string(token));
+	const auto key = DecisionCache::KeyOf({"github_check", ctx.check_url, ctx.client_id, "", "", token});
 	if (const auto cached = ctx.decision_cache.Lookup(key, opts.now_s)) {
 		if (out_principal != nullptr) {
 			*out_principal = *cached;

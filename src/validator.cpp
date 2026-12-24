@@ -540,7 +540,7 @@ VerifyResult ValidateTokenViaTokeninfo(std::string_view token, const VerifyOptio
 		return VerifyResult::Malformed;
 	}
 
-	const auto key = DecisionCache::KeyOf(std::string(token));
+	const auto key = DecisionCache::KeyOf({"tokeninfo", ctx.endpoint, "", "", ctx.expected_audience, token});
 	if (const auto cached = ctx.decision_cache.Lookup(key, opts.now_s)) {
 		if (out_principal != nullptr) {
 			*out_principal = *cached;
@@ -602,8 +602,9 @@ VerifyResult ValidateTokenViaIntrospection(std::string_view token, const VerifyO
 	}
 
 	// Decision cache short-circuits the IdP round-trip (R-S-5, R-N-6 hot
-	// path target). Keyed on sha256(token); TTL was capped at exp on Store.
-	const auto key = DecisionCache::KeyOf(std::string(token));
+	// path target). Keyed on the token and this configuration; TTL was capped at exp on Store.
+	const auto key = DecisionCache::KeyOf(
+	    {"introspect", ctx.endpoint, ctx.client_id, ctx.expected_issuer, ctx.expected_audience, token});
 	if (const auto cached = ctx.decision_cache.Lookup(key, opts.now_s)) {
 		if (out_principal != nullptr) {
 			*out_principal = *cached;

@@ -57,6 +57,10 @@
 
 ### Fixed
 
+- The decision cache is keyed by the validation mode, the endpoint, the client id, the expected
+  issuer and audience and the token. After a change of the configuration, or with several server
+  secrets in one database, a token is asked about again instead of being answered from a decision
+  made under another configuration.
 - A token issued in the future (`iat`, or `nbf`, beyond `clock_skew_s`) is reported as not
   valid yet instead of expired: `VerifyResult::NotYetValid` / GW-A014 "the token is not
   valid yet (issued in the future)", whose fix text says the clocks of the gateway host

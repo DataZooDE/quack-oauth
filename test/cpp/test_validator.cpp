@@ -598,7 +598,8 @@ TEST_CASE("Validator: malformed token rejected before any cache access", "[valid
 
 TEST_CASE("Validator: tokeninfo cache hit returns cached Principal", "[validator][tokeninfo][cache-hit]") {
 	DecisionCache cache(64, 30);
-	const auto key = DecisionCache::KeyOf("opaque-token");
+	const auto key =
+	    DecisionCache::KeyOf({"tokeninfo", "https://oauth2.googleapis.com/tokeninfo", "", "", "", "opaque-token"});
 	Principal cached;
 	cached.subject = "cached-sub";
 	cached.issuer = "https://accounts.google.com";
@@ -620,7 +621,8 @@ TEST_CASE("Validator: tokeninfo cache hit returns cached Principal", "[validator
 
 TEST_CASE("Validator: introspection cache hit returns cached Principal", "[validator][introspect][cache-hit]") {
 	DecisionCache cache(64, 30);
-	const auto key = DecisionCache::KeyOf("opaque-token");
+	const auto key = DecisionCache::KeyOf(
+	    {"introspect", "https://idp.test/introspect", "client", "https://idp.test", "", "opaque-token"});
 	Principal cached;
 	cached.subject = "cached-sub";
 	cached.issuer = "https://idp.test";

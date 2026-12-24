@@ -161,7 +161,7 @@ struct TokeninfoContext {
 };
 
 // Validate an opaque Google-style access token via the tokeninfo endpoint:
-//   1. Hash the token; look up the decision cache. Hit → Ok.
+//   1. Hash the token with this configuration; look up the decision cache. Hit → Ok.
 //   2. Miss → POST `access_token=<urlencoded>` to `ctx.endpoint`.
 //   3. HTTP 200 with parseable body → active=true; cross-check aud / azp
 //      against `ctx.expected_audience` (if set); check exp against
@@ -172,7 +172,7 @@ VerifyResult ValidateTokenViaTokeninfo(std::string_view token, const VerifyOptio
                                        Principal *out_principal = nullptr);
 
 // Validate a JWT end-to-end via RFC 7662 introspection:
-//   1. Hash the token (sha256-hex); look up the decision cache. Hit (and
+//   1. Hash the token with this configuration (sha256-hex); look up the decision cache. Hit (and
 //      not expired) → `Ok`.
 //   2. Miss → POST to `ctx.endpoint` with HTTP Basic
 //      (`ctx.client_id:ctx.client_secret`) and body

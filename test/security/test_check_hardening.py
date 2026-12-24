@@ -1,0 +1,220 @@
+"""Which configuration a token check obeys, seen from SQL with several connections of one database.
+
+Run: python3 -m unittest discover -s test/security -v
+Uses the driver of test_session_isolation.py (`statements` mode), identity providers on localhost and the openssl
+command line tool. No quack server is involved.
+"""
+
+import base64
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from urllib.parse import parse_qs, urlparse
+
+os.environ["DATAZOO_DISABLE_TELEMETRY"] = "1"
+
+DRIVER = Path(os.environ.get(
+    "QUACK_OAUTH_SECURITY_DRIVER",
+    str(Path(__file__).resolve().parents[2] / "build/release/test/quack_oauth_security_tests"),
+)).resolve()
+
+
+class Statements:
+    """One database. `sql` returns the rows as lists of strings, `error` the text of the expected error."""
+
+    def __init__(self, load=True):
+        self.process = subprocess.Popen([str(DRIVER), "statements"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        text=True)
+        if load:
+            self.sql("admin", "!load")
+
+    def close(self):
+        self.process.stdin.close()
+        self.process.stdout.close()
+        code = self.process.wait(timeout=30)
+        if code != 0:
+            raise AssertionError(f"driver ended with {code}")
+
+    def _run(self, connection, text):
+        self.process.stdin.write(f"{connection}\t{text}\n")
+        self.process.stdin.flush()
+        kind, *rows = self.process.stdout.readline().rstrip("\n").split("\t")
+        return kind, rows
+
+    def sql(self, connection, text):
+        kind, rows = self._run(connection, text)
+        if kind != "ok":
+            raise AssertionError(f"{text}: {rows}")
+        return [row.split("|") for row in rows]
+
+    def value(self, connection, text):
+        return self.sql(connection, text)[0][0]
+
+    def error(self, connection, text):
+        kind, rows = self._run(connection, text)
+        if kind != "error":
+            raise AssertionError(f"no error from {text}: {rows}")
+        return rows[0]
+
+
+class Provider:
+    """answers: path -> function(token) giving (status, JSON), or a JSON document."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.asked = []
+        self.delay = 0
+        provider = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self, token):
+                path = urlparse(self.path).path
+                provider.asked.append(path)
+                time.sleep(provider.delay)
+                answer = provider.answers[path]
+                status, document = answer(token) if callable(answer) else (200, answer)
+                body = json.dumps(document).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self.answer(parse_qs(urlparse(self.path).query).get("access_token", [""])[0])
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+                if self.headers.get("Content-Type", "").startswith("application/json"):
+                    self.answer(json.loads(body)["access_token"])
+                else:
+                    form = parse_qs(body)
+                    self.answer((form.get("token") or form.get("access_token") or [""])[0])
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+    def __init__(self, directory, kid):
+        self.kid = kid
+        self.path = Path(directory) / f"{kid}.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out",
+                        str(self.path)], check=True, capture_output=True)
+        modulus = subprocess.run(["openssl", "rsa", "-in", str(self.path), "-noout", "-modulus"], check=True,
+                                 capture_output=True, text=True).stdout.strip().split("=")[1]
+        self.jwk = {"kid": kid, "kty": "RSA", "alg": "RS256", "use": "sig", "n": b64(bytes.fromhex(modulus)),
+                    "e": "AQAB"}
+
+    def token(self, **claims):
+        head = {"alg": "RS256", "typ": "JWT", "kid": self.kid}
+        signed = ".".join(b64(json.dumps(part).encode()) for part in (head, claims))
+        signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(self.path)], input=signed.encode(),
+                                   check=True, capture_output=True).stdout
+        return f"{signed}.{b64(signature)}"
+
+
+class HardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.assertTrue(DRIVER.is_file(), f"Build native security driver first: {DRIVER}")
+
+    def database(self, **options):
+        db = Statements(**options)
+        self.addCleanup(db.close)
+        return db
+
+    def provider(self, answers):
+        provider = Provider(answers)
+        self.addCleanup(provider.close)
+        return provider
+
+    def secret(self, db, name, **fields):
+        listed = "".join(f", {field} '{value}'" for field, value in fields.items())
+        db.sql("admin", f"CREATE SECRET {name} (TYPE quack_oauth_server{listed})")
+
+    def use(self, db, secret, mode, connection="admin"):
+        db.sql(connection, f"SET quack_oauth_server_secret_name = '{secret}'")
+        db.sql(connection, f"SET quack_oauth_validation_mode = '{mode}'")
+
+    # --- A decision belongs to the configuration that made it ---------------------------------------------------
+
+    def decide(self, db, connection="client", token="opaque-1"):
+        row = db.sql(connection, "SELECT r.allowed, r.subject FROM (SELECT quack_oauth_authorize_sql("
+                                 f"'{token}', '') AS r)")[0]
+        return row[0], row[1]
+
+    def test_a_decision_counts_only_for_its_endpoint(self):
+        idp = self.provider({"/one": {"active": True, "sub": "first"}, "/two": {"active": False}})
+        db = self.database()
+        self.secret(db, "one", introspection_endpoint=idp.url + "/one")
+        self.secret(db, "two", introspection_endpoint=idp.url + "/two")
+        self.use(db, "one", "introspect")
+        self.assertEqual(self.decide(db, "client"), ("true", "first"))
+        self.use(db, "two", "introspect")
+        self.assertEqual(self.decide(db, "other"), ("false", ""))
+        self.assertEqual(db.value("other", "!authenticate session-2 opaque-1"), "false")
+
+    def test_a_decision_counts_only_for_its_mode(self):
+        idp = self.provider({"/check": lambda token: (200, {"active": False, "user": {"id": 7}, "azp": "info"})})
+        db = self.database()
+        self.secret(db, "s", introspection_endpoint=idp.url + "/check", introspect_client_id="app",
+                    introspect_client_secret="x")
+        self.use(db, "s", "github_check")
+        self.assertEqual(self.decide(db), ("true", "gh:7"))
+        self.use(db, "s", "tokeninfo")
+        self.assertEqual(self.decide(db), ("true", "info"))
+        self.use(db, "s", "introspect")
+        self.assertEqual(self.decide(db), ("false", ""))
+
+    def test_a_decision_counts_only_for_its_issuer_audience_and_client(self):
+        idp = self.provider({"/check": {"active": True, "sub": "u", "iss": "https://a.test", "aud": "a"}})
+        db = self.database()
+        base = {"introspection_endpoint": idp.url + "/check"}
+        self.secret(db, "fits", issuer="https://a.test", audience="a", introspect_client_id="c1", **base)
+        self.secret(db, "issuer", issuer="https://b.test", audience="a", introspect_client_id="c1", **base)
+        self.secret(db, "audience", issuer="https://a.test", audience="b", introspect_client_id="c1", **base)
+        self.secret(db, "client", issuer="https://a.test", audience="a", introspect_client_id="c2", **base)
+        self.use(db, "fits", "introspect")
+        self.assertEqual(self.decide(db), ("true", "u"))
+        self.use(db, "issuer", "introspect")
+        self.assertEqual(self.decide(db), ("false", ""))
+        self.use(db, "audience", "introspect")
+        self.assertEqual(self.decide(db), ("false", ""))
+        asked = len(idp.asked)
+        self.use(db, "client", "introspect")
+        self.assertEqual(self.decide(db), ("true", "u"))
+        self.assertEqual(len(idp.asked), asked + 1, "another client asks for itself")
+        self.assertEqual(self.decide(db, "other"), ("true", "u"))
+        self.assertEqual(len(idp.asked), asked + 1, "the same configuration is answered from the cache")
+
+    # --- Settings that decide who gets in are settings of the database ------------------------------------------
+
+    def policy_check(self, db):
+        """An authenticated session whose policy has no rule for the statement."""
+        idp = self.provider({"/check": {"active": True, "sub": "u"}})
+        db.sql("admin", "CREATE TABLE rules (priority INTEGER, subject VARCHAR, any_scope VARCHAR[], "
+                        "actions VARCHAR[], allow BOOLEAN)")
+        self.secret(db, "s", introspection_endpoint=idp.url + "/check", policy_table="main.rules")
+        self.use(db, "s", "introspect")
+        self.assertEqual(db.value("client", "!authenticate session-1 opaque-1"), "true")
+        return "SELECT quack_oauth_check_authorization('session-1', 'DROP TABLE rules')"
+
+
+if __name__ == "__main__":
+    unittest.main()
