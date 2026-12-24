@@ -122,9 +122,7 @@ set(PURE_SOURCES
     src/policy.cpp
     src/principal_expiry.cpp
     src/providers.cpp
-    src/retry_http_client.cpp
     src/secure_scrub.cpp
-    src/token_endpoint.cpp
     src/tokeninfo.cpp
     src/tracing_redact.cpp
     src/validator.cpp
