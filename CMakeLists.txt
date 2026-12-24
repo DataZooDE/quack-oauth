@@ -158,6 +158,7 @@ set(DUCKDB_NATIVE_ONLY_SOURCES
     src/check_token_function.cpp
     src/device_login_function.cpp
     src/http_client_duckdb.cpp
+    src/http_send.cpp
     src/login_function.cpp
     src/logout_function.cpp
     src/refresh_function.cpp

@@ -2,6 +2,7 @@
 // only the IdP is synthetic. No SQL-callable trusted-session hook is registered.
 #include "duckdb.hpp"
 #include "duckdb_compat.hpp"
+#include "http_send.hpp"
 #include "quack_oauth_extension.hpp"
 #include "check_token_function.hpp"
 #include "quack_oauth_state.hpp"
@@ -11,6 +12,7 @@
 
 #include <iostream>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 
@@ -457,6 +459,16 @@ static string RunLine(DuckDB &db, Connection &conn, const string &text) {
 		const auto space = rest.find(' ');
 		const bool ok = AuthenticateQuackOauthSession(*conn.context, rest.substr(0, space), rest.substr(space + 1));
 		return ok ? "ok\ttrue" : "ok\tfalse";
+	}
+	if (text.rfind("!host ", 0) == 0) { // "!host setting|allowed <milliseconds> <url>": a GET without a query
+		std::istringstream words(after("!host "));
+		string access, url;
+		int64_t limit = 0;
+		words >> access >> limit >> url;
+		const HostCaller caller(*db.instance, std::chrono::steady_clock::now() + std::chrono::milliseconds(limit),
+		                        access == "allowed" ? HostAccess::ALLOWED_BY_HOST : HostAccess::BY_SETTING);
+		const auto response = CallerHttpClient(caller).Get(url);
+		return "ok\t" + (response ? to_string(response->status_code) : OneLine(response.Reason()));
 	}
 	unique_ptr<QueryResult> result;
 	if (text.rfind("!prepared ", 0) == 0) {

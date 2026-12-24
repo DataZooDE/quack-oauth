@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -25,13 +24,12 @@
 #include "audit.hpp"
 #include "audit_sink.hpp"
 #include "github_check.hpp"
-#include "http_client_duckdb.hpp"
+#include "http_send.hpp"
 #include "jwt_parse.hpp"
 #include "jwt_verify.hpp"
 #include "plaintext_guard.hpp"
 #include "providers.hpp"
 #include "quack_oauth_state.hpp"
-#include "retry_http_client.hpp"
 #include "secret_accessor.hpp"
 #include "secrets.hpp"
 #include "secure_scrub.hpp"
@@ -297,6 +295,7 @@ struct ThrottledLogEvent {
 	}
 };
 
+// Releases the lock of the database around a request, its repeats and its pauses.
 class UnlockingHttpClient : public quack_oauth::IHttpClient {
 public:
 	UnlockingHttpClient(quack_oauth::IHttpClient &inner, std::unique_lock<std::mutex> &guard)
@@ -327,9 +326,26 @@ public:
 		}
 	}
 
+	Ready ReadyFor(std::string_view url) override {
+		return inner_.ReadyFor(url);
+	}
+
 private:
 	quack_oauth::IHttpClient &inner_;
 	std::unique_lock<std::mutex> &guard_;
+};
+
+// R-N-3: also if the check ends with an exception.
+class ScrubbedToken {
+public:
+	explicit ScrubbedToken(std::string_view raw_token) : text(quack_oauth::StripBearerPrefix(raw_token)) {
+	}
+	~ScrubbedToken() {
+		quack_oauth::SecureScrub(text);
+	}
+	ScrubbedToken(const ScrubbedToken &) = delete;
+	ScrubbedToken &operator=(const ScrubbedToken &) = delete;
+	std::string text;
 };
 
 static std::string EmitAuditsAndScrub(ClientContext &context, string &token_str, const RowValidation &row,
@@ -388,7 +404,7 @@ static void LogThrottledEvents(ClientContext &context, QuackOauthState &shared_s
 	throttled_events.erase(std::unique(throttled_events.begin(), throttled_events.end()), throttled_events.end());
 	for (const auto &item : throttled_events) {
 		const string safe_kid = SanitizeLogField(item.kid, 256);
-		const string safe_uri = SanitizeLogField(item.jwks_uri, 512);
+		const string safe_uri = SanitizeLogField(quack_oauth::AddressForText(item.jwks_uri), 512);
 		const string dedup_key = safe_kid + ":" + item.reason + ":" + safe_uri;
 
 		auto it = shared_state.last_throttle_logged_s.find(dedup_key);
@@ -446,17 +462,11 @@ static void WithValidationContext(ClientContext &context, Fn &&run) {
 	opts.now_s = opts.clock();
 
 	auto &shared_state = GetQuackOauthState(context);
-	// R-N-7: wrap with one retry on transient failure (5xx / transport).
-	DuckdbHttpClient base_http;
+	QueryCaller caller(context);
+	CallerHttpClient sending_http(caller); // R-N-7: one repeat after a transient failure
 
 	std::unique_lock<std::mutex> guard(shared_state.mu);
-	UnlockingHttpClient unlocking_http(base_http, guard);
-	quack_oauth::RetryingHttpClient http(unlocking_http, /*max_retries=*/1, std::chrono::milliseconds(1000),
-	                                     [&](std::chrono::milliseconds delay) {
-		                                     guard.unlock();
-		                                     std::this_thread::sleep_for(delay);
-		                                     guard.lock();
-	                                     });
+	UnlockingHttpClient http(sending_http, guard);
 	std::vector<ThrottledLogEvent> throttled_events;
 
 	if (cfg.mode == "introspect") {
@@ -559,7 +569,8 @@ static void RunValidationLoop(Vector &tokens, idx_t count, Vector &result, Clien
 			}
 
 			const auto raw_token = tok_data[tok_idx].GetString();
-			auto token_str = std::string(quack_oauth::StripBearerPrefix(raw_token));
+			ScrubbedToken token(raw_token);
+			auto &token_str = token.text;
 			const auto row = validate_row(token_str);
 			const bool ok = row.outcome == quack_oauth::VerifyResult::Ok;
 			out_data[i] = ok;
@@ -576,9 +587,10 @@ static void RunValidationLoop(Vector &tokens, idx_t count, Vector &result, Clien
 			EmitAuditsAndScrub(context, token_str, row, now_s, guard, jwks_uri, throttled_events);
 		}
 	} else {
-		UnaryExecutor::Execute<string_t, bool>(tokens, result, count, [&](string_t token) {
-			const auto raw_token = token.GetString();
-			auto token_str = std::string(quack_oauth::StripBearerPrefix(raw_token));
+		UnaryExecutor::Execute<string_t, bool>(tokens, result, count, [&](string_t raw) {
+			const auto raw_token = raw.GetString();
+			ScrubbedToken token(raw_token);
+			auto &token_str = token.text;
 			const auto row = validate_row(token_str);
 			const bool ok = row.outcome == quack_oauth::VerifyResult::Ok;
 			EmitAuditsAndScrub(context, token_str, row, now_s, guard, jwks_uri, throttled_events);
@@ -706,7 +718,8 @@ bool ValidateSingleQuackOauthToken(ClientContext &context, const string &token,
 		                      if (out_now_s != nullptr) {
 			                      *out_now_s = now_s;
 		                      }
-		                      auto token_str = std::string(quack_oauth::StripBearerPrefix(token));
+		                      ScrubbedToken scrubbed(token);
+		                      auto &token_str = scrubbed.text;
 		                      const auto row = validate_row(token_str);
 		                      ok = row.outcome == quack_oauth::VerifyResult::Ok;
 		                      if (ok && row.have_principal) {

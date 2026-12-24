@@ -14,17 +14,16 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
 #include "audit.hpp"
-#include "http_client_duckdb.hpp"
 #include "idp_probe.hpp"
 #include "providers.hpp"
 #include "quack_oauth_state.hpp"
-#include "retry_http_client.hpp"
 #include "secret_accessor.hpp"
 #include "validator.hpp"
 #include "settings.hpp"
 #include "quack_oauth_banner.hpp"
 
 #ifndef __EMSCRIPTEN__
+#include "http_send.hpp"
 #include "telemetry.hpp"
 #endif
 #include "duckdb_compat.hpp"
@@ -37,11 +36,9 @@ struct DiagnoseRow {
 	string detail;
 };
 
-struct DiagnoseBindData : public TableFunctionData {
-	vector<DiagnoseRow> rows;
-};
-
 struct DiagnoseGlobalState : public GlobalTableFunctionState {
+	vector<DiagnoseRow> rows; // of the first scan: EXPLAIN and PREPARE must send no request
+	bool ready = false;
 	idx_t cursor = 0;
 };
 
@@ -79,7 +76,11 @@ static unique_ptr<FunctionData> DiagnoseBind(ClientContext &context, TableFuncti
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
 	names = {"component", "status", "detail"};
 
-	auto data = make_uniq<DiagnoseBindData>();
+	return make_uniq<TableFunctionData>();
+}
+
+static vector<DiagnoseRow> DiagnoseRows(ClientContext &context) {
+	vector<DiagnoseRow> rows;
 	auto &state = GetQuackOauthState(context);
 	std::unique_lock<std::mutex> guard(state.mu);
 
@@ -93,7 +94,7 @@ static unique_ptr<FunctionData> DiagnoseBind(ClientContext &context, TableFuncti
 		Append(detail, "validation_mode", ReadSetting(context, "quack_oauth_validation_mode"));
 		Append(detail, "provider", ReadSetting(context, "quack_oauth_provider"));
 		const string status = secret_name.empty() ? "unconfigured" : "configured";
-		data->rows.push_back({"extension", status, detail.str()});
+		rows.push_back({"extension", status, detail.str()});
 	}
 
 	// 2. JWKS cache
@@ -118,7 +119,7 @@ static unique_ptr<FunctionData> DiagnoseBind(ClientContext &context, TableFuncti
 		} else if (unknown_kids > 0) {
 			status = "misses_only";
 		}
-		data->rows.push_back({"jwks_cache", status, detail.str()});
+		rows.push_back({"jwks_cache", status, detail.str()});
 	}
 
 	// 3. Decision cache
@@ -126,7 +127,7 @@ static unique_ptr<FunctionData> DiagnoseBind(ClientContext &context, TableFuncti
 		const auto entries = state.decision_cache.Size();
 		std::ostringstream detail;
 		Append(detail, "entries", std::to_string(entries));
-		data->rows.push_back({"decision_cache", entries == 0 ? "empty" : "warm", detail.str()});
+		rows.push_back({"decision_cache", entries == 0 ? "empty" : "warm", detail.str()});
 	}
 
 	// 4. Session principals
@@ -136,7 +137,7 @@ static unique_ptr<FunctionData> DiagnoseBind(ClientContext &context, TableFuncti
 		const auto entries = session.session_principals.size();
 		std::ostringstream detail;
 		Append(detail, "sessions", std::to_string(entries));
-		data->rows.push_back({"session_principals", entries == 0 ? "empty" : "active", detail.str()});
+		rows.push_back({"session_principals", entries == 0 ? "empty" : "active", detail.str()});
 	}
 
 	// Snapshot audit ring before releasing state.mu (F-H)
@@ -174,15 +175,15 @@ static unique_ptr<FunctionData> DiagnoseBind(ClientContext &context, TableFuncti
 				status = issuer && audience ? "ok" : "warning";
 			}
 		}
-		data->rows.push_back({"token_checks", status, detail.str()});
+		rows.push_back({"token_checks", status, detail.str()});
 	}
 
 	// R-N-13 IdP reachability: live GET on jwks_uri (or introspection_endpoint
 	// when there's no JWKS, e.g. GitHub). No-op when there's no configured
 	// SECRET -- emits an `unconfigured` row.
 	//
-	// On WASM the network-touching `DuckdbHttpClient` is excluded from the
-	// build (it's in DUCKDB_NATIVE_ONLY_SOURCES), so the probe itself can't
+	// On WASM the network-touching `CallerHttpClient` is excluded from the
+	// build (http_send.cpp is in DUCKDB_NATIVE_ONLY_SOURCES), so the probe itself can't
 	// run. We still emit a row so `diagnose()`'s output shape is stable
 	// across builds; the status just reports the path is unavailable.
 	{
@@ -199,10 +200,10 @@ static unique_ptr<FunctionData> DiagnoseBind(ClientContext &context, TableFuncti
 		    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
 		        .count();
 		quack_oauth::IdpProbeResult probe;
+		const QueryCaller caller(context);
+		const bool blocked = !probe_uri.empty() && !caller.MayAccess();
 		bool run_probe = false;
-		if (probe_uri.empty()) {
-			probe.status = quack_oauth::IdpProbeResult::Status::Unconfigured;
-		} else {
+		if (!probe_uri.empty() && !blocked) {
 			std::lock_guard<std::mutex> pguard(g_probe_cache.mu);
 			if (g_probe_cache.uri == probe_uri && g_probe_cache.probed_at_s > 0 && now_s >= g_probe_cache.probed_at_s &&
 			    (now_s - g_probe_cache.probed_at_s) < 2) {
@@ -212,8 +213,9 @@ static unique_ptr<FunctionData> DiagnoseBind(ClientContext &context, TableFuncti
 			}
 		}
 		if (run_probe) {
-			DuckdbHttpClient base_http;
-			quack_oauth::RetryingHttpClient http(base_http, /*max_retries=*/0);
+			SendOptions once;
+			once.max_retries = 0;
+			CallerHttpClient http(caller, once);
 			probe = quack_oauth::ProbeIdpReachability(http, probe_uri);
 			std::lock_guard<std::mutex> pguard(g_probe_cache.mu);
 			g_probe_cache.uri = probe_uri;
@@ -221,22 +223,23 @@ static unique_ptr<FunctionData> DiagnoseBind(ClientContext &context, TableFuncti
 			g_probe_cache.result = probe;
 		}
 
-		if (probe.probed_uri.empty()) {
-			Append(detail, "uri", "(none)");
-		} else {
-			Append(detail, "uri", probe.probed_uri);
-		}
-		if (probe.status != quack_oauth::IdpProbeResult::Status::Unconfigured) {
+		Append(detail, "uri", probe_uri.empty() ? "(none)" : quack_oauth::AddressForText(probe_uri));
+		if (blocked) {
+			Append(detail, "reason", "external access is off");
+		} else if (!probe_uri.empty()) {
 			Append(detail, "http_status", std::to_string(probe.http_status));
+			if (!probe.reason.empty()) {
+				Append(detail, "reason", probe.reason);
+			}
 		}
-		data->rows.push_back({"idp_reachability", quack_oauth::StatusName(probe.status), detail.str()});
+		rows.push_back({"idp_reachability", blocked ? "blocked" : quack_oauth::StatusName(probe.status), detail.str()});
 #else
 		// Wasm clients let the host page own the network. Surface the
 		// configured probe URI for visibility but report status as
 		// unavailable (the host page's fetch environment owns this).
-		Append(detail, "uri", probe_uri.empty() ? "(none)" : probe_uri);
+		Append(detail, "uri", probe_uri.empty() ? "(none)" : quack_oauth::AddressForText(probe_uri));
 		Append(detail, "reason", "wasm_host_owns_network");
-		data->rows.push_back({"idp_reachability", "unavailable_on_wasm", detail.str()});
+		rows.push_back({"idp_reachability", "unavailable_on_wasm", detail.str()});
 #endif
 	}
 
@@ -283,25 +286,28 @@ static unique_ptr<FunctionData> DiagnoseBind(ClientContext &context, TableFuncti
 		Append(detail, "refreshed", std::to_string(refreshes));
 		Append(detail, "refresh_noop", std::to_string(refresh_noops));
 		Append(detail, "refresh_failed", std::to_string(refresh_failures));
-		data->rows.push_back({"recent_decisions", snap.empty() ? "empty" : "active", detail.str()});
+		rows.push_back({"recent_decisions", snap.empty() ? "empty" : "active", detail.str()});
 	}
 
-	std::sort(data->rows.begin(), data->rows.end(),
+	std::sort(rows.begin(), rows.end(),
 	          [](const DiagnoseRow &a, const DiagnoseRow &b) { return a.component < b.component; });
 
-	return std::move(data);
+	return rows;
 }
 
 static unique_ptr<GlobalTableFunctionState> DiagnoseInit(ClientContext &, TableFunctionInitInput &) {
 	return make_uniq<DiagnoseGlobalState>();
 }
 
-static void DiagnoseScan(ClientContext &, TableFunctionInput &input, DataChunk &output) {
-	auto &bind_data = input.bind_data->Cast<DiagnoseBindData>();
+static void DiagnoseScan(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	auto &state = input.global_state->Cast<DiagnoseGlobalState>();
+	if (!state.ready) {
+		state.rows = DiagnoseRows(context);
+		state.ready = true;
+	}
 	idx_t out_row = 0;
-	while (state.cursor < bind_data.rows.size() && out_row < STANDARD_VECTOR_SIZE) {
-		const auto &row = bind_data.rows[state.cursor];
+	while (state.cursor < state.rows.size() && out_row < STANDARD_VECTOR_SIZE) {
+		const auto &row = state.rows[state.cursor];
 		output.data[0].SetValue(out_row, Value(row.component));
 		output.data[1].SetValue(out_row, Value(row.status));
 		output.data[2].SetValue(out_row, Value(row.detail));
