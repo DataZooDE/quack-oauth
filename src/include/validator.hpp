@@ -123,7 +123,8 @@ struct IntrospectContext {
 // Validate a JWT end-to-end via JWKS-local verification:
 //   1. Parse the token, extract `kid`.
 //   2. Look up the `kid` in the cache.
-//      - Hit: verify against the cached JWK. On InvalidSignature, reserve one
+//      - Hit: verify against the cached JWK. On InvalidSignature, or when the
+//        key was last seen at the provider over an hour ago, reserve one
 //        rate-limited refresh, fetch JWKS, test candidates for `kid` before
 //        mutating the cache, and commit on success. Concurrent valid tokens
 //        arriving while a refresh is in flight see InvalidSignature until the
@@ -144,7 +145,11 @@ struct IntrospectContext {
 // with the document. On a fetch that does not contain the target `kid`, the cache
 // records a miss so subsequent calls within the rate-limit window short-circuit.
 // Refresh failure or network error preserves the last-good cached keys without
-// mutating the cache.
+// mutating the cache; they count until kKeyMaxAgeSeconds after the provider last
+// published them.
+//
+// `opts.now_s` is the time for the cache; whether the token has ended is decided
+// by `opts.Now()` after the requests.
 VerifyResult ValidateToken(std::string_view token, const VerifyOptions &opts, ValidateContext &ctx,
                            RefreshEvent *out_refresh = nullptr);
 
@@ -161,7 +166,7 @@ struct TokeninfoContext {
 };
 
 // Validate an opaque Google-style access token via the tokeninfo endpoint:
-//   1. Hash the token; look up the decision cache. Hit → Ok.
+//   1. Hash the token with this configuration; look up the decision cache. Hit → Ok.
 //   2. Miss → POST `access_token=<urlencoded>` to `ctx.endpoint`.
 //   3. HTTP 200 with parseable body → active=true; cross-check aud / azp
 //      against `ctx.expected_audience` (if set); check exp against
@@ -172,14 +177,15 @@ VerifyResult ValidateTokenViaTokeninfo(std::string_view token, const VerifyOptio
                                        Principal *out_principal = nullptr);
 
 // Validate a JWT end-to-end via RFC 7662 introspection:
-//   1. Hash the token (sha256-hex); look up the decision cache. Hit (and
+//   1. Hash the token with this configuration (sha256-hex); look up the decision cache. Hit (and
 //      not expired) → `Ok`.
 //   2. Miss → POST to `ctx.endpoint` with HTTP Basic
 //      (`ctx.client_id:ctx.client_secret`) and body
 //      `token=<urlencoded token>&token_type_hint=access_token`.
 //   3. `active=false` (or transport error / non-200) → return without
 //      caching. `active=true` → optionally cross-check iss/aud against
-//      `opts` / `ctx`, then cache for `min(default_ttl, exp - now)` and
+//      `opts` / `ctx`, refuse an `exp` in the past (an answer without `exp`
+//      is accepted), then cache for `min(default_ttl, exp - now)` and
 //      return `Ok`.
 VerifyResult ValidateTokenViaIntrospection(std::string_view token, const VerifyOptions &opts, IntrospectContext &ctx,
                                            Principal *out_principal = nullptr);

@@ -40,7 +40,8 @@ callback are migration work, not expected passing tests for this version.
 
 JWKS and token-decision caches are shared only within a DatabaseInstance, with
 existing mutex protection and bounds. Different databases cannot share their
-cached validation results or JWKS settings.
+cached validation results or JWKS settings. A cached decision is found only by
+the configuration that made it (mode, endpoint, client id, issuer, audience).
 
 Principals and the 64-event audit ring belong to ClientContext registered state.
 `quack_oauth_current_principal()` returns at most the current connection's

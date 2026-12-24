@@ -22,6 +22,8 @@
 
 ### Added
 
+- `quack_oauth_diagnose()` has a row `token_checks`: `warning` when the active configuration
+  checks no issuer or no audience.
 - **Stateless one-shot authorization (`quack_oauth_authorize_sql`)**:
   New native scalar function `quack_oauth_authorize_sql(token VARCHAR, query_string VARCHAR) -> STRUCT(allowed BOOLEAN, reason VARCHAR, subject VARCHAR, action VARCHAR)` sharing 100% of token validation (`EnforcePlaintextGuard`, `LoadServerConfig`, `jwks` / `introspect` / `tokeninfo` / `github_check`, `decision_cache`, `clock_skew_s`, audit emission, and `SecureScrub`) and policy loading (`policy_table` + `quack_oauth_policy_default`) with `quack_oauth_check_token` and `quack_oauth_check_authorization` without mutating `session_principals`. Supports AuthN-only mode when `query_string` is `NULL` or `''` and fails closed on token failures (`authn:*`), policy load failures (`authz:policy_load_failed`), and unsafe SQL / parse errors (`authz:parse_error`).
 - **Authorization hooks at Start** (erpl-gateway G4 review F4):
@@ -46,6 +48,19 @@
 
 ### Changed
 
+- **Settings of a check have no session scope**: `SET SESSION` and `RESET SESSION` are refused
+  for `quack_oauth_enabled`, `quack_oauth_validation_mode`, `quack_oauth_provider`,
+  `quack_oauth_introspect_cache_s`, `quack_oauth_policy_default`, `quack_oauth_trust_plaintext`
+  and `quack_oauth_server_secret_name`, as they were for `quack_oauth_clock_skew_s` and
+  `quack_oauth_jwks_min_refresh_s`. `SET` without a scope and `SET GLOBAL` work as before. Run
+  `SET GLOBAL lock_configuration = true` after the configuration to keep it (see README).
+- **A JWT without `exp` is refused** (audit reason `no_expiry`) in `jwks` mode, and an
+  introspection answer whose `exp` lies in the past beyond `quack_oauth_clock_skew_s` is refused
+  (`expired`). An introspection or tokeninfo answer without `exp` is accepted as before.
+- **Cached signing keys have an age**: a key last seen at the identity provider over an hour ago
+  is confirmed on its next use, and a key not confirmed for 24 hours is not used any more. When
+  the provider does not answer, the cached keys stay in use until then. Applies to `jwks` mode
+  and to server-callback mode.
 - **`roles` claim: a scalar string is one role** (G4 review F1), as flapi reads it, so the
   same token gives the same roles on the SQL and the MCP door. An array keeps its string
   items; absent or any other type means no roles. A `roles: null` claim no longer makes the
@@ -57,6 +72,15 @@
 
 ### Fixed
 
+- The decision cache is keyed by the validation mode, the endpoint, the client id, the expected
+  issuer and audience and the token. After a change of the configuration, or with several server
+  secrets in one database, a token is asked about again instead of being answered from a decision
+  made under another configuration.
+- The time a token is judged by is read after the requests to the identity provider, and for
+  every row of a query, so a token that ends while the provider answers is refused.
+- When the listeners of a loaded quack cannot be listed, `quack_oauth_check_token` and
+  `AuthenticateQuackOauthSession` refuse the token instead of assuming there is no listener
+  without TLS. `quack_oauth_trust_plaintext = true` skips this check as before.
 - A token issued in the future (`iat`, or `nbf`, beyond `clock_skew_s`) is reported as not
   valid yet instead of expired: `VerifyResult::NotYetValid` / GW-A014 "the token is not
   valid yet (issued in the future)", whose fix text says the clocks of the gateway host

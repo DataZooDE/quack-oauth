@@ -4,8 +4,11 @@
 #include <atomic>
 #include <mutex>
 
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/database.hpp"
 
+#include "duckdb_compat.hpp"
 #include "env_overrides.hpp"
 
 #ifndef __EMSCRIPTEN__
@@ -28,6 +31,10 @@ static void OnTelemetryKey(ClientContext &, SetScope, Value &parameter) {
 }
 #endif
 
+bool ReadDatabaseSetting(ClientContext &context, const char *name, Value &out) {
+	return duckdb_compat::TryGetContextSetting(*context.db, name, out) && !out.IsNull();
+}
+
 static std::atomic<int32_t> g_startup_min_refresh_s {30};
 static std::once_flag g_startup_floor_once;
 
@@ -35,11 +42,31 @@ int32_t GetJwksMinRefreshFloor() {
 	return g_startup_min_refresh_s.load(std::memory_order_relaxed);
 }
 
-static void OnJwksMinRefreshSeconds(ClientContext &, SetScope scope, Value &parameter) {
+// Settings that decide who gets in, or what is checked, hold for the whole database: SET SESSION and RESET SESSION
+// are refused. SET without a scope means GLOBAL (the default scope of every setting here); DuckDB passes the scope as
+// written, on both release lines. renew_skew_s (client side) and the telemetry settings are not part of a check.
+static void RequireDatabaseScope(SetScope scope, const char *name) {
 	if (scope == SetScope::SESSION) {
-		throw InvalidInputException("quack_oauth_jwks_min_refresh_s is a global setting; use GLOBAL scope (e.g. SET "
-		                            "GLOBAL ... / RESET GLOBAL ...)");
+		throw InvalidInputException("%s is a global setting; use GLOBAL scope (e.g. SET GLOBAL ... / RESET GLOBAL ...)",
+		                            name);
 	}
+}
+
+static constexpr char kEnabled[] = "quack_oauth_enabled";
+static constexpr char kValidationMode[] = "quack_oauth_validation_mode";
+static constexpr char kProvider[] = "quack_oauth_provider";
+static constexpr char kIntrospectCacheS[] = "quack_oauth_introspect_cache_s";
+static constexpr char kPolicyDefault[] = "quack_oauth_policy_default";
+static constexpr char kTrustPlaintext[] = "quack_oauth_trust_plaintext";
+static constexpr char kServerSecretName[] = "quack_oauth_server_secret_name";
+
+template <const char *NAME>
+static void OnDatabaseSetting(ClientContext &, SetScope scope, Value &) {
+	RequireDatabaseScope(scope, NAME);
+}
+
+static void OnJwksMinRefreshSeconds(ClientContext &, SetScope scope, Value &parameter) {
+	RequireDatabaseScope(scope, "quack_oauth_jwks_min_refresh_s");
 	if (parameter.IsNull()) {
 		throw InvalidInputException("quack_oauth_jwks_min_refresh_s cannot be NULL");
 	}
@@ -60,10 +87,7 @@ static void OnJwksMinRefreshSeconds(ClientContext &, SetScope scope, Value &para
 }
 
 static void OnClockSkewSeconds(ClientContext &, SetScope scope, Value &parameter) {
-	if (scope == SetScope::SESSION) {
-		throw InvalidInputException("quack_oauth_clock_skew_s is a global setting; use GLOBAL scope (e.g. SET "
-		                            "GLOBAL ... / RESET GLOBAL ...)");
-	}
+	RequireDatabaseScope(scope, "quack_oauth_clock_skew_s");
 	if (parameter.IsNull()) {
 		throw InvalidInputException("quack_oauth_clock_skew_s cannot be NULL");
 	}
@@ -100,20 +124,20 @@ static Value EnvIntDefault(const char *env_name, int32_t fallback) {
 // ClientContext state and are never exposed through settings.
 void RegisterQuackOauthSettings(DBConfig &config) {
 	// R-S-1: master switch. Default false so LOAD is side-effect-free.
-	config.AddExtensionOption("quack_oauth_enabled",
-	                          "Swap quack's auth callbacks for the OAuth implementation (R-S-1).", LogicalType::BOOLEAN,
-	                          EnvBoolDefault("QUACK_OAUTH_ENABLED", false), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption(kEnabled, "Swap quack's auth callbacks for the OAuth implementation (R-S-1).",
+	                          LogicalType::BOOLEAN, EnvBoolDefault("QUACK_OAUTH_ENABLED", false),
+	                          OnDatabaseSetting<kEnabled>, SetScope::GLOBAL);
 
 	// R-S-2: jwks (local JWT verification) vs introspect (RFC 7662) vs tokeninfo vs github_check.
 	config.AddExtensionOption(
-	    "quack_oauth_validation_mode",
-	    "Token validation strategy: 'jwks', 'introspect', 'tokeninfo', or 'github_check' (R-S-2).",
-	    LogicalType::VARCHAR, EnvStringDefault("QUACK_OAUTH_VALIDATION_MODE", "jwks"), nullptr, SetScope::GLOBAL);
+	    kValidationMode, "Token validation strategy: 'jwks', 'introspect', 'tokeninfo', or 'github_check' (R-S-2).",
+	    LogicalType::VARCHAR, EnvStringDefault("QUACK_OAUTH_VALIDATION_MODE", "jwks"),
+	    OnDatabaseSetting<kValidationMode>, SetScope::GLOBAL);
 
 	// R-S-12: first-class provider selector (entra|google|keycloak|okta|github|generic).
-	config.AddExtensionOption(
-	    "quack_oauth_provider", "First-class IdP preset: entra|google|keycloak|okta|github|generic (R-S-12).",
-	    LogicalType::VARCHAR, EnvStringDefault("QUACK_OAUTH_PROVIDER", "generic"), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption(kProvider, "First-class IdP preset: entra|google|keycloak|okta|github|generic (R-S-12).",
+	                          LogicalType::VARCHAR, EnvStringDefault("QUACK_OAUTH_PROVIDER", "generic"),
+	                          OnDatabaseSetting<kProvider>, SetScope::GLOBAL);
 
 	// R-S-3: clock skew for JWT exp/nbf/iat checks.
 	config.AddExtensionOption(
@@ -136,10 +160,10 @@ void RegisterQuackOauthSettings(DBConfig &config) {
 	                          SetScope::GLOBAL);
 
 	// R-S-5: cache RFC 7662 introspect results.
-	config.AddExtensionOption("quack_oauth_introspect_cache_s",
+	config.AddExtensionOption(kIntrospectCacheS,
 	                          "Cache lifetime (seconds) for introspect-mode decisions, capped at token exp (R-S-5).",
-	                          LogicalType::INTEGER, EnvIntDefault("QUACK_OAUTH_INTROSPECT_CACHE_S", 30), nullptr,
-	                          SetScope::GLOBAL);
+	                          LogicalType::INTEGER, EnvIntDefault("QUACK_OAUTH_INTROSPECT_CACHE_S", 30),
+	                          OnDatabaseSetting<kIntrospectCacheS>, SetScope::GLOBAL);
 
 	// R-C-2: client-side proactive renewal window.
 	config.AddExtensionOption(
@@ -151,21 +175,23 @@ void RegisterQuackOauthSettings(DBConfig &config) {
 	// `policy_table` field on the quack_oauth_server SECRET; this setting
 	// only controls the fallback when none of those rules fire. Default is
 	// 'deny' to preserve fail-closed behaviour.
-	config.AddExtensionOption(
-	    "quack_oauth_policy_default", "Default decision when no policy_table rule matches: 'allow' or 'deny' (R-S-7).",
-	    LogicalType::VARCHAR, EnvStringDefault("QUACK_OAUTH_POLICY_DEFAULT", "deny"), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption(kPolicyDefault,
+	                          "Default decision when no policy_table rule matches: 'allow' or 'deny' (R-S-7).",
+	                          LogicalType::VARCHAR, EnvStringDefault("QUACK_OAUTH_POLICY_DEFAULT", "deny"),
+	                          OnDatabaseSetting<kPolicyDefault>, SetScope::GLOBAL);
 
 	// R-N-4: explicit operator opt-in to serving bearer tokens over plaintext.
-	config.AddExtensionOption(
-	    "quack_oauth_trust_plaintext", "Allow LOAD with enabled=true even when no TLS terminator is detected (R-N-4).",
-	    LogicalType::BOOLEAN, EnvBoolDefault("QUACK_OAUTH_TRUST_PLAINTEXT", false), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption(kTrustPlaintext,
+	                          "Allow LOAD with enabled=true even when no TLS terminator is detected (R-N-4).",
+	                          LogicalType::BOOLEAN, EnvBoolDefault("QUACK_OAUTH_TRUST_PLAINTEXT", false),
+	                          OnDatabaseSetting<kTrustPlaintext>, SetScope::GLOBAL);
 
 	// Names the `quack_oauth_server` SECRET the validator reads issuer /
 	// audience / jwks_uri from. Empty means `check_token` has no config and
 	// will raise.
-	config.AddExtensionOption("quack_oauth_server_secret_name",
-	                          "Name of the quack_oauth_server SECRET that check_token reads.", LogicalType::VARCHAR,
-	                          EnvStringDefault("QUACK_OAUTH_SERVER_SECRET_NAME", ""), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption(kServerSecretName, "Name of the quack_oauth_server SECRET that check_token reads.",
+	                          LogicalType::VARCHAR, EnvStringDefault("QUACK_OAUTH_SERVER_SECRET_NAME", ""),
+	                          OnDatabaseSetting<kServerSecretName>, SetScope::GLOBAL);
 
 #ifndef __EMSCRIPTEN__
 	// Anonymous usage telemetry (shared with ../erpl and ../erpl-web). Default

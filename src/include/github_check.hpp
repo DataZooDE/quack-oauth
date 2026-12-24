@@ -53,8 +53,8 @@ std::optional<Principal> ParseGithubCheckResponse(std::string_view json);
 // `out_principal` is non-null AND the result is Ok, it is filled from the
 // parsed response.
 //
-// Positive decisions are cached in `ctx.decision_cache` keyed on SHA-256 of
-// the token, just like the tokeninfo / introspect paths. Negative outcomes
+// Positive decisions are cached in `ctx.decision_cache` keyed on SHA-256 over
+// the token and this configuration, just like the tokeninfo / introspect paths. Negative outcomes
 // are never cached -- a revoked token may flip back to valid only after
 // re-issue, but caching a 404 would lock out the new token for the cache's
 // TTL.

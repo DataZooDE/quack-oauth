@@ -162,6 +162,14 @@ SELECT action, objects, columns, unsafe FROM quack_oauth_inspect_sql('SELECT ssn
 
 See **[Authorization & SQL Policy Tables](docs/guides/authorization-policies.md)** for all 10 actions, `fn:` table-function gating, Policy Levels 0–8, 5-column migration, parse-only trust boundaries, and rolling grants.
 
+**Lock the configuration.** The settings that decide about a token or a statement hold for the whole database and have no session scope. Any connection that may run `SET GLOBAL` can still change them, so an operator locks them after the configuration:
+
+```sql
+SET GLOBAL lock_configuration = true; -- after the last quack_oauth_* setting; it stays until the database is closed
+```
+
+The lock covers settings, not data: decide also who may run `CREATE SECRET` and write to the `policy_table`.
+
 Inspect decisions across three sinks (`quack_oauth_audit_log()`, `audit_table`, and DuckDB logger):
 
 ```sql

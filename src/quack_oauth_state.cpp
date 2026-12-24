@@ -3,6 +3,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "env_overrides.hpp"
+#include "settings.hpp"
 
 namespace duckdb {
 
@@ -21,7 +22,7 @@ QuackOauthState::QuackOauthState()
 QuackOauthState &GetQuackOauthState(ClientContext &context) {
 	auto state = context.db->GetObjectCache().GetOrCreate<QuackOauthState>("quack_oauth_state");
 	Value refresh;
-	if (context.TryGetCurrentSetting("quack_oauth_jwks_min_refresh_s", refresh) && !refresh.IsNull()) {
+	if (ReadDatabaseSetting(context, "quack_oauth_jwks_min_refresh_s", refresh)) {
 		std::lock_guard<std::mutex> guard(state->mu);
 		state->jwks_cache.SetMinRefreshSeconds(refresh.GetValue<int32_t>());
 	}

@@ -348,7 +348,7 @@ SELECT quack_oauth_device_login('cli');
 
 `quack_oauth_diagnose() → TABLE(component VARCHAR, status VARCHAR, detail VARCHAR)`
 
-No parameters. Returns six rows (in alphabetical order on `component`)
+No parameters. Returns seven rows (in alphabetical order on `component`)
 with a status and a `detail` string of `key=value` pairs:
 
 | `component`           | `status`                  | typical `detail` keys |
@@ -358,6 +358,11 @@ with a status and a `detail` string of `key=value` pairs:
 | `jwks_cache`          | `empty` \| `warm` \| `misses_only` | `entries= unknown_kids= min_refresh_s= min_refresh_floor= throttled= budget_throttled= kid_throttled= last_refresh_reason= last_throttled_at=` |
 | `recent_decisions`    | `empty` \| `active`       | `count=N/CAP accepted= rejected= allowed= denied= refreshed= refresh_noop= refresh_failed=` |
 | `session_principals`  | `empty` \| `active`       | `sessions=` |
+| `token_checks`        | `unconfigured` \| `ok` \| `warning` | `issuer= audience=` (`checked` or `not_checked`; `tokeninfo` has no issuer), `app=checked` for `github_check` |
+
+`token_checks` is `warning` when the active server secret names no `issuer` or no `audience` (and the
+provider preset fills in none): tokens are then accepted whatever that claim says. In `introspect` mode
+both are compared only when the provider's answer contains them.
 
 The `jwks_cache` detail string stably emits all 9 metrics across all states:
 - `entries`: Count of currently cached valid signing keys.
@@ -446,6 +451,7 @@ the first 8 hex characters of its SHA-256.
 | `token_rejected` | `disallowed_algorithm` | Algorithm not in `allowed_algorithms` whitelist or forbidden (`none`, HMAC). |
 | `token_rejected` | `invalid_signature` | Cryptographic signature verification failed. |
 | `token_rejected` | `expired` | Token `exp` timestamp exceeded (accounting for clock skew). |
+| `token_rejected` | `no_expiry` | JWT without an `exp` claim. |
 | `token_rejected` | `not_yet_valid` | Token `nbf`/`iat` timestamp is in the future (accounting for clock skew). |
 | `token_rejected` | `wrong_issuer` | Token `iss` does not match configured server `issuer`. |
 | `token_rejected` | `wrong_audience` | Token `aud` does not match configured server `audience`. |
@@ -617,7 +623,7 @@ CREATE SECRET cli (
 
 ## Settings
 
-All settings are global (SET applies process-wide; there is no per-session override). In server mode, quack's auth thread runs authentication and authorization callbacks on fresh `ClientContext` instances per incoming wire request; global scope ensures all connections observe the configured settings.
+All settings are global (SET applies to the whole database). The settings of a check refuse `SET SESSION` and `RESET SESSION`: `quack_oauth_enabled`, `_validation_mode`, `_provider`, `_clock_skew_s`, `_jwks_min_refresh_s`, `_introspect_cache_s`, `_policy_default`, `_trust_plaintext` and `_server_secret_name`. `SET GLOBAL` stays possible for every connection until the operator runs `SET GLOBAL lock_configuration = true`. In server mode, quack's auth thread runs authentication and authorization callbacks on fresh `ClientContext` instances per incoming wire request; global scope ensures all connections observe the configured settings.
 
 | Setting                              | Type    | Default     | Description |
 |--------------------------------------|---------|-------------|-------------|
@@ -644,8 +650,8 @@ When identity providers (such as Microsoft Entra ID) rotate key material while r
 - **Corroborated sibling key eviction**: To protect against transient network glitches or partial IdP responses evicting valid keys, whole-`kid` absence of sibling keys from a 200 OK response during a key rotation refresh must be observed across **2 consecutive distinct refreshes** before the cached sibling key is evicted. Cold unknown-`kid` misses passively ingest discovered signing keys without incrementing absence counters or evicting unrelated cached keys, preventing unauthenticated callers presenting random `kid` values from triggering cache-eviction attacks. Sibling keys published with non-signing key usage (e.g. `use='enc'`) have their absence corroborated and are evicted after 2 consecutive absences, preventing non-signing keys from masquerading as valid signing keys. Existing keys continue to verify until absence is corroborated.
 - **Multi-tenant partitioning**: JWKS documents, cached keys, and per-kid cooldowns are strictly partitioned by `(jwks_uri, kid)` composite keys. Refreshing or evicting keys for Tenant A cannot mutate, invalidate, leak across, or starve the per-kid refresh window for Tenant B. (The 2-second outbound fetch budget window operates as a process-global protection to prevent network storms).
 - **Request-path latency**: Refreshes happen synchronously on the request thread encountering an unusable key signature failure against currently-cached keys, bounded by `quack_oauth_jwks_min_refresh_s` (default 30 seconds) per `kid` and a process-global fetch rate limit (2 seconds).
-- **Starvation & DoS resistance**: Fresh key material fetched from the IdP over TLS is committed to the cache even if the triggering token fails verification, preventing forged or corrupted tokens from starving legitimate key rotation recovery. Cold misses during a fresh document window (<2s) reject immediately as `unknown_kid` without burning the global fetch slot. Tokens signed by valid cached keys verify directly from cache without outbound HTTP requests or refresh events. When an invalid-signature request triggers a rate-limited fetch that yields no new key material, `refresh_no_rotation` is audited.
-- **Outage resilience vs revocation tradeoff**: Valid tokens signed by cached keys verify directly against local memory until their `exp` timestamp without outbound network calls to the IdP. This guarantees query continuity during IdP network partitions or outages. When immediate token-level revocation is required prior to expiration, use `introspect` mode instead of `jwks`.
+- **Starvation & DoS resistance**: Fresh key material fetched from the IdP over TLS is committed to the cache even if the triggering token fails verification, preventing forged or corrupted tokens from starving legitimate key rotation recovery. Cold misses during a fresh document window (<2s) reject immediately as `unknown_kid` without burning the global fetch slot. Tokens signed by valid cached keys verify directly from cache without outbound HTTP requests or refresh events, apart from the hourly confirmation of the keys. When an invalid-signature request triggers a rate-limited fetch that yields no new key material, `refresh_no_rotation` is audited.
+- **Outage resilience vs revocation tradeoff**: Valid tokens signed by cached keys verify against local memory. Once a key was last seen at the IdP more than an hour ago, its next use asks for the JWKS again, so a key the IdP no longer publishes is dropped (after two consecutive refreshes without it). If the IdP does not answer, the cached keys stay in use and the next attempt follows after five minutes; the one request that makes the attempt waits for it. A key the IdP has not confirmed for 24 hours is not used any more. An IdP outage of less than that locks nobody out. When immediate token-level revocation is required prior to expiration, use `introspect` mode instead of `jwks`.
 - **Troubleshooting**: If clients experience bursts of `invalid_signature` or `jwks_throttled` errors during an IdP rotation, inspect `quack_oauth_audit_log()` for `jwks_refresh` events and `quack_oauth_diagnose()` for granular throttle counters (`throttled=N`, `budget_throttled=N`, `kid_throttled=N`) on `jwks_cache`. Refresh rate-limiting is logged to the DuckDB logger as `quack_oauth: JWKS refresh rate-limited by min_refresh_s for kid='...'` or `quack_oauth: JWKS refresh throttled by global fetch budget (2s window) for kid='...'` (viewable via `SET enable_logging = true; SELECT * FROM duckdb_logs WHERE message LIKE 'quack_oauth:%';`); network failures appear as `refresh_fetch_failed`.
 
 ---

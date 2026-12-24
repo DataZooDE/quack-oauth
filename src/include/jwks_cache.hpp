@@ -31,6 +31,8 @@ struct Jwk {
 	std::string crv; // P-256, P-384, Ed25519, ...
 	std::string x;
 	std::string y; // EC only
+	// Set by the cache: when the provider last published this key (unix seconds). Not part of the key material.
+	std::int64_t confirmed_at_s = 0;
 };
 
 inline bool SameKeyMaterial(const Jwk &a, const Jwk &b) {
@@ -70,6 +72,12 @@ enum class JwksLookupStatus {
 inline constexpr std::int64_t kGlobalFetchBudgetWindowSeconds = 2;
 inline constexpr std::int64_t kClockResetThresholdSeconds = 60;
 inline constexpr std::size_t kMaxKeysPerKid = 4;
+// A cached key older than this is confirmed by the provider on its next use. If that fails it stays in use, and
+// the next attempt waits kKeyRefreshRetrySeconds, so an outage makes one caller wait now and then, not all of them.
+inline constexpr std::int64_t kKeyRefreshAgeSeconds = 3600;
+inline constexpr std::int64_t kKeyRefreshRetrySeconds = 300;
+// A key the provider has not confirmed for this long is not used any more.
+inline constexpr std::int64_t kKeyMaxAgeSeconds = 24 * 3600;
 
 enum class ClockRel { Forward, MinorRewind, Reset };
 inline ClockRel RelateClock(std::int64_t now_s, std::int64_t stamp_s) noexcept {
@@ -93,8 +101,8 @@ struct JwksLookup {
 // must be performed while holding that mutex. The mutex is dropped across outbound
 // HTTP calls (UnlockingHttpClient), during which callers must not hold references
 // or pointers into cache entries.
-// Caches successful kid -> JWK lookups indefinitely (architecture section 6 IdP-outage
-// scenario -- hits keep serving) and rate-limits misses and hit-refresh attempts
+// Caches successful kid -> JWK lookups for kKeyMaxAgeSeconds after the provider last published the key
+// (architecture section 6 IdP-outage scenario -- hits keep serving) and rate-limits misses and hit-refresh attempts
 // to at most one fetch per `min_refresh_s` per kid (R-S-4: JWKS-poll DoS protection).
 // Values of min_refresh_s are clamped to [1, 3600].
 //
@@ -109,7 +117,7 @@ public:
 		return min_refresh_s_;
 	}
 
-	// Look up a kid. Does not mutate the cache.
+	// Look up a kid. Keys older than kKeyMaxAgeSeconds are left out. Does not mutate the cache.
 	JwksLookup Lookup(const std::string &kid, std::int64_t now_s, const std::string &jwks_uri = "") const;
 
 	// Ingests key material authoritatively for kid.
@@ -184,6 +192,10 @@ public:
 	// Whether TryReserveRefresh would grant a reservation now, without taking one (review F5: lets a
 	// caller holding a snapshot decide whether the shared, throttled refresh path is worth taking).
 	bool CanReserveRefresh(const std::string &kid, std::int64_t now_s, const std::string &jwks_uri = "") const;
+
+	// Whether the use of a cached key of `kid` should first ask the provider for the keys: one of them is older
+	// than kKeyRefreshAgeSeconds and both the fetch budget and the per-kid throttle allow a refresh now.
+	bool RefreshDue(const std::string &kid, std::int64_t now_s, const std::string &jwks_uri = "") const;
 
 	// Commit verified refreshed JWKs for the reserved kid.
 	// Succeeds only if `reservation_id` matches the active reservation for `kid`,

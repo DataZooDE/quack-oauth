@@ -18,6 +18,7 @@ idp_reachability
 jwks_cache
 recent_decisions
 session_principals
+token_checks
 
 # `extension` row must surface enabled + secret_name + validation_mode + provider.
 query I

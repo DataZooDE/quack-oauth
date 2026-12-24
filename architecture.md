@@ -136,7 +136,7 @@ flowchart TB
 | **AuthN engine** | Accepts a raw token string, returns `Principal{sub,iss,scopes,claims,exp}` or rejects. Internally dispatches to `jwks_validator` or `introspect_validator`. | `src/authn.cpp/.hpp`, `src/jwks_validator.cpp`, `src/introspect_validator.cpp` |
 | **AuthZ engine** | Accepts `(Principal, Action, Object)`, returns allow/deny + reason. Loads the SQL policy table named by the SECRET's `policy_table` field via a short-lived `Connection`; falls back to the default scope policy when unset. | `src/authz.cpp/.hpp`, `src/policy.cpp`, `src/policy_table.cpp` |
 | **JWKS cache** | Thread-safe `kid → JWK` with per-`kid` rate-limited refresh. | `src/jwks_cache.cpp/.hpp` |
-| **Decision cache** | `sha256(token) → {Principal, decision_ttl}`. LRU, 60 s TTL, capped at `min(60s, exp-now)`. | `src/decision_cache.cpp/.hpp` |
+| **Decision cache** | `sha256(mode, endpoint, client id, issuer, audience, token) → {Principal, decision_ttl}`. LRU, 60 s TTL, capped at `min(60s, exp-now)`. | `src/decision_cache.cpp/.hpp` |
 | **Token source (client)** | Native-only. Implements client_credentials, device_code, refresh_token. Updates the SECRET in place. | `src/client/token_source.cpp/.hpp` (`#ifdef __EMSCRIPTEN__` → stub) |
 | **Diagnose** | Single table function dumping cache state and last N decisions. | `src/diagnose.cpp` |
 | **Platform** | The only place with `#ifdef`. Wraps HTTP (cpp-httplib vs Emscripten fetch), random (OpenSSL vs Web Crypto via JS bridge). No filesystem dependency for the policy: it lives in the host DuckDB database. | `src/platform/*.cpp` |
@@ -390,7 +390,7 @@ only the normalised `Principal`.
 | Scenario | Stimulus | Expected response |
 |---|---|---|
 | **IdP key rotation** | IdP rotates signing key; old JWKS cached. | First request with new `kid` (or signature failure on same `kid`) triggers a rate-limited JWKS fetch (bounded by `min_refresh_s`); subsequent requests hit cache. Fresh IdP key material commits to cache even under unverified presenting tokens. Keys removed by the IdP are revoked on successful 200 refresh. |
-| **IdP outage** | IdP unreachable for 10 min. | `jwks` mode keeps serving with cached JWKS; new tokens with unknown `kid` rejected with `unknown_kid`. `introspect` mode rejects new tokens immediately; cached decisions continue to honour their TTL. |
+| **IdP outage** | IdP unreachable for 10 min. | `jwks` mode keeps serving with cached JWKS (up to 24 h after the IdP last published the key; it is asked again hourly, during an outage every 5 min); new tokens with unknown `kid` rejected with `unknown_kid`. `introspect` mode rejects new tokens immediately; cached decisions continue to honour their TTL. |
 | **Token rotation mid-session** | Client's AT expires while attached. | Client renews via refresh_token (or re-flows), updates the SECRET, transparently reconnects on next operation. |
 | **Policy update** | Operator `UPDATE`s or `INSERT`s rows in the policy table. | Next request to `check_authorization` re-`SELECT`s and uses the new rules immediately. No file watch, no restart, no extension reload. |
 | **Wasm session** | Browser tab open >1 h; AT expires. | Host JS refreshes token via JS OIDC lib, updates SECRET, next query re-attaches. |
@@ -417,7 +417,8 @@ See `requirements.md` §2. Additional terms used here:
 - **Action / Object**: the tuple passed into the AuthZ callback
   (`attach | scan | copy_to | copy_from | serve_admin`, and
   `schema.table` glob respectively).
-- **Decision cache**: a process-local LRU keyed by SHA-256 of the
+- **Decision cache**: a process-local LRU keyed by SHA-256 over the
+  validation mode, endpoint, client id, expected issuer and audience and the
   raw bearer token, valued by `{Principal, ttl}`.
 - **Renew skew**: client-side time window before `expires_at` at
   which the extension proactively refreshes / re-flows.
