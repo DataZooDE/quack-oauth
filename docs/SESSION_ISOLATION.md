@@ -34,8 +34,8 @@ The host must:
 Current upstream quack's SQL callback interface does not implement this contract.
 It needs a host integration change before successful OAuth sessions can resume.
 This PR does not change that separate repository or claim end-to-end wire support.
-Legacy E2E success tests and SQL templates that seed through the three-argument
-callback are migration work, not expected passing tests for this version.
+What a session may do after a login through the native API is tested in
+`test/security/test_policies.py` and `test/security/test_session_isolation.py`.
 
 ## State and visibility
 

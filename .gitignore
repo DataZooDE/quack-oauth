@@ -16,9 +16,6 @@ test/integration/keycloak/oauth_introspect_keycloak.test
 test/integration/keycloak/oauth_login_keycloak.test
 test/integration/keycloak/oauth_provider_preset_keycloak.test
 test/integration/keycloak/oauth_refresh_keycloak.test
-test/integration/keycloak/oauth_authz_keycloak.test
-test/integration/keycloak/oauth_policy_table_keycloak.test
-test/integration/keycloak/oauth_audit_keycloak.test
 test/integration/google/oauth_tokeninfo_google.test
 
 # Live provider credentials (slice S-11b). Templates with the same name
