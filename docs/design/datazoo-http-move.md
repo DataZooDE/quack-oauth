@@ -1,6 +1,6 @@
 # Moving quack-oauth to datazoo-http
 
-Status: design; packages 0 to 3 of section 11 are done. "Today" means commit 18ee564, which has the SIGPIPE patch.
+Status: design; packages 0 to 4 of section 11 are done. "Today" means commit 18ee564, which has the SIGPIPE patch.
 
 quack-oauth has its own small HTTP client and its own token requests. This document says what they do today, what replaces them, and
 what a user will notice. `datazoo-http` is the C++ library for HTTP and OAuth2 that our extensions share.
@@ -36,7 +36,7 @@ to "a response, or the reason why there is none".
 | Caller | Stops when | Access check | Log |
 |---|---|---|---|
 | `QueryCaller(ClientContext &)` | query interrupted, query time-out, deadline | `enable_external_access` | logger of the query |
-| `HostCaller(DatabaseInstance &, deadline)` | deadline | question 1 | logger of the database |
+| `HostCaller(DatabaseInstance &, deadline)` | deadline, `QuackOauthHost::Stop` | question 1 | logger of the database |
 
 | Today | Afterwards |
 |---|---|
@@ -46,7 +46,7 @@ to "a response, or the reason why there is none".
 | `token_endpoint.cpp` | `ClientCredentialsGrant`, `RefreshGrant` |
 | `device_code.cpp` | the device request and the reading of poll answers stay; polls go through `RequestToken` |
 | `UnlockingHttpClient` | stays, around the whole exchange with its repeats |
-| `SingleFlightJwksClient` | stays, and is used by `check_token`, too |
+| `SingleFlightJwksClient` | stays in server-callback mode (section 6); `check_token` got its own, `key_fetches.*` |
 | `NoNetworkHttpClient`, `jwks_cache.*`, all verification code | unchanged |
 | `SendToSelf` with its own httplib client | `Send()` with settings of its own (section 6) |
 
@@ -177,17 +177,23 @@ computer. A site that violates this worked before and gives an error afterwards.
 - **Fetching keys in server-callback mode.** `Authenticate` runs in a scalar function that quack calls, so it has a context, but the
   request serves everybody who waits. `VerifyBearerToken` and `PrefetchJwks` are called from C++ threads and have none. All of them
   use `HostCaller` with the deadline of the connect or the prefetch. `QuackOauthServerState` has no reference to the database today and
-  gets one, for the logger. The host must stop before the database closes, which is already so.
+  gets one, for the logger. The host must stop before the database closes, which is already so. `Stop` ends the running fetch
+  and waits until it has ended, before it stops quack.
+- **Why not `KeyFetches` there, too.** Its fetch runs on a thread of its own and survives the session that started it, which matters
+  when a user presses Ctrl-C. A connect has no Ctrl-C, only a deadline. The existing single flight per issuer does the same with no
+  thread that `Stop` must join, the prefetch needs the answer itself to count its keys, and a change would not make the code smaller.
+- **Reasons.** Why the keys could not be fetched goes to the audit, `VerifyBearerToken` and `PrefetchJwks`. The client reads the text of
+  GW-A015 only: it may be anybody, and the reason names addresses and options of the host.
 - **`SendToSelf`.** It has no context and must never need one: it ends sessions whose queries are being cancelled. `Repeat::NEVER`,
   because the next tick repeats it, and two repeat loops would multiply; `at_once`; a new connection for each message; time-outs as today
   (5 s, and `self_message_timeout_s` for the answer). The body carries session ids and is never logged. The thread that sends is started
   by the library, so no host lock may be held around it; today none is.
 
-**Its certificate check** probably fails today for some operators. With `tls` and `ssl_cert_file` it trusts exactly that file and expects
+**Its certificate check** failed for some operators before package 4; a test showed it. With `tls` and `ssl_cert_file` it trusted exactly that file and expected
 the certificate to name the address it connects to, `127.0.0.1` if the server listens on `0.0.0.0` (`quack_oauth_host.cpp:365-378`,
 `:501`). A certificate for a DNS name does not [M], and a file with a server certificate but without its authority is not trusted [M].
-Then `Start` would fail. No test of the repository covers TLS on the listener. Afterwards: compare the peer's certificate with the one
-in `ssl_cert_file` (section 9, change 2). This is stricter and works for every certificate.
+Then `Start` failed. Now the peer's certificate must be the first one in `ssl_cert_file` (section 9, change 2). This is stricter and works
+for every certificate. The file is read once at `Start`, as quack does, so replacing it later disturbs nothing.
 
 **Threads.** A host has many request threads, and the library starts one more for each request. That is short-lived
 and only for requests, not for tokens checked with cached keys.
@@ -269,7 +275,7 @@ Each package starts with a failing test, ends with all suites green on DuckDB 2.
 | 1 | Submodule, zlib, build on both lines, also `test/host`; `duckdb-compat` as a target. Guards for targets that exist already, as a host links several of our extensions | small, but the likeliest to cost time (Windows, static host) |
 | 2 | `Send()`, `HostCaller`, `QueryCaller`, `IHttpClient` with reasons; `check_token` and `diagnose` on it; old client and retry class deleted | large, about 600 lines and tests |
 | 3 | Single flight for `check_token`, the failure table of section 4 | medium |
-| 4 | Server-callback mode: key fetches and prefetch with a deadline, `SendToSelf`, `sigpipe_guard.hpp` deleted | medium; the most delicate |
+| 4 | Server-callback mode: key fetches and prefetch with a deadline, `SendToSelf`. `sigpipe_guard.hpp` goes with the old client, after 5 and 6 | medium; the most delicate |
 | 5 | Login, refresh, `acquire`, logout, storing | medium |
 | 6 | Device login | small |
 | 7 | `enable_external_access`, settings, documentation, changelog | small |
@@ -292,6 +298,7 @@ check the opaque tokens of one chunk in parallel, and renew signing keys in the 
    `test_host_starts_with_external_access_off` requires that logins work then. Blocking the key fetch would lock everybody out.
    **Decided 2026-12-24:** the setting binds what SQL can trigger. Addresses that the C++ host fixed before serving stay allowed, through an
    option of the host's configuration with a name and a comment, off by default, not reachable from SQL, and listed in the changelog.
+   It is `QuackOauthServerConfig::allow_key_fetch_without_external_access`.
 2. *Limit for a whole call*: 20 s for checks and logins? Recommendation: yes, and no setting until somebody needs one.
 3. *Token without `expires_in`*: 30 min, or ask again each time as today? Recommendation: 30 min; the function's result says the time.
 4. *`quack_oauth_introspect_cache_s`*: make it work or remove it? Recommendation: make it work, from 0 to 300 s.

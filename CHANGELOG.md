@@ -18,8 +18,13 @@
 - An answer of the provider that is larger than 1 MiB is refused.
 - `AuthenticateQuackOauthSession` in an explicit transaction that was already aborted kept the
   old principal of the session. It is removed.
+- Server-callback mode: with `tls` and `ssl_cert_file` the host did not start if the certificate
+  was made for a DNS name or signed by an authority that the file does not contain. It now
+  compares the listener's certificate with the first one of the file, read once at `Start`.
 - Server-callback mode: the statement of a session that was revoked during its login could get
   GW-A012 instead of GW-A008. It was refused either way.
+- Server-callback mode: `Stop` ends a running request for signing keys. It could go on for up
+  to `jwks_wait_ms`.
 
 ### Breaking
 
@@ -27,11 +32,17 @@
   signing keys and stored decisions `quack_oauth_check_token`, `quack_oauth_authorize_sql` and
   the native `AuthenticateQuackOauthSession` go on; if a request is needed they end with
   `Permission Error: quack_oauth: <host> cannot be reached: enable_external_access is false in
-  this session`. `quack_oauth_diagnose()` shows the status `blocked`. Server-callback mode,
-  login, refresh and device login do not change with this entry.
+  this session`. `quack_oauth_diagnose()` shows the status `blocked`. Login, refresh and device
+  login do not change with this entry.
+- **Server-callback mode: a host that sets `enable_external_access = false` must set
+  `QuackOauthServerConfig::allow_key_fetch_without_external_access = true` before
+  `QuackOauthHost::Start`.** Otherwise a login that needs signing keys gets GW-A015; the audit
+  detail, `VerifyBearerToken` and `PrefetchJwks` name the option. It allows GET requests to the
+  configured `jwks_uri` addresses and nothing else, and cannot be set from SQL.
 - An interrupted token check and one with an address that cannot be used are errors of the
   statement, no longer `false`.
-- `SSL_CERT_FILE` names all certificates that token checks and `quack_oauth_diagnose()` trust;
+- `SSL_CERT_FILE` names all certificates that token checks, `quack_oauth_diagnose()` and
+  server-callback mode trust;
   the system's directory of certificates and `SSL_CERT_DIR` are not read in addition.
 
 - **Roles are kept apart from scopes.** The principal used to merge the token's scopes
@@ -56,6 +67,10 @@
   for each try, without headers and without the values of the query string. They obey a
   `Retry-After` that fits into the 20 s, use a connection again, and name themselves
   `quack-oauth/<version>`.
+- Server-callback mode: the requests for signing keys and the host's messages to its own quack
+  are in DuckDB's HTTP log, without session ids and tokens. `Retry-After` is obeyed if it fits
+  into `jwks_wait_ms` or the time of the prefetch. A login refused for want of keys has the
+  reason in its audit detail and in `QuackOauthVerifyOutcome::detail`.
 - `quack_oauth_diagnose()` says why the identity provider was not reached (`reason=`).
 - `quack_oauth_diagnose()` has a row `token_checks`: `warning` when the active configuration
   checks no issuer or no audience.

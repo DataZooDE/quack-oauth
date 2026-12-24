@@ -1,16 +1,17 @@
-#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
-#define CPPHTTPLIB_OPENSSL_SUPPORT
-#endif
-
 #include "quack_oauth_host.hpp"
 #include "server_callback_internal.hpp"
 
 #include <chrono>
 #include <set>
 
+#include <openssl/bio.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/rand.h>
+#include <openssl/x509.h>
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
@@ -26,13 +27,8 @@
 // is linked (P27, §8).
 #include "quack_session_state.hpp"
 
-#include "httplib.hpp"
-#include "sigpipe_guard.hpp"
-
-// DuckDB's bundled httplib, OpenSSL flavour (CPPHTTPLIB_OPENSSL_SUPPORT).
-namespace host_http = duckdb_httplib_openssl;
-
 #include "gw_errors.hpp"
+#include "http_send.hpp"
 #include "quack_oauth_wire.hpp"
 #include "server_sql_guard.hpp"
 #include "test_hooks.hpp"
@@ -267,6 +263,23 @@ string Redacted(string text, const string &token) {
 	return text;
 }
 
+// The first certificate of a PEM file, which is the listener's own: the ones after it are its authorities. Empty if
+// there is none.
+string FirstCertificate(const string &path) {
+	string pem;
+	std::unique_ptr<BIO, decltype(&BIO_free)> file(BIO_new_file(path.c_str(), "rb"), BIO_free);
+	std::unique_ptr<X509, decltype(&X509_free)> certificate(
+	    file ? PEM_read_bio_X509(file.get(), nullptr, nullptr, nullptr) : nullptr, X509_free);
+	std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new(BIO_s_mem()), BIO_free);
+	if (certificate && out && PEM_write_bio_X509(out.get(), certificate.get()) == 1) {
+		char *data = nullptr;
+		const auto size = BIO_get_mem_data(out.get(), &data);
+		pem.assign(data, static_cast<size_t>(size));
+	}
+	ERR_clear_error();
+	return pem;
+}
+
 void RunHostSql(QuackOauthServerState *state, Connection &connection, const string &sql) {
 	auto result = connection.Query(sql);
 	if (result->HasError()) {
@@ -355,41 +368,40 @@ void QuackOauthHost::RequireLoadedQuack() {
 
 QuackOauthHost::SelfAnswer QuackOauthHost::SendToSelf(const string &body) {
 	SelfAnswer answer;
-	auto post = [&](host_http::Client &client) {
-		client.set_connection_timeout(5, 0);
-		client.set_read_timeout(static_cast<time_t>(options.self_message_timeout_s), 0);
-		client.set_write_timeout(5, 0);
-		return client.Post("/quack", body.data(), body.size(), "application/vnd.duckdb");
-	};
-	host_http::Result result;
-	HoldSigpipe hold; // before the clients, so that it outlives them
-	if (options.tls) {
-		// The host's own listener. With the operator's certificate, verify it; quack's self-signed pair
-		// has nothing to verify against (the target is our own listen address).
-		host_http::Client client("https://" + self_host + ":" + std::to_string(self_port));
-		NoSigpipe(client);
-		if (options.ssl_cert_file.empty()) {
-			client.enable_server_certificate_verification(false);
-		} else {
-			client.set_ca_cert_path(options.ssl_cert_file.c_str());
-		}
-		result = post(client);
-	} else {
-		// Client(host, port) resolves `host` as a name: an IPv6 literal goes in without brackets.
-		auto plain_host = self_host;
-		if (plain_host.size() > 2 && plain_host.front() == '[' && plain_host.back() == ']') {
-			plain_host = plain_host.substr(1, plain_host.size() - 2);
-		}
-		host_http::Client client(plain_host, self_port);
-		NoSigpipe(client);
-		result = post(client);
+	quack_oauth::IHttpClient::PostRequest request;
+	request.url =
+	    string(options.tls ? "https" : "http") + "://" + self_host + ":" + std::to_string(self_port) + "/quack";
+	request.body = body;
+	request.content_type = "application/vnd.duckdb";
+	SendOptions how;
+	how.repeat = datazoo::http::Repeat::NEVER; // and so on a connection of its own
+	how.max_retries = 0;
+	how.transport.read_timeout = std::chrono::seconds(std::max<int64_t>(1, options.self_message_timeout_s));
+	if (!self_certificate.empty()) {
+		how.transport.pinned_cert_pem = self_certificate;
+	} else if (options.tls) {
+		// quack made the pair itself: nothing to verify against, and the target is our own listen address
+		how.transport.verify_server = false;
 	}
+	// The host's own listener, so no data leaves the process whatever enable_external_access says. The whole message
+	// may take as long as its steps: connect, write, and quack's answer.
+	const HostCaller caller(db,
+	                        std::chrono::steady_clock::now() + how.transport.connect_timeout + std::chrono::seconds(5) +
+	                            how.transport.read_timeout,
+	                        HostAccess::ALLOWED_BY_HOST);
+	quack_oauth::IHttpClient::Answer result;
+	try {
+		result = Send(caller, "POST", request, how);
+	} catch (const std::exception &error) { // on the cleanup worker nobody else catches it
+		result = quack_oauth::IHttpClient::Answer::None(ErrorData(error).RawMessage());
+	}
+	quack_oauth::SecureScrub(request.body);
 	if (!result) {
-		answer.error = "transport: " + host_http::to_string(result.error());
+		answer.error = "transport: " + result.Reason();
 		return answer;
 	}
-	if (result->status != 200) {
-		answer.error = "http " + std::to_string(result->status);
+	if (result->status_code != 200) {
+		answer.error = "http " + std::to_string(result->status_code);
 		return answer;
 	}
 	try {
@@ -564,6 +576,13 @@ void QuackOauthHost::StartInternal() {
 			              "the gateway could not read quack's listen address");
 		}
 		self_port = port_rows.rows[0][0].GetValue<int32_t>();
+		if (options.tls && !options.ssl_cert_file.empty()) {
+			self_certificate = FirstCertificate(options.ssl_cert_file);
+			if (self_certificate.empty()) {
+				RefuseToServe(state.get(), "ssl_cert_file has no certificate that can be read",
+				              "the gateway could not verify its quack server", kListenerConfigFix);
+			}
+		}
 		serving = true;
 		PlantSentinel();
 	} catch (...) {

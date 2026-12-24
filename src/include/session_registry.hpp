@@ -81,7 +81,8 @@ struct SweepInput {
 struct SweepPlan {
 	// Entries in TERMINATING that quack still serves: the host runs termination steps 2-4.
 	std::vector<std::pair<std::string, TerminateReason>> terminate;
-	// TERMINATING entries quack no longer serves (or has not listed within the bind grace): the host erases each once it has drained.
+	// TERMINATING entries quack no longer serves (or has not listed within the bind grace): the host erases each once
+	// it has drained.
 	std::vector<std::string> finish;
 	// Ids quack serves with no registry entry at all: the host disconnects them.
 	std::vector<std::string> orphans;

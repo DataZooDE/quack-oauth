@@ -169,7 +169,7 @@ struct Args {
 	string quack_extension = quack_oauth_test::DefaultQuackPath();
 	bool no_quack = false; // start the host without LOADing quack (it must refuse)
 	bool external_access_off = false; // as erpl-gateway (P29): external access off before Start
-	bool allow_key_fetch = false; // the option that a gateway needs together with --external-access-off
+	bool allow_key_fetch = false;     // the option that a gateway needs together with --external-access-off
 	vector<QuackOauthIssuer> issuers;
 	idx_t max_sessions = 256;
 	idx_t max_per_principal = 8;

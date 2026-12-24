@@ -335,3 +335,212 @@ TEST_CASE("a fetch for one session holds up no other work of the host", "[host][
 	CHECK(stuck.wait_for(Millis(0)) == std::future_status::timeout);
 	CHECK_FALSE(stuck.get().ok);
 }
+
+// --- What is logged
+// -------------------------------------------------------------------------------------------------------
+
+TEST_CASE("the HTTP log has the requests without tokens, session ids and headers", "[host][log]") {
+	LoopbackJwksServer jwks;
+	auto db = OpenDb();
+	REQUIRE_FALSE(Connection(*db).Query("CALL enable_logging('HTTP')")->HasError());
+	Audited audited(jwks.Uri());
+	auto host = QuackOauthHost::Start(*db->instance, audited.options);
+	const auto token = Token();
+	REQUIRE(Connect(host->ListenUri(), token).Is(quack_oauth::wire::MessageType::CONNECTION_RESPONSE));
+	string ids;
+	auto listed = host->HostConnection().Query("SELECT connection_id FROM quack_active_connections()");
+	vector<string> connection_ids;
+	while (auto chunk = listed->Fetch()) {
+		for (idx_t i = 0; i < chunk->size(); i++) {
+			connection_ids.push_back(chunk->GetValue(0, i).ToString());
+		}
+		if (chunk->size() == 0) {
+			break;
+		}
+	}
+	REQUIRE(connection_ids.size() == 2); // the client's and the sentinel's
+	REQUIRE(host->Revoke("https://issuer.test#alice") == 1);
+	for (int i = 0; i < 500 && host->QuackSessionCount() > 0; i++) {
+		host->SweepNow();
+		std::this_thread::sleep_for(Millis(10));
+	}
+	CHECK(host->QuackSessionCount() == 0);
+	CHECK(host->Metrics().termination_undelivered_total == 0);
+	std::this_thread::sleep_for(Millis(100)); // the log entry of the last message
+	const auto log = HttpLog(*host);
+	INFO(log);
+	CHECK(Count(log, jwks.Uri()) == 1);
+	CHECK(Count(log, "/quack") == 3); // the sentinel, CANCEL and DISCONNECT, each sent once
+	CHECK(Count(log, "'headers': {}") == 2 * 4);
+	CHECK(log.find(token) == string::npos);
+	string audit;
+	for (auto &record : audited.records) {
+		audit += record.detail + record.principal + "\n";
+	}
+	for (auto &id : connection_ids) {
+		CHECK(log.find(id) == string::npos);
+		CHECK(audit.find(id) == string::npos);
+	}
+	CHECK(audit.find(token) == string::npos);
+}
+
+// --- Messages to the own quack over TLS
+// -----------------------------------------------------------------------------------
+
+namespace {
+
+struct Certificate {
+	string cert, key; // PEM
+};
+
+string Pem(const std::function<void(BIO *)> &write) {
+	BIO *bio = BIO_new(BIO_s_mem());
+	write(bio);
+	char *data = nullptr;
+	const auto size = BIO_get_mem_data(bio, &data);
+	string out(data, static_cast<size_t>(size));
+	BIO_free(bio);
+	return out;
+}
+
+// For the DNS name; signed by `authority`, or by itself.
+Certificate Issue(const string &name, const Certificate *authority = nullptr) {
+	static std::atomic<int> serial {1};
+	EVP_PKEY *key = EVP_RSA_gen(2048);
+	EVP_PKEY *signer = key;
+	X509 *cert = X509_new();
+	X509_set_version(cert, 2);
+	ASN1_INTEGER_set(X509_get_serialNumber(cert), serial++);
+	X509_gmtime_adj(X509_getm_notBefore(cert), -3600);
+	X509_gmtime_adj(X509_getm_notAfter(cert), 3600);
+	X509_set_pubkey(cert, key);
+	auto *subject = X509_get_subject_name(cert);
+	X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>(name.c_str()), -1,
+	                           -1, 0);
+	X509 *issuer = nullptr;
+	if (authority) {
+		BIO *bio = BIO_new_mem_buf(authority->cert.data(), static_cast<int>(authority->cert.size()));
+		issuer = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+		BIO_free(bio);
+		bio = BIO_new_mem_buf(authority->key.data(), static_cast<int>(authority->key.size()));
+		signer = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+		BIO_free(bio);
+	}
+	X509_set_issuer_name(cert, issuer ? X509_get_subject_name(issuer) : subject);
+	auto *names = X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name, ("DNS:" + name).c_str());
+	X509_add_ext(cert, names, -1);
+	X509_EXTENSION_free(names);
+	REQUIRE(X509_sign(cert, signer, EVP_sha256()) > 0);
+	Certificate out;
+	out.cert = Pem([&](BIO *bio) { PEM_write_bio_X509(bio, cert); });
+	out.key = Pem([&](BIO *bio) { PEM_write_bio_PrivateKey(bio, key, nullptr, nullptr, 0, nullptr, nullptr); });
+	if (issuer) {
+		X509_free(issuer);
+		EVP_PKEY_free(signer);
+	}
+	X509_free(cert);
+	EVP_PKEY_free(key);
+	return out;
+}
+
+class Files {
+public:
+	Files()
+	    : base((std::filesystem::temp_directory_path() / ("quack-oauth-" + std::to_string(std::random_device {}())))
+		           .string()) {
+	}
+	~Files() {
+		std::remove(Cert().c_str());
+		std::remove(Key().c_str());
+	}
+	void Write(const string &cert, const string &key) {
+		std::ofstream(Cert(), std::ios::binary) << cert;
+		std::ofstream(Key(), std::ios::binary) << key;
+	}
+	string Cert() const {
+		return base + "-cert.pem";
+	}
+	string Key() const {
+		return base + "-key.pem";
+	}
+
+private:
+	string base;
+};
+
+} // namespace
+
+TEST_CASE("the host reaches its own quack over TLS whatever the certificate says", "[host][tls]") {
+	LoopbackJwksServer jwks;
+	const auto authority = Issue("authority.example");
+	const auto leaf = Issue("gateway.example", &authority);
+	const auto own = Issue("gateway.example");
+	Files files;
+	for (string listen : {"127.0.0.1", "0.0.0.0", "localhost"}) {
+		for (string kind : {"for a DNS name", "from an authority", "a chain", "quack's own"}) {
+			INFO(listen << ", " << kind);
+			auto db = OpenDb();
+			Audited audited(jwks.Uri());
+			auto &options = audited.options;
+			options.listen_uri = "quack:" + listen + ":0";
+			options.tls = true;
+			if (kind != "quack's own") {
+				const auto &used = kind == "for a DNS name" ? own : leaf;
+				files.Write(kind == "a chain" ? used.cert + authority.cert : used.cert, used.key);
+				options.ssl_cert_file = files.Cert();
+				options.ssl_key_file = files.Key();
+			}
+			auto host = QuackOauthHost::Start(*db->instance, options);
+			if (kind != "quack's own") {
+				// quack goes on with what it has read, and so does the host
+				files.Write("replaced", "replaced");
+			}
+			REQUIRE(Connect(host->ListenUri(), Token(), true).Is(quack_oauth::wire::MessageType::CONNECTION_RESPONSE));
+			REQUIRE(host->QuackSessionCount() == 1);
+			host->Revoke("https://issuer.test#alice");
+			for (int i = 0; i < 500 && host->QuackSessionCount() > 0; i++) {
+				host->SweepNow();
+				std::this_thread::sleep_for(Millis(10));
+			}
+			CHECK(host->QuackSessionCount() == 0);
+			CHECK(host->Metrics().termination_undelivered_total == 0);
+		}
+	}
+}
+
+TEST_CASE("the host does not talk to a listener with another certificate", "[host][tls]") {
+	const auto one = Issue("localhost");
+	const auto other = Issue("localhost");
+	Files files;
+	files.Write(one.cert, one.key);
+	auto db = OpenDb();
+	Audited audited("http://127.0.0.1:9/jwks");
+	audited.options.tls = true;
+	audited.options.ssl_cert_file = files.Cert();
+	audited.options.ssl_key_file = files.Key();
+	string expected;
+	string content;
+	SECTION("another one is in the file by now") {
+		content = other.cert;
+		expected = "the certificate of localhost is not trusted: it is not the pinned one";
+	}
+	SECTION("the file is not readable by now") {
+		content = "no certificate";
+		expected = "ssl_cert_file has no certificate that can be read";
+	}
+	hooks::Arm("start.after_serve", 0);
+	auto started = std::async(std::launch::async, [&]() -> string {
+		try {
+			QuackOauthHost::Start(*db->instance, audited.options);
+		} catch (const std::exception &error) {
+			return ErrorData(error).RawMessage();
+		}
+		return "started";
+	});
+	REQUIRE(hooks::WaitParked("start.after_serve", 1, 30000));
+	files.Write(content, one.key);
+	hooks::Release("start.after_serve");
+	CHECK(started.get().find("GW-A020 unavailable: the gateway could not verify its quack server") == 0);
+	CHECK(audited.Details("serving_refused").find(expected) != string::npos);
+	CHECK(QuackServers(*db) == 0);
+}

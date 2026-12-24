@@ -170,12 +170,12 @@ struct QuackOauthServerConfig {
 	// Every issuer's jwks_uri must be https://, or http:// to a loopback host (127.0.0.0/8, ::1,
 	// localhost); Start refuses any other. Off only for a deployment that terminates TLS elsewhere.
 	bool jwks_require_https = true;
-	// For a host that turns enable_external_access off, so that the SQL of its clients reaches no network and no file: that
-	// setting also stops the requests for the issuers' signing keys, and without keys nobody can log in (GW-A015; the
-	// audit detail, VerifyBearerToken and PrefetchJwks name this option). True: these requests are made all the same.
-	// It covers a GET of the `jwks_uri` addresses above as they are when QuackOauthHost::Start is called, and nothing
-	// else: redirects are not followed, no address comes from a token, and all other requests of the extension stay
-	// refused. Only C++ can set it: there is no setting and no environment variable for it, so SQL cannot.
+	// For a host that turns enable_external_access off, so that the SQL of its clients reaches no network and no file:
+	// that setting also stops the requests for the issuers' signing keys, and without keys nobody can log in (GW-A015;
+	// the audit detail, VerifyBearerToken and PrefetchJwks name this option). True: these requests are made all the
+	// same. It covers a GET of the `jwks_uri` addresses above as they are when QuackOauthHost::Start is called, and
+	// nothing else: redirects are not followed, no address comes from a token, and all other requests of the extension
+	// stay refused. Only C++ can set it: there is no setting and no environment variable for it, so SQL cannot.
 	bool allow_key_fetch_without_external_access = false;
 	// Host-owned key for the audit HMAC of connection ids. Empty: a random per-process key.
 	string audit_key;
