@@ -12,6 +12,7 @@
 #include <iostream>
 #include <map>
 #include <stdexcept>
+#include <thread>
 
 using namespace duckdb;
 
@@ -395,6 +396,7 @@ static void Run(const string &test, const string &endpoint, const string &owner_
 
 // The statement harness of test_check_hardening.py: one database, any number of connections. Each input line is
 // "<connection>\t<SQL or !command>", each answer one line: "ok" and the rows, or "error" and the text.
+// "!start <SQL or !command>" runs it on a thread and answers at once, "!wait" gives its answer.
 struct FakeListenerState : public GlobalTableFunctionState {
 	bool done = false;
 };
@@ -491,21 +493,49 @@ static int RunLines() {
 		Query(conn, "SET GLOBAL autoinstall_known_extensions = false");
 		Query(conn, "SET GLOBAL autoload_known_extensions = false");
 	}
-	std::map<string, unique_ptr<Connection>> connections;
+	struct Session {
+		unique_ptr<Connection> conn;
+		std::thread started;
+		string answer; // of `started`
+	};
+	std::map<string, Session> sessions;
+	auto run = [&](Connection &conn, const string &text) -> string {
+		try {
+			return RunLine(db, conn, text);
+		} catch (const std::exception &error) {
+			return "error\t" + OneLine(ErrorData(error).Message());
+		}
+	};
 	string line;
 	while (std::getline(std::cin, line)) {
 		const auto tab = line.find('\t');
-		auto &conn = connections[line.substr(0, tab)];
-		if (!conn) {
-			conn = make_uniq<Connection>(db);
+		const auto name = line.substr(0, tab);
+		const auto text = line.substr(tab + 1);
+		auto &session = sessions[name];
+		if (!session.conn) {
+			session.conn = make_uniq<Connection>(db);
 		}
-		string answer;
-		try {
-			answer = RunLine(db, *conn, line.substr(tab + 1));
-		} catch (const std::exception &error) {
-			answer = "error\t" + OneLine(error.what());
+		string answer = "ok";
+		if (text.rfind("!start ", 0) == 0) {
+			session.started = std::thread([&session, &run, text] {
+				session.answer = run(*session.conn, text.substr(string("!start ").size()));
+			});
+		} else if (text == "!wait") {
+			session.started.join();
+			answer = session.answer;
+		} else if (text == "!interrupt") {
+			session.conn->Interrupt();
+		} else if (text == "!close") {
+			sessions.erase(name);
+		} else {
+			answer = run(*session.conn, text);
 		}
 		std::cout << answer << std::endl;
+	}
+	for (auto &session : sessions) {
+		if (session.second.started.joinable()) {
+			session.second.started.join();
+		}
 	}
 	return 0;
 }

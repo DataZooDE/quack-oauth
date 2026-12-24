@@ -28,9 +28,9 @@ DRIVER = Path(os.environ.get(
 class Statements:
     """One database. `sql` returns the rows as lists of strings, `error` the text of the expected error."""
 
-    def __init__(self, load=True):
+    def __init__(self, load=True, env=None):
         self.process = subprocess.Popen([str(DRIVER), "statements"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        text=True)
+                                        text=True, env={**os.environ, **(env or {})})
         if load:
             self.sql("admin", "!load")
 
