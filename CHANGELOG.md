@@ -46,6 +46,12 @@
 
 ### Changed
 
+- **Settings of a check have no session scope**: `SET SESSION` and `RESET SESSION` are refused
+  for `quack_oauth_enabled`, `quack_oauth_validation_mode`, `quack_oauth_provider`,
+  `quack_oauth_introspect_cache_s`, `quack_oauth_policy_default`, `quack_oauth_trust_plaintext`
+  and `quack_oauth_server_secret_name`, as they were for `quack_oauth_clock_skew_s` and
+  `quack_oauth_jwks_min_refresh_s`. `SET` without a scope and `SET GLOBAL` work as before. Run
+  `SET GLOBAL lock_configuration = true` after the configuration to keep it (see README).
 - **`roles` claim: a scalar string is one role** (G4 review F1), as flapi reads it, so the
   same token gives the same roles on the SQL and the MCP door. An array keeps its string
   items; absent or any other type means no roles. A `roles: null` claim no longer makes the

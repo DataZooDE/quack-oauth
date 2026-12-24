@@ -54,7 +54,7 @@ static void Append(std::ostringstream &os, const char *k, const string &v) {
 
 static string ReadSetting(ClientContext &context, const string &key) {
 	Value v;
-	if (!duckdb_compat::TryGetContextSetting(context, key, v) || v.IsNull())
+	if (!ReadDatabaseSetting(context, key.c_str(), v))
 		return "";
 	return v.ToString();
 }

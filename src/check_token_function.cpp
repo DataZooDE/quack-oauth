@@ -35,6 +35,7 @@
 #include "secret_accessor.hpp"
 #include "secrets.hpp"
 #include "secure_scrub.hpp"
+#include "settings.hpp"
 
 #include "telemetry.hpp"
 #include "tracing.hpp"
@@ -62,7 +63,7 @@ struct ServerConfig {
 
 static string ReadStringSetting(ClientContext &context, const string &key) {
 	Value v;
-	if (!duckdb_compat::TryGetContextSetting(context, key, v) || v.IsNull()) {
+	if (!ReadDatabaseSetting(context, key.c_str(), v)) {
 		return "";
 	}
 	return v.ToString();
@@ -70,7 +71,7 @@ static string ReadStringSetting(ClientContext &context, const string &key) {
 
 static int64_t ReadIntSetting(ClientContext &context, const string &key, int64_t fallback) {
 	Value v;
-	if (!duckdb_compat::TryGetContextSetting(context, key, v) || v.IsNull()) {
+	if (!ReadDatabaseSetting(context, key.c_str(), v)) {
 		return fallback;
 	}
 	return v.GetValue<int32_t>();

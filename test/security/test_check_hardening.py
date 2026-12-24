@@ -205,6 +205,34 @@ class HardeningTests(unittest.TestCase):
 
     # --- Settings that decide who gets in are settings of the database ------------------------------------------
 
+    DATABASE_SETTINGS = {
+        "quack_oauth_enabled": "true",
+        "quack_oauth_validation_mode": "'introspect'",
+        "quack_oauth_provider": "'google'",
+        "quack_oauth_clock_skew_s": "10",
+        "quack_oauth_jwks_min_refresh_s": "60",
+        "quack_oauth_introspect_cache_s": "10",
+        "quack_oauth_policy_default": "'allow'",
+        "quack_oauth_trust_plaintext": "true",
+        "quack_oauth_server_secret_name": "'mine'",
+    }
+
+    def test_settings_of_the_check_have_no_session_scope(self):
+        db = self.database()
+        for name, value in self.DATABASE_SETTINGS.items():
+            with self.subTest(name):
+                before = db.value("client", f"SELECT current_setting('{name}')")
+                text = f"{name} is a global setting; use GLOBAL scope"
+                self.assertIn(text, db.error("client", f"SET SESSION {name} = {value}"))
+                self.assertIn(text, db.error("client", f"!prepared SET SESSION {name} = {value}"))
+                self.assertIn(text, db.error("client", f"RESET SESSION {name}"))
+                self.assertEqual(db.value("client", f"SELECT current_setting('{name}')"), before)
+                db.sql("admin", f"SET {name} = {value}")
+                self.assertEqual(db.value("client", f"SELECT current_setting('{name}')"), value.strip("'"))
+                db.sql("admin", f"SET GLOBAL {name} = {value}")
+                db.sql("admin", f"RESET {name}")
+                self.assertEqual(db.value("client", f"SELECT current_setting('{name}')"), before)
+
     def policy_check(self, db):
         """An authenticated session whose policy has no rule for the statement."""
         idp = self.provider({"/check": {"active": True, "sub": "u"}})
@@ -214,6 +242,30 @@ class HardeningTests(unittest.TestCase):
         self.use(db, "s", "introspect")
         self.assertEqual(db.value("client", "!authenticate session-1 opaque-1"), "true")
         return "SELECT quack_oauth_check_authorization('session-1', 'DROP TABLE rules')"
+
+    def test_a_session_cannot_loosen_its_own_policy(self):
+        db = self.database()
+        check = self.policy_check(db)
+        self.assertEqual(db.value("client", check), "false")
+        db._run("client", "SET SESSION quack_oauth_policy_default = 'allow'")
+        self.assertEqual(db.value("client", check), "false")
+        db.sql("admin", "SET quack_oauth_policy_default = 'allow'")
+        self.assertEqual(db.value("client", check), "true")
+
+    def test_a_locked_configuration_keeps_the_settings(self):
+        db = self.database()
+        db.sql("admin", "SET GLOBAL lock_configuration = true")
+        for name, value in self.DATABASE_SETTINGS.items():
+            for statement in (f"SET {name} = {value}", f"SET GLOBAL {name} = {value}", f"RESET GLOBAL {name}"):
+                with self.subTest(statement):
+                    self.assertIn("configuration has been locked", db.error("client", statement))
+
+    def test_a_session_value_from_before_the_load_does_not_count(self):
+        db = self.database(load=False)
+        db._run("client", "SET SESSION quack_oauth_policy_default = 'allow'")  # DuckDB 2.0 refuses the unknown name
+        db._run("client", "SET VARIABLE quack_oauth_policy_default = 'allow'")
+        db.sql("admin", "!load")
+        self.assertEqual(db.value("client", self.policy_check(db)), "false")
 
 
 if __name__ == "__main__":

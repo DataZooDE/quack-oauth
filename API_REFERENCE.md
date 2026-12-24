@@ -617,7 +617,7 @@ CREATE SECRET cli (
 
 ## Settings
 
-All settings are global (SET applies process-wide; there is no per-session override). In server mode, quack's auth thread runs authentication and authorization callbacks on fresh `ClientContext` instances per incoming wire request; global scope ensures all connections observe the configured settings.
+All settings are global (SET applies to the whole database). The settings of a check refuse `SET SESSION` and `RESET SESSION`: `quack_oauth_enabled`, `_validation_mode`, `_provider`, `_clock_skew_s`, `_jwks_min_refresh_s`, `_introspect_cache_s`, `_policy_default`, `_trust_plaintext` and `_server_secret_name`. `SET GLOBAL` stays possible for every connection until the operator runs `SET GLOBAL lock_configuration = true`. In server mode, quack's auth thread runs authentication and authorization callbacks on fresh `ClientContext` instances per incoming wire request; global scope ensures all connections observe the configured settings.
 
 | Setting                              | Type    | Default     | Description |
 |--------------------------------------|---------|-------------|-------------|

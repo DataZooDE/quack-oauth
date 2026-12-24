@@ -25,6 +25,7 @@
 #include "principal_expiry.hpp"
 #include "quack_oauth_state.hpp"
 #include "secret_accessor.hpp"
+#include "settings.hpp"
 #include "sql_inspect.hpp"
 #include "tracing.hpp"
 #include "quack_oauth_banner.hpp"
@@ -39,7 +40,7 @@ namespace duckdb {
 // Resolve the policy_table from the active TYPE=quack_oauth_server SECRET.
 static string LookupPolicyTable(ClientContext &context) {
 	Value v;
-	if (!context.TryGetCurrentSetting("quack_oauth_server_secret_name", v) || v.IsNull()) {
+	if (!ReadDatabaseSetting(context, "quack_oauth_server_secret_name", v)) {
 		return "";
 	}
 	auto accessor = TryOpenSecret(context, v.ToString(), "quack_oauth_server");
@@ -48,7 +49,7 @@ static string LookupPolicyTable(ClientContext &context) {
 
 static bool LookupDefaultAllow(ClientContext &context) {
 	Value v;
-	if (!context.TryGetCurrentSetting("quack_oauth_policy_default", v) || v.IsNull()) {
+	if (!ReadDatabaseSetting(context, "quack_oauth_policy_default", v)) {
 		return false; // default-deny
 	}
 	const auto s = v.ToString();
@@ -57,7 +58,7 @@ static bool LookupDefaultAllow(ClientContext &context) {
 
 static int64_t LookupClockSkew(ClientContext &context) {
 	Value v;
-	if (!context.TryGetCurrentSetting("quack_oauth_clock_skew_s", v) || v.IsNull()) {
+	if (!ReadDatabaseSetting(context, "quack_oauth_clock_skew_s", v)) {
 		return 60; // matches R-S-3 default
 	}
 	return std::clamp<int64_t>(static_cast<int64_t>(v.GetValue<int32_t>()), 0, 3600);
