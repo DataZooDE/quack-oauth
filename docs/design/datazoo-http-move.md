@@ -1,6 +1,6 @@
 # Moving quack-oauth to datazoo-http
 
-Status: design, nothing implemented. "Today" means commit 18ee564, which has the SIGPIPE patch.
+Status: design; packages 0 and 1 of section 11 begin. "Today" means commit 18ee564, which has the SIGPIPE patch.
 
 quack-oauth has its own small HTTP client and its own token requests. This document says what they do today, what replaces them, and
 what a user will notice. `datazoo-http` is the C++ library for HTTP and OAuth2 that our extensions share.
@@ -285,7 +285,7 @@ Each package starts with a failing test, ends with all suites green on DuckDB 2.
 **Asynchronous I/O on DuckDB 2.0** would help little: checks are scalar functions with one small request. A later, separate step could
 check the opaque tokens of one chunk in parallel, and renew signing keys in the background before a session needs them.
 
-**Questions**
+**Questions.** Question 1 was decided by the owner; for 2 to 6 the recommendation is taken.
 
 1. *Server-callback mode with `enable_external_access = false`.* The gateway host turns the setting off before `Start`, and
    `test_host_starts_with_external_access_off` requires that logins work then. Blocking the key fetch would lock everybody out.
