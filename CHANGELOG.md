@@ -16,6 +16,27 @@
   decision always counted for 30 s.
 - `EXPLAIN` and `PREPARE` of `quack_oauth_diagnose()` send no request.
 - An answer of the provider that is larger than 1 MiB is refused.
+- `quack_oauth_refresh` and `quack_oauth_acquire` send a refresh token once. After a lost answer it
+  was sent up to three times, which some providers take for a theft and end the login. Now the error
+  says that a new login is needed, and `quack_oauth_acquire` does not send this token again; only a
+  call of `quack_oauth_refresh` by the user does.
+- Sessions that need a refresh of the same login at the same time share one request.
+- New tokens go into the secret as it is after the request; only the token fields change. If it
+  has another client, endpoint, scope or login by then, or was dropped, nothing is stored and the
+  error says so. An old copy was written back, or the new tokens were lost in a write conflict.
+- New tokens are kept when the rest of the statement fails. If they could not be stored, or the
+  transaction was rolled back, DuckDB remembers until it is closed what the refresh token was
+  exchanged for, and the next call stores it.
+- `quack_oauth_acquire` goes on with client credentials, then with the device login, if the provider
+  refuses the refresh token. It failed for ever.
+- A device login goes on after a poll without an answer or with a 5xx, and reads
+  `authorization_pending` and `slow_down` with any status. A pause is at most 60 s. Control
+  characters of the provider no longer reach the terminal.
+- Login, refresh and device login end with Ctrl-C and `max_execution_time`, also during a pause. A
+  refresh that was sent waits for its answer, at most 20 s, and keeps the new tokens. A request takes
+  at most 20 s.
+- A token without `expires_in` counts for 30 minutes. It counted as expired.
+- `quack_oauth_logout` during a refresh stays a logout.
 
 ### Breaking
 
@@ -23,8 +44,17 @@
   signing keys and stored decisions `quack_oauth_check_token`, `quack_oauth_authorize_sql` and
   the native `AuthenticateQuackOauthSession` go on; if a request is needed they end with
   `Permission Error: quack_oauth: <host> cannot be reached: enable_external_access is false in
-  this session`. `quack_oauth_diagnose()` shows the status `blocked`. Server-callback mode,
-  login, refresh and device login do not change with this entry.
+  this session`. `quack_oauth_diagnose()` shows the status `blocked`. Login, refresh,
+  device login, and `quack_oauth_acquire` without a valid token end with the same error before
+  anything is sent. Server-callback mode does not change with this entry.
+- Answers of a token endpoint are read more strictly: `token_type`, if there is one, must be
+  `Bearer`, no field may occur twice, and the endpoint must be `https`, or `http` on this computer.
+- The errors of login, refresh and device login end with the reason, for example
+  `quack_oauth_refresh: token endpoint 'https://...' did not return a valid response: the site
+  refused the refresh (invalid_grant): a new login is needed`. An address that cannot be used is an
+  `Invalid Input Error`. `quack_oauth_acquire` names itself in the error of its refresh.
+- A device login without a new refresh token removes the old one from the secret: it belongs to the
+  login before.
 - An interrupted token check and one with an address that cannot be used are errors of the
   statement, no longer `false`.
 - `SSL_CERT_FILE` names all certificates that token checks and `quack_oauth_diagnose()` trust;
@@ -48,7 +78,7 @@
 
 ### Added
 
-- Requests of token checks appear in DuckDB's HTTP log (`CALL enable_logging('HTTP')`), one entry
+- Requests of token checks and token requests appear in DuckDB's HTTP log (`CALL enable_logging('HTTP')`), one entry
   for each try, without headers and without the values of the query string. They obey a
   `Retry-After` that fits into the 20 s, use a connection again, and name themselves
   `quack-oauth/<version>`.

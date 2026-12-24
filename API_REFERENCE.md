@@ -229,8 +229,9 @@ SELECT quack_oauth_authorize_sql('eyJhbGciOiJSUzI1NiIs...', NULL);  -- AuthN-onl
 
 One-stop client orchestrator (R-C-2 / R-C-4). Returns a valid access token from the named client SECRET:
 - If a cached `access_token` exists and is still fresh (based on `expires_at` with a safety margin), returns it immediately without network traffic.
-- If expired and a `refresh_token` is present, transparently executes `quack_oauth_refresh(secret_name)`.
-- If expired or empty without a refresh token, transparently executes `quack_oauth_login(secret_name)`.
+- Otherwise it gets a new one: with the `refresh_token`, else with client credentials (as `quack_oauth_login`), else with a device login (as `quack_oauth_device_login`), whichever the SECRET has the fields for.
+- If the provider refuses the refresh token, or its answer was lost, the next of these ways follows, and this refresh token is not sent again by `quack_oauth_acquire`. Without another way the error says that a new login is needed.
+- If the provider is in trouble (5xx, no connection), the error says so and the next call tries again.
 
 Designed for threading directly into DuckDB `ATTACH`:
 
@@ -254,9 +255,21 @@ ATTACH 'quack:rs.example.com:9494' AS rs (
 
 Runs an RFC 6749 §4.4 `client_credentials` grant. POSTs the SECRET's
 `token_endpoint` with `grant_type=client_credentials` (plus `scope` if
-present), parses the JSON response, **persists** `access_token`,
-`refresh_token` (if returned), and `expires_at` (UTC ISO 8601) back
-onto the SECRET, and returns the new `expires_at` timestamp.
+present), parses the JSON response, **persists** `access_token` and
+`expires_at` (UTC ISO 8601) back onto the SECRET, and returns the new
+`expires_at` timestamp. An answer without `expires_in` counts for 30
+minutes.
+
+What all functions that get a token have in common:
+
+- A request takes at most 20 s with its one repeat and ends with Ctrl-C.
+- `SET enable_external_access = false` refuses them before anything is sent.
+- The SECRET is read again after the request and only its token fields change; type of storage and
+  scope stay. If it has another client, endpoint, scope or login by then, nothing is stored:
+  `quack_oauth_login: SECRET 'cli' was changed during the request and now has another client_id: the
+  new tokens were not stored`.
+- New tokens are committed at once and seen by all sessions, except in a transaction that was begun
+  with `BEGIN`.
 
 Use for machine-to-machine (service-account) flows.
 
@@ -291,6 +304,13 @@ persists the rotated `access_token` + `refresh_token` (if rotated) + new
 timestamp.
 Public and confidential clients both supported.
 
+Many providers replace the refresh token with each use and end the login if the old one comes again. So it
+is sent again only if the provider cannot have seen it, and sessions that refresh the same login at the same
+time share one request. Ctrl-C waits for the answer of a refresh that was sent. If the answer is lost, the
+error says that a new login is needed; calling `quack_oauth_refresh` once more sends the old refresh token
+again, at your own risk. If the new refresh token cannot be stored, the error says so; the next call stores
+it, as long as DuckDB was not closed.
+
 ```sql
 SELECT quack_oauth_refresh('cli');
 ```
@@ -305,7 +325,7 @@ SELECT quack_oauth_refresh('cli');
 |---------------|---------|-------------|
 | `secret_name` | VARCHAR | Name of a `quack_oauth` (client) SECRET. |
 
-Clears `access_token`, `refresh_token`, and `expires_at` on the named `quack_oauth` SECRET (R-C-8). Returns `true`. Use when a user or session explicitly logs out so that cached credentials are removed from local storage and cannot be reused.
+Clears `access_token`, `refresh_token`, and `expires_at` on the named `quack_oauth` SECRET (R-C-8). Returns `true`. Use when a user or session explicitly logs out so that cached credentials are removed from local storage and cannot be reused. This process forgets the login, too, and a refresh that is under way does not store its tokens. Nothing is sent to the provider.
 
 ```sql
 SELECT quack_oauth_logout('cli');
@@ -330,9 +350,10 @@ Runs the full RFC 8628 device authorization flow:
    can complete it on a second device.
 3. Poll `token_endpoint` with `grant_type=urn:ietf:params:oauth:grant-type:device_code`,
    honouring RFC 8628 §3.5 errors (`authorization_pending`, `slow_down`
-   back-off, `access_denied`, `expired_token`).
+   back-off, `access_denied`, `expired_token`). A poll without an answer or with
+   a 5xx does not end the login; the next one waits twice as long, at most 60 s.
 4. On success, persist `access_token` + `refresh_token` + `expires_at`
-   back onto the SECRET and return the new `expires_at` timestamp.
+   back onto the SECRET (a refresh token of the login before is removed) and return the new `expires_at` timestamp.
 
 Use for interactive authentication on input-constrained devices.
 

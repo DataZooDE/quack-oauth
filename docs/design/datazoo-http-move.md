@@ -1,6 +1,6 @@
 # Moving quack-oauth to datazoo-http
 
-Status: design; packages 0 to 3 of section 11 are done. "Today" means commit 18ee564, which has the SIGPIPE patch.
+Status: design; packages 0 to 3, 5 and 6 of section 11 are done, of package 7 the part of 5 and 6. "Today" means commit 18ee564, which has the SIGPIPE patch.
 
 quack-oauth has its own small HTTP client and its own token requests. This document says what they do today, what replaces them, and
 what a user will notice. `datazoo-http` is the C++ library for HTTP and OAuth2 that our extensions share.
@@ -172,6 +172,21 @@ lose their control characters.
 **Token answers.** The library is stricter: `token_type`, if present, must be `Bearer`; no field twice; `https`, or `http` to this
 computer. A site that violates this worked before and gives an error afterwards.
 
+**Decided while it was built.**
+
+- *Bytes.* The polls percent-encode the colons of their grant type, as in the example of RFC 8628; a form means the same with and
+  without. Token requests say `Accept: application/json`, not `*/*`; the device request still says `*/*`. Everything else is as before.
+- *Where tokens are stored.* A statement of its own reads and writes the secret in a new transaction, so it sees the newest version, and
+  an interrupt after the answer does not lose the tokens. In a transaction of the user, and for a secret that only this query can see,
+  it is the query's transaction. If another session changed the secret meanwhile, nothing is written: DuckDB 2.0.1 writes the file of a
+  persistent secret before it notices the conflict.
+- *What a refresh token was exchanged for* stays in memory (`Exchanges` in `oauth_tokens.cpp`), up to 256 exchanges and until the process ends or
+  logs out. So a rollback, a full disk or a secret created again with the old refresh token never leads to a second use.
+- *Refused or lost.* `acquire` does not send such a refresh token again; `quack_oauth_refresh` does, because the user asks for just that.
+  502 and 504 count as lost: a gateway sends them for a site that may have acted. Any other 5xx without tokens leaves the login as it is.
+- *`acquire` after a refused refresh token* also tries the device login, if there are no client credentials: the order of the table.
+- *A device login without a refresh token* erases the old one, which may be another user's. A client credentials login keeps it, as before.
+
 ## 6. Requests without a query
 
 - **Fetching keys in server-callback mode.** `Authenticate` runs in a scalar function that quack calls, so it has a context, but the
@@ -219,7 +234,7 @@ Decided for all extensions: this setting blocks every request, tokens and logins
 | 429 with `Retry-After` | an error | one repeat after the pause if it is short, else an error with the time |
 | Error texts | "did not return a valid response" | the same and the reason |
 | Token without `expires_in` | counts as expired; each `acquire` asks for a new one | the library's default: valid for 30 min |
-| `acquire` with a refresh token that the site refuses | fails for ever | tries client credentials, if the secret has them, else says to log in again |
+| `acquire` with a refresh token that the site refuses | fails for ever | tries client credentials, if the secret has them, else the device login, else says to log in again |
 | `EXPLAIN` or `PREPARE` of `quack_oauth_diagnose()` | sends a request | does not; the request runs with the query |
 | `quack_oauth_introspect_cache_s` | has no effect, always 30 s | question 4 |
 | DuckDB's HTTP log | empty | one entry per try, redacted |

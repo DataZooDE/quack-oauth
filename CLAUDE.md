@@ -319,15 +319,20 @@ Explicit baselines (consistent with the references above):
   `duckdb_httplib::Client` (not `SSLClient`) and throws
   `NotImplementedException` on POST/PUT/HEAD/DELETE. HTTPS + POST support
   is provided by `httpfs` registering its own `HTTPUtil` implementation.
-  So migrating `src/http_client_duckdb.cpp` to `HTTPUtil::Get(*context.db).Request(...)`
+  So sending with `HTTPUtil::Get(*context.db).Request(...)`
   would create a runtime dependency on `LOAD httpfs`. Since OAuth/OIDC
   endpoints are virtually always HTTPS + POST (token endpoint,
-  introspection, tokeninfo), we deliberately keep our own
-  `cpp-httplib`-backed `DuckdbHttpClient` and `RetryingHttpClient` rather
+  introspection, tokeninfo), all requests go through `datazoo-http`
+  (`src/http_send.cpp`; token requests: `src/oauth_tokens.cpp`) rather
   than introducing the httpfs precondition. Pattern reference for the
   HTTPUtil API (when we eventually do migrate, e.g. after R-N-X "make
   httpfs a hard dep") is `duckdb/src/main/extension/extension_install.cpp`
   lines 433-449.
+- **A function that writes a secret after a request must read it again.** The transaction of the statement sees the
+  secret as it was before; writing it back is a conflict or loses the change of somebody else, and DuckDB 2.0.1 writes the
+  file of a persistent secret before it notices the conflict. Use `OpenTokenSecret` / `UpdateTokenSecret`.
+- **Tests start every DuckDB with an empty `HOME`** (`Statements` does it): DuckDB loads the persistent secrets of whoever
+  runs them from `~/.duckdb/stored_secrets`, and a persistent test secret would land there.
 - **Pulling another DuckDB extension via `duckdb_extension_load(GIT_URL ...)`
   needs the target's submodules**: e.g. duckdb-quack's CMakeLists references
   `duckdb/third_party/httplib` as a relative path inside its own tree.
