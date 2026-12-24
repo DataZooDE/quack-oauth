@@ -4,7 +4,9 @@
 
 namespace duckdb {
 
+class ClientContext;
 class DBConfig;
+class Value;
 
 // Registers every `quack_oauth_*` extension setting against the DBConfig.
 //
@@ -19,5 +21,9 @@ class DBConfig;
 void RegisterQuackOauthSettings(DBConfig &config);
 
 int32_t GetJwksMinRefreshFloor();
+
+// Reads a setting of the database, for every setting a check depends on. A value of the session never counts: SET
+// SESSION is refused, but DuckDB 1.5 takes one before the extension is loaded and keeps it. False when it is NULL.
+bool ReadDatabaseSetting(ClientContext &context, const char *name, Value &out);
 
 } // namespace duckdb

@@ -10,6 +10,7 @@
 #include "duckdb/main/prepared_statement.hpp"
 #include "quack_oauth_state.hpp"
 #include "secret_accessor.hpp"
+#include "settings.hpp"
 
 namespace duckdb {
 
@@ -17,7 +18,7 @@ namespace duckdb {
 // when no SECRET is selected or the field is unset.
 static string LookupAuditTable(ClientContext &context) {
 	Value v;
-	if (!context.TryGetCurrentSetting("quack_oauth_server_secret_name", v) || v.IsNull()) {
+	if (!ReadDatabaseSetting(context, "quack_oauth_server_secret_name", v)) {
 		return "";
 	}
 	auto accessor = TryOpenSecret(context, v.ToString(), "quack_oauth_server");

@@ -16,6 +16,7 @@
 #include "audit.hpp"
 #include "http_client_duckdb.hpp"
 #include "idp_probe.hpp"
+#include "providers.hpp"
 #include "quack_oauth_state.hpp"
 #include "retry_http_client.hpp"
 #include "secret_accessor.hpp"
@@ -54,7 +55,7 @@ static void Append(std::ostringstream &os, const char *k, const string &v) {
 
 static string ReadSetting(ClientContext &context, const string &key) {
 	Value v;
-	if (!duckdb_compat::TryGetContextSetting(context, key, v) || v.IsNull())
+	if (!ReadDatabaseSetting(context, key.c_str(), v))
 		return "";
 	return v.ToString();
 }
@@ -147,6 +148,34 @@ static unique_ptr<FunctionData> DiagnoseBind(ClientContext &context, TableFuncti
 	}
 	const auto ring_cap = session.audit_ring.capacity();
 	guard.unlock();
+
+	// Which claims of a token the active configuration checks. An issuer or audience that is not set is not checked.
+	{
+		const auto secret_name = ReadSetting(context, "quack_oauth_server_secret_name");
+		const auto accessor = TryOpenSecret(context, secret_name, /*expected_type=*/nullptr);
+		string status = "unconfigured";
+		std::ostringstream detail;
+		if (accessor.kv != nullptr) {
+			const auto mode = ReadSetting(context, "quack_oauth_validation_mode");
+			const auto provider = quack_oauth::ProviderFromString(ReadSetting(context, "quack_oauth_provider"));
+			if (mode == "github_check" || (mode == "jwks" && provider == quack_oauth::ProviderId::Github)) {
+				// GitHub answers only for tokens of the configured app.
+				Append(detail, "app", "checked");
+				status = "ok";
+			} else {
+				const bool audience = !accessor.Get("audience").empty();
+				bool issuer = true;
+				if (mode != "tokeninfo") { // tokeninfo names no issuer
+					issuer = !accessor.Get("issuer").empty() ||
+					         !quack_oauth::ResolveProvider(provider, accessor.Get("tenant_or_realm")).issuer.empty();
+					Append(detail, "issuer", issuer ? "checked" : "not_checked");
+				}
+				Append(detail, "audience", audience ? "checked" : "not_checked");
+				status = issuer && audience ? "ok" : "warning";
+			}
+		}
+		data->rows.push_back({"token_checks", status, detail.str()});
+	}
 
 	// R-N-13 IdP reachability: live GET on jwks_uri (or introspection_endpoint
 	// when there's no JWKS, e.g. GitHub). No-op when there's no configured
@@ -430,7 +459,7 @@ void RegisterQuackOauthDiagnose(ExtensionLoader &loader) {
 		CreateTableFunctionInfo info(fn);
 		FunctionDescription desc;
 		desc.description = "Health and configuration snapshot for the quack_oauth extension. Returns one row "
-		                   "per component (extension, jwks_cache, decision_cache, session_principals, "
+		                   "per component (extension, jwks_cache, decision_cache, token_checks, session_principals, "
 		                   "recent_decisions) with a status and a free-form `detail` string of key=value "
 		                   "pairs. Use to verify that a freshly-loaded extension is configured and that the "
 		                   "caches behave (R-N-13).";

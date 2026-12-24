@@ -3,6 +3,7 @@
 // 2. Multi-key verification supports overlapping keys during IdP rotation (F1).
 // 3. A (kid, alg) pair with a usable candidate in the fetched JWKS is never negative-cached (F3, F4).
 // 4. Outbound JWKS HTTP fetches are rate-limited per kid and bounded globally across all paths (F2, F3, F7).
+// 5. A cached key is confirmed by the provider after an hour of use and not trusted after a day without that.
 
 #include "validator.hpp"
 
@@ -35,8 +36,13 @@ static bool AudienceMatches(const std::vector<std::string> &actual, const std::s
 }
 
 static bool SignatureMatchesCandidate(VerifyResult res) noexcept {
-	return res == VerifyResult::Ok || res == VerifyResult::Expired || res == VerifyResult::NotYetValid ||
-	       res == VerifyResult::WrongIssuer || res == VerifyResult::WrongAudience;
+	return res == VerifyResult::Ok || res == VerifyResult::Expired || res == VerifyResult::NoExpiry ||
+	       res == VerifyResult::NotYetValid || res == VerifyResult::WrongIssuer || res == VerifyResult::WrongAudience;
+}
+
+// Whether a token that ends at `exp` (0: it names no end) has ended by now, after the requests.
+static bool HasEnded(std::int64_t exp, const VerifyOptions &opts) {
+	return exp != 0 && opts.Now() - std::clamp<std::int64_t>(opts.clock_skew_s, 0, 3600) > exp;
 }
 
 static bool JwkMatchesTokenHeader(const Jwk &k, const std::string &token_alg) noexcept {
@@ -195,9 +201,9 @@ static bool CommitAndAudit(const std::string &kid, uint64_t reservation_id, cons
 
 // Design note: Sibling key ingestion is intentionally additive for existing cached kids:
 // OnPassiveFetchSuccess unions freshly observed key material into existing entries without
-// resetting their active reservation or changing fetched_at_s. If total keys exceed capacity
-// (kMaxKeysPerKid = 4), oldest cached keys are trimmed to preserve fresh material while
-// keeping active unrotated keys undisturbed.
+// resetting their active reservation or changing fetched_at_s (the keys seen again are confirmed). If total keys exceed
+// capacity (kMaxKeysPerKid = 4), oldest cached keys are trimmed to preserve fresh material while keeping active
+// unrotated keys undisturbed.
 static void IngestSiblingKeys(const std::unordered_map<std::string, std::vector<Jwk>> &keys_by_kid,
                               const std::string &target_kid, int64_t now_s, ValidateContext &ctx) {
 	std::unordered_set<std::string> present_kids;
@@ -421,13 +427,8 @@ std::size_t IngestJwksDocument(JwksCache &cache, std::string_view body, std::int
 	return stored;
 }
 
-VerifyResult ValidateToken(std::string_view token, const VerifyOptions &opts, ValidateContext &ctx,
-                           RefreshEvent *out_refresh) {
-	const auto parsed = ParseJwt(token);
-	if (!parsed) {
-		return VerifyResult::Malformed;
-	}
-
+static VerifyResult ValidateParsedToken(std::string_view token, const std::optional<JwtParsed> &parsed,
+                                        const VerifyOptions &opts, ValidateContext &ctx, RefreshEvent *out_refresh) {
 	if (IsForbiddenAlgorithm(parsed->alg) || !IsAlgorithmAllowed(parsed->alg, opts.allowed_algorithms)) {
 		return VerifyResult::DisallowedAlgorithm;
 	}
@@ -441,9 +442,12 @@ VerifyResult ValidateToken(std::string_view token, const VerifyOptions &opts, Va
 		const auto matching = MatchingKeys(first_lookup.keys, parsed->alg);
 		if (!matching.empty()) {
 			const auto cached_result = VerifyWithCachedKeys(token, matching, opts);
-			if (!IsCachedKeyUnusable(cached_result)) {
+			if (!IsCachedKeyUnusable(cached_result) &&
+			    !ctx.jwks_cache.RefreshDue(parsed->kid, opts.now_s, ctx.jwks_uri)) {
 				return cached_result;
 			}
+			// The key did not fit, or it is time to ask whether the provider still publishes it. Without an answer
+			// the cached key counts.
 			if (const auto refreshed = TryRefreshRotatedKid(token, parsed->kid, parsed->alg, opts, ctx, out_refresh)) {
 				return *refreshed;
 			}
@@ -534,13 +538,24 @@ VerifyResult ValidateToken(std::string_view token, const VerifyOptions &opts, Va
 	return VerifyAgainstCachedKid(token, parsed->alg, second_lookup.keys, opts);
 }
 
+VerifyResult ValidateToken(std::string_view token, const VerifyOptions &opts, ValidateContext &ctx,
+                           RefreshEvent *out_refresh) {
+	const auto parsed = ParseJwt(token);
+	if (!parsed) {
+		return VerifyResult::Malformed;
+	}
+	const auto result = ValidateParsedToken(token, parsed, opts, ctx, out_refresh);
+	// The keys may have come over the network, or after a wait for the lock: the token must still be valid now.
+	return result == VerifyResult::Ok && HasEnded(parsed->exp, opts) ? VerifyResult::Expired : result;
+}
+
 VerifyResult ValidateTokenViaTokeninfo(std::string_view token, const VerifyOptions &opts, TokeninfoContext &ctx,
                                        Principal *out_principal) {
 	if (token.empty()) {
 		return VerifyResult::Malformed;
 	}
 
-	const auto key = DecisionCache::KeyOf(std::string(token));
+	const auto key = DecisionCache::KeyOf({"tokeninfo", ctx.endpoint, "", "", ctx.expected_audience, token});
 	if (const auto cached = ctx.decision_cache.Lookup(key, opts.now_s)) {
 		if (out_principal != nullptr) {
 			*out_principal = *cached;
@@ -569,7 +584,7 @@ VerifyResult ValidateTokenViaTokeninfo(std::string_view token, const VerifyOptio
 	}
 
 	// Exp check with clock skew.
-	if (resp->exp > 0 && opts.now_s > resp->exp + opts.clock_skew_s) {
+	if (HasEnded(resp->exp, opts)) {
 		return VerifyResult::Expired;
 	}
 
@@ -588,7 +603,7 @@ VerifyResult ValidateTokenViaTokeninfo(std::string_view token, const VerifyOptio
 		}
 	}
 	p.exp = resp->exp;
-	ctx.decision_cache.Store(key, p, opts.now_s);
+	ctx.decision_cache.Store(key, p, opts.Now());
 	if (out_principal != nullptr) {
 		*out_principal = p;
 	}
@@ -602,8 +617,9 @@ VerifyResult ValidateTokenViaIntrospection(std::string_view token, const VerifyO
 	}
 
 	// Decision cache short-circuits the IdP round-trip (R-S-5, R-N-6 hot
-	// path target). Keyed on sha256(token); TTL was capped at exp on Store.
-	const auto key = DecisionCache::KeyOf(std::string(token));
+	// path target). Keyed on the token and this configuration; TTL was capped at exp on Store.
+	const auto key = DecisionCache::KeyOf(
+	    {"introspect", ctx.endpoint, ctx.client_id, ctx.expected_issuer, ctx.expected_audience, token});
 	if (const auto cached = ctx.decision_cache.Lookup(key, opts.now_s)) {
 		if (out_principal != nullptr) {
 			*out_principal = *cached;
@@ -635,6 +651,10 @@ VerifyResult ValidateTokenViaIntrospection(std::string_view token, const VerifyO
 	    !AudienceMatches(resp->audience, ctx.expected_audience)) {
 		return VerifyResult::WrongAudience;
 	}
+	// `active` should cover this; an answer that names an end in the past is refused all the same.
+	if (HasEnded(resp->exp, opts)) {
+		return VerifyResult::Expired;
+	}
 
 	Principal p;
 	p.subject = resp->subject;
@@ -657,7 +677,7 @@ VerifyResult ValidateTokenViaIntrospection(std::string_view token, const VerifyO
 	}
 	p.exp = resp->exp;
 
-	ctx.decision_cache.Store(key, p, opts.now_s);
+	ctx.decision_cache.Store(key, p, opts.Now());
 	if (out_principal != nullptr) {
 		*out_principal = p;
 	}

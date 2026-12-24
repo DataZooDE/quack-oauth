@@ -598,7 +598,8 @@ TEST_CASE("Validator: malformed token rejected before any cache access", "[valid
 
 TEST_CASE("Validator: tokeninfo cache hit returns cached Principal", "[validator][tokeninfo][cache-hit]") {
 	DecisionCache cache(64, 30);
-	const auto key = DecisionCache::KeyOf("opaque-token");
+	const auto key =
+	    DecisionCache::KeyOf({"tokeninfo", "https://oauth2.googleapis.com/tokeninfo", "", "", "", "opaque-token"});
 	Principal cached;
 	cached.subject = "cached-sub";
 	cached.issuer = "https://accounts.google.com";
@@ -620,7 +621,8 @@ TEST_CASE("Validator: tokeninfo cache hit returns cached Principal", "[validator
 
 TEST_CASE("Validator: introspection cache hit returns cached Principal", "[validator][introspect][cache-hit]") {
 	DecisionCache cache(64, 30);
-	const auto key = DecisionCache::KeyOf("opaque-token");
+	const auto key = DecisionCache::KeyOf(
+	    {"introspect", "https://idp.test/introspect", "client", "https://idp.test", "", "opaque-token"});
 	Principal cached;
 	cached.subject = "cached-sub";
 	cached.issuer = "https://idp.test";
@@ -2145,4 +2147,142 @@ TEST_CASE("IngestJwksDocument refuses documents without a usable signing key", "
 		CHECK_FALSE(error.empty());
 	}
 	CHECK(cache.Size() == 0);
+}
+
+TEST_CASE("Validator: a token without exp is refused without asking for keys again", "[validator][exp]") {
+	const auto &k = GetValidatorKey();
+	JwksCache cache(30);
+	cache.OnFetchSuccess(k.jwk.kid, {k.jwk}, 1699999000, kTestJwksUri);
+	FakeHttpClient http;
+	ValidateContext ctx {http, cache, kTestJwksUri};
+	const auto token = jwt::create<TraitsT>()
+	                       .set_key_id(k.jwk.kid)
+	                       .set_issuer("https://idp.test")
+	                       .set_audience("api://quack")
+	                       .sign(jwt::algorithm::rs256("", k.priv_pem, "", ""));
+	CHECK(ValidateToken(token, BaseOpts(), ctx) == VerifyResult::NoExpiry);
+	CHECK(http.call_count == 0);
+}
+
+// --- Age of cached signing keys: refreshed on use after an hour, not trusted for longer than a day -------------
+
+namespace {
+
+constexpr std::int64_t kFetched = 1700000000;
+constexpr std::int64_t kHour = 3600;
+constexpr std::int64_t kDay = 24 * kHour;
+
+struct KeyAgeFixture {
+	JwksCache cache {30};
+	FakeHttpClient http;
+	ValidateContext ctx {http, cache, kTestJwksUri};
+
+	// The first token fetches the keys; the provider then answers `document`, or nothing.
+	explicit KeyAgeFixture(const std::string &published) {
+		http.next_response = IHttpClient::Response {200, published};
+		REQUIRE(At(0) == VerifyResult::Ok);
+		REQUIRE(http.call_count == 1);
+		http.call_count = 0;
+	}
+	VerifyResult At(std::int64_t age, const TestKey &key = GetValidatorKey()) {
+		const auto now_s = kFetched + age;
+		return ValidateToken(Sign(key, now_s + 600, now_s), BaseOpts(now_s), ctx);
+	}
+};
+
+std::string JwksWithTwo(const Jwk &a, const Jwk &b) {
+	const auto first = JwksWith(a);
+	return first.substr(0, first.size() - 2) + "," + JwksWith(b).substr(std::string("{\"keys\":[").size());
+}
+
+} // namespace
+
+TEST_CASE("Validator: a cached key is confirmed by the provider after an hour of use", "[validator][key-age]") {
+	KeyAgeFixture f(JwksWith(GetValidatorKey().jwk));
+	CHECK(f.At(kHour - 1) == VerifyResult::Ok);
+	CHECK(f.http.call_count == 0);
+	CHECK(f.At(kHour) == VerifyResult::Ok);
+	CHECK(f.http.call_count == 1);
+	CHECK(f.At(kHour + 60) == VerifyResult::Ok);
+	CHECK(f.At(2 * kHour - 1) == VerifyResult::Ok);
+	CHECK(f.http.call_count == 1);
+}
+
+TEST_CASE("Validator: a key the provider withdrew is dropped after two refreshes", "[validator][key-age]") {
+	KeyAgeFixture f(JwksWith(GetValidatorKey().jwk));
+	f.http.next_response = IHttpClient::Response {200, JwksWith(GenerateValidatorKey("another-key").jwk)};
+	f.At(kHour);
+	CHECK(f.At(kHour + 30) != VerifyResult::Ok);
+	CHECK(f.At(kHour + 60) != VerifyResult::Ok);
+}
+
+TEST_CASE("Validator: a key replaced under its kid is dropped with the refresh", "[validator][key-age]") {
+	KeyAgeFixture f(JwksWith(GetValidatorKey().jwk));
+	const auto replacement = GenerateValidatorKey(GetValidatorKey().jwk.kid);
+	f.http.next_response = IHttpClient::Response {200, JwksWith(replacement.jwk)};
+	CHECK(f.At(kHour) == VerifyResult::InvalidSignature);
+	CHECK(f.At(kHour + 1, replacement) == VerifyResult::Ok);
+}
+
+TEST_CASE("Validator: a provider that is down locks nobody out for a day, and then the keys end",
+          "[validator][key-age]") {
+	KeyAgeFixture f(JwksWith(GetValidatorKey().jwk));
+	const auto good = f.http.next_response;
+	SECTION("no answer") {
+		f.http.next_response = std::nullopt;
+	}
+	SECTION("an error") {
+		f.http.next_response = IHttpClient::Response {503, ""};
+	}
+	SECTION("no document") {
+		f.http.next_response = IHttpClient::Response {200, "<html>maintenance</html>"};
+	}
+	bool always = true;
+	for (std::int64_t age = kHour; age < kDay; age += 60) {
+		always = always && f.At(age) == VerifyResult::Ok;
+	}
+	CHECK(always);
+	CHECK(f.http.call_count > 200);
+	CHECK(f.http.call_count <= 23 * 12); // one user in five minutes waits for the provider
+	CHECK(f.At(kDay) != VerifyResult::Ok);
+	f.http.next_response = good;
+	CHECK(f.At(kDay + 60) == VerifyResult::Ok);
+}
+
+TEST_CASE("Validator: one refresh confirms all keys of the document", "[validator][key-age]") {
+	const auto other = GenerateValidatorKey("another-key");
+	KeyAgeFixture f(JwksWithTwo(GetValidatorKey().jwk, other.jwk));
+	CHECK(f.At(kHour) == VerifyResult::Ok);
+	CHECK(f.http.call_count == 1);
+	CHECK(f.At(kHour + 10, other) == VerifyResult::Ok);
+	CHECK(f.http.call_count == 1);
+}
+
+TEST_CASE("Validator: a clock set back does not prolong the trust in a key", "[validator][key-age]") {
+	KeyAgeFixture f(JwksWith(GetValidatorKey().jwk));
+	f.http.next_response = std::nullopt;
+	CHECK(f.At(-kHour) == VerifyResult::Ok);
+	CHECK(f.http.call_count == 1);
+	CHECK(f.At(-kDay) != VerifyResult::Ok);
+}
+
+// --- The clock is read again after a request ---------------------------------------------------------------------
+
+TEST_CASE("Validator: a token that ends while the keys are fetched is refused", "[validator][clock]") {
+	std::int64_t now_s = 1700000000;
+	auto opts = BaseOpts(now_s);
+	opts.clock = [&] {
+		return now_s;
+	};
+	JwksCache cache(30);
+	FakeHttpClient http;
+	http.next_response = IHttpClient::Response {200, JwksWith(GetValidatorKey().jwk)};
+	http.on_get = [&] {
+		now_s += 20;
+	};
+	ValidateContext ctx {http, cache, kTestJwksUri};
+	// the skew is 60 s: one token ends 61 s before the answer, the other 60 s
+	CHECK(ValidateToken(Sign(GetValidatorKey(), now_s - 41, now_s - 600), opts, ctx) == VerifyResult::Expired);
+	CHECK(http.call_count == 1);
+	CHECK(ValidateToken(Sign(GetValidatorKey(), now_s - 60, now_s - 600), opts, ctx) == VerifyResult::Ok);
 }

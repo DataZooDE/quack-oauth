@@ -46,15 +46,14 @@ TEST_CASE("JwksCache: OnFetchSuccess makes subsequent lookups Hit", "[jwks][cach
 	CHECK(cache.Size() == 1);
 }
 
-TEST_CASE("JwksCache: cached entries never expire on hit", "[jwks][cache]") {
-	// Architecture section 6 "IdP outage" scenario: hits keep serving
-	// indefinitely; only misses are rate-limited.
+TEST_CASE("JwksCache: a cached key counts for a day", "[jwks][cache][key-age]") {
+	// Architecture section 6 "IdP outage": hits keep serving, but not without an end.
 	JwksCache cache(kRefresh);
 	const auto j = MakeRsaJwk("k1");
-	cache.OnFetchSuccess(j.kid, {j}, 0);
+	cache.OnFetchSuccess(j.kid, {j}, 1000);
 
-	const auto far_future = cache.Lookup("k1", 365L * 24 * 3600);
-	CHECK(far_future.status == JwksLookupStatus::Hit);
+	CHECK(cache.Lookup("k1", 1000 + 24 * 3600 - 1).status == JwksLookupStatus::Hit);
+	CHECK(cache.Lookup("k1", 1000 + 24 * 3600).status == JwksLookupStatus::Miss);
 }
 
 TEST_CASE("JwksCache: OnFetchMiss rate-limits subsequent fetches per R-S-4", "[jwks][cache][rate-limit]") {

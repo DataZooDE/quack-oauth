@@ -130,6 +130,22 @@ TEST_CASE("VerifyJwt: expired token is rejected", "[jwt][verify][exp]") {
 	CHECK(VerifyJwt(token, k.jwk, BaseOpts(1700000000)) == VerifyResult::Expired);
 }
 
+TEST_CASE("VerifyJwt: a token without exp is refused", "[jwt][verify][exp]") {
+	const auto &k = GetTestKey();
+	const auto sign = [&](const std::string &issuer) {
+		return jwt::create<TraitsT>()
+		    .set_issuer(issuer)
+		    .set_subject("alice")
+		    .set_audience("api://quack")
+		    .sign(jwt::algorithm::rs256("", k.priv_pem, "", ""));
+	};
+	CHECK(VerifyJwt(sign("https://idp.test"), k.jwk, BaseOpts()) == VerifyResult::NoExpiry);
+	CHECK(VerifyJwt(sign("https://other.test"), k.jwk, BaseOpts()) == VerifyResult::WrongIssuer);
+	auto broken = sign("https://idp.test");
+	broken[broken.size() - 10] = broken[broken.size() - 10] == 'A' ? 'B' : 'A';
+	CHECK(VerifyJwt(broken, k.jwk, BaseOpts()) == VerifyResult::InvalidSignature);
+}
+
 TEST_CASE("VerifyJwt: clock skew gives a token leeway past exp", "[jwt][verify][exp]") {
 	const auto &k = GetTestKey();
 	// Token exp = now - 30s; clock skew = 60s -> still Ok.

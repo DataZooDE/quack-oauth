@@ -24,16 +24,24 @@ DecisionCache::DecisionCache(std::size_t max_entries, std::int64_t default_ttl_s
     : max_entries_(max_entries == 0 ? 1 : max_entries), default_ttl_s_(default_ttl_s) {
 }
 
-std::string DecisionCache::KeyOf(std::string_view token) {
+std::string DecisionCache::KeyOf(std::initializer_list<std::string_view> fields) {
 	std::array<std::uint8_t, EVP_MAX_MD_SIZE> digest {};
 	unsigned int digest_len = 0;
 	EVP_MD_CTX *ctx = EVP_MD_CTX_new();
 	if (ctx == nullptr) {
 		return {};
 	}
+	bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1;
+	for (const auto field : fields) {
+		std::array<std::uint8_t, 8> length {};
+		for (std::size_t i = 0; i < length.size(); ++i) {
+			length[i] = static_cast<std::uint8_t>(static_cast<std::uint64_t>(field.size()) >> (8 * i));
+		}
+		ok = ok && EVP_DigestUpdate(ctx, length.data(), length.size()) == 1 &&
+		     EVP_DigestUpdate(ctx, field.data(), field.size()) == 1;
+	}
 	std::string out;
-	if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 && EVP_DigestUpdate(ctx, token.data(), token.size()) == 1 &&
-	    EVP_DigestFinal_ex(ctx, digest.data(), &digest_len) == 1 && digest_len == 32) {
+	if (ok && EVP_DigestFinal_ex(ctx, digest.data(), &digest_len) == 1 && digest_len == 32) {
 		out = HexEncode(digest.data(), digest_len);
 	}
 	EVP_MD_CTX_free(ctx);
@@ -41,6 +49,9 @@ std::string DecisionCache::KeyOf(std::string_view token) {
 }
 
 std::optional<Principal> DecisionCache::Lookup(const std::string &key, std::int64_t now_s) {
+	if (key.empty()) {
+		return std::nullopt;
+	}
 	const auto it = index_.find(key);
 	if (it == index_.end()) {
 		return std::nullopt;
@@ -57,6 +68,9 @@ std::optional<Principal> DecisionCache::Lookup(const std::string &key, std::int6
 }
 
 void DecisionCache::Store(const std::string &key, const Principal &principal, std::int64_t now_s) {
+	if (key.empty()) {
+		return;
+	}
 	std::int64_t ttl = default_ttl_s_;
 	if (principal.exp > 0) {
 		const auto remaining = principal.exp - now_s;

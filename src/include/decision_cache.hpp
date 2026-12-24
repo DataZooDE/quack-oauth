@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <list>
 #include <optional>
 #include <string>
@@ -25,10 +26,10 @@ struct Principal {
 	std::int64_t exp = 0;            // unix seconds
 };
 
-// Per-process decision cache keyed by SHA-256 of the raw token (R-N-2:
-// timing-safe; we never compare raw tokens). TTL is `min(default_ttl_s,
-// exp - now_s)` per R-S-9 / architecture section 5.2. LRU eviction once
-// `max_entries` is reached.
+// Per-process decision cache keyed by SHA-256 over the token and the
+// configuration that decided about it (R-N-2: timing-safe; we never compare raw
+// tokens). TTL is `min(default_ttl_s, exp - now_s)` per R-S-9 / architecture
+// section 5.2. LRU eviction once `max_entries` is reached.
 //
 // Pure-logic: no I/O, clock injected via `now_s` on every method. Thread
 // safety is a higher-slice concern (architecture section 8.4 wraps the
@@ -37,10 +38,12 @@ class DecisionCache {
 public:
 	DecisionCache(std::size_t max_entries, std::int64_t default_ttl_s);
 
-	// Hex-encoded SHA-256 of `token`. 64 lowercase hex characters. Exposed so
-	// callers can hash once and pass the key to both `Lookup` and `Store`,
-	// and so the hashing itself is unit-testable.
-	static std::string KeyOf(std::string_view token);
+	// The key of a decision: hex-encoded SHA-256 (64 lowercase characters) over
+	// `fields`, each preceded by its length, so two different lists never give
+	// the same input. The fields are everything the decision depends on: {mode,
+	// endpoint, client id, issuer, audience, token}. Empty when hashing failed;
+	// `Lookup` and `Store` ignore an empty key.
+	static std::string KeyOf(std::initializer_list<std::string_view> fields);
 
 	// Returns the cached Principal if `key` is present and its TTL window
 	// covers `now_s`; otherwise `nullopt` (and the expired entry, if any, is
