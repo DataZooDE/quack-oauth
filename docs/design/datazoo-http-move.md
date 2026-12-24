@@ -1,6 +1,6 @@
 # Moving quack-oauth to datazoo-http
 
-Status: design; packages 0 and 1 of section 11 begin. "Today" means commit 18ee564, which has the SIGPIPE patch.
+Status: design; packages 0 to 3 of section 11 are done. "Today" means commit 18ee564, which has the SIGPIPE patch.
 
 quack-oauth has its own small HTTP client and its own token requests. This document says what they do today, what replaces them, and
 what a user will notice. `datazoo-http` is the C++ library for HTTP and OAuth2 that our extensions share.
@@ -62,7 +62,7 @@ Pool and transports live as long as the process and are replaced in a forked chi
 |---|---|---|---|
 | signing keys, `validator.cpp:225` (refresh) and `:481` (unknown key) | GET `jwks_uri` | query thread, or a quack request thread, or the host's thread for a prefetch | read |
 | `introspect.cpp:99` | POST, Basic | query thread | read: RFC 7662 changes nothing |
-| `tokeninfo.cpp:56` | GET, **token in the query of the URL** | query thread | read |
+| `tokeninfo.cpp:56` | POST, token in the body (`access_token=`) | query thread | read |
 | `github_check.cpp:132` | POST, Basic, token in the JSON body | query thread | read |
 | `token_endpoint.cpp:97` client credentials | POST | query thread | read: at worst a second token |
 | `token_endpoint.cpp:131` refresh | POST | query thread | **once** |
@@ -139,7 +139,8 @@ For this the fetch belongs to a `HostCaller` with a deadline.
 
 **The clock.** `Exchange` measures with a steady clock. The validators keep their wall clock and its tests.
 
-**Tokens in addresses and texts.** Tokeninfo has the token in the URL. The library removes query values from log entries and the product
+**Tokens in addresses and texts.** Tokeninfo sends the token in the body, not in the URL. An
+address of the configuration may have a query all the same. The library removes query values from log entries and the product
 layer does the same for error texts. The body, the `Authorization` header and the answer are never put into a text. Tokens of users are
 not kept in a redactor that lives as long as the process: each request has its own.
 
@@ -245,7 +246,7 @@ Decided for all extensions: this setting blocks every request, tokens and logins
 | 6 | the library's limit of 64 MiB | not applicable; 1 MiB is set |
 | 7 | a governor per login, also for token requests | would come with the move; `at_once` for checks (section 4) |
 | 8 | an interrupted write that does not say what arrived | not applicable, except the refresh: its error says that the token may be used up |
-| 9 | secrets that follow a redirect or reach a log | not there. Tokeninfo has the token in its address, so the library's redaction is needed |
+| 9 | secrets that follow a redirect or reach a log | not there. An address of the configuration may carry a key in its query, so the library's redaction is needed |
 | 10 | a refused token that stays in use | **there**: `acquire_flow.cpp:42-46` |
 | 11 | pauses without `Retry-After` | **there**: `retry_http_client.cpp:20-47`, `server_callback.cpp:476-495` |
 | 12 | clean-up that waits for the governor | would come with the move; `at_once` for `SendToSelf` |

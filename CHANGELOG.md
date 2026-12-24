@@ -7,8 +7,28 @@
 - An identity provider that dropped a TLS connection ended the whole process without a
   message (SIGPIPE on Linux and macOS): login, refresh, device login and token checks now
   report an ordinary failure.
+- A token check ends with Ctrl-C and `max_execution_time`, also during the pause before its one
+  repeat. It takes at most 20 s; a provider that sent one byte at a time held it for ever.
+- A session that needs signing keys while another one fetches them waits for that request. It
+  was refused with `jwks_throttled` although its token was good.
+- After a refresh of a signing key that failed, the key counts only if it is still cached.
+- `quack_oauth_introspect_cache_s` works, from 0 (store nothing) to 300. It had no effect: a
+  decision always counted for 30 s.
+- `EXPLAIN` and `PREPARE` of `quack_oauth_diagnose()` send no request.
+- An answer of the provider that is larger than 1 MiB is refused.
 
 ### Breaking
+
+- **`SET enable_external_access = false` blocks the requests of token checks.** With cached
+  signing keys and stored decisions `quack_oauth_check_token`, `quack_oauth_authorize_sql` and
+  the native `AuthenticateQuackOauthSession` go on; if a request is needed they end with
+  `Permission Error: quack_oauth: <host> cannot be reached: enable_external_access is false in
+  this session`. `quack_oauth_diagnose()` shows the status `blocked`. Server-callback mode,
+  login, refresh and device login do not change with this entry.
+- An interrupted token check and one with an address that cannot be used are errors of the
+  statement, no longer `false`.
+- `SSL_CERT_FILE` names all certificates that token checks and `quack_oauth_diagnose()` trust;
+  the system's directory of certificates and `SSL_CERT_DIR` are not read in addition.
 
 - **Roles are kept apart from scopes.** The principal used to merge the token's scopes
   into its roles (server-callback mode: `scp` into `QuackOauthPrincipal::roles`) and its
@@ -28,6 +48,11 @@
 
 ### Added
 
+- Requests of token checks appear in DuckDB's HTTP log (`CALL enable_logging('HTTP')`), one entry
+  for each try, without headers and without the values of the query string. They obey a
+  `Retry-After` that fits into the 20 s, use a connection again, and name themselves
+  `quack-oauth/<version>`.
+- `quack_oauth_diagnose()` says why the identity provider was not reached (`reason=`).
 - `quack_oauth_diagnose()` has a row `token_checks`: `warning` when the active configuration
   checks no issuer or no audience.
 - **Stateless one-shot authorization (`quack_oauth_authorize_sql`)**:

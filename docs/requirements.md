@@ -118,7 +118,7 @@ Requirements use the convention **MUST / SHOULD / MAY** (RFC 2119).
   `introspection_endpoint` with `token=<at>` and the configured
   introspection client credentials, cache the result keyed by the
   token hash for up to `quack_oauth_introspect_cache_s` (default
-  30 s, capped at the token's remaining lifetime), and treat
+  30 s, 0 to 300 s, capped at the token's remaining lifetime), and treat
   `active=false` as a hard reject.
 - **R-S-6** The extension MUST expose a `current_principal()` table
   function returning subject, issuer, scopes, and a JSON blob of
@@ -303,8 +303,8 @@ defaults for issuer/JWKS/introspection/validation-mode.
 - **R-N-6** Per-request auth overhead (cached JWKS, cached
   introspection) SHOULD be < 100 µs on a modern x86 core.
 - **R-N-7** JWKS refresh and token-endpoint requests SHOULD complete
-  with default 5 s connect / 10 s read timeouts and one retry with
-  exponential backoff (1 s, 2 s).
+  with default 5 s connect / 10 s read timeouts and one repeat after
+  1 s or after a `Retry-After`. A token check takes at most 20 s in all.
 
 ### 6.3 Portability
 

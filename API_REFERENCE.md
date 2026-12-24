@@ -100,6 +100,12 @@ at `WARNING` level. Setup and environment errors (e.g. missing `quack_oauth_serv
 unrecognized secret, or plaintext guard violation without `quack_oauth_trust_plaintext`)
 throw standard DuckDB exceptions.
 
+A check that needs a request takes at most 20 s, with one repeat after a broken connection, a 5xx or a 429. Two
+outcomes say nothing about the token and are errors, not `false`: the query was interrupted (Ctrl-C,
+`max_execution_time`), and `enable_external_access` is `false` although a request is needed
+(`Permission Error: quack_oauth: <host> cannot be reached: enable_external_access is false in this session`). The
+native `AuthenticateQuackOauthSession` throws them, too, and then the session has no principal.
+
 ```sql
 SELECT quack_oauth_check_token('eyJhbGciOiJSUzI1NiIs...');
 ```
@@ -355,6 +361,7 @@ with a status and a `detail` string of `key=value` pairs:
 |-----------------------|---------------------------|------------------------|
 | `decision_cache`      | `empty` \| `warm`         | `entries=` |
 | `extension`           | `configured` \| `unconfigured` | `enabled= secret_name= validation_mode= provider=` |
+| `idp_reachability`    | `reachable` \| `unreachable` \| `blocked` \| `unconfigured` \| `unavailable_on_wasm` | `uri= http_status= reason=` |
 | `jwks_cache`          | `empty` \| `warm` \| `misses_only` | `entries= unknown_kids= min_refresh_s= min_refresh_floor= throttled= budget_throttled= kid_throttled= last_refresh_reason= last_throttled_at=` |
 | `recent_decisions`    | `empty` \| `active`       | `count=N/CAP accepted= rejected= allowed= denied= refreshed= refresh_noop= refresh_failed=` |
 | `session_principals`  | `empty` \| `active`       | `sessions=` |
@@ -363,6 +370,11 @@ with a status and a `detail` string of `key=value` pairs:
 `token_checks` is `warning` when the active server secret names no `issuer` or no `audience` (and the
 provider preset fills in none): tokens are then accepted whatever that claim says. In `introspect` mode
 both are compared only when the provider's answer contains them.
+
+`idp_reachability` sends one GET to `jwks_uri` (or `introspection_endpoint`) when the function runs, not
+when it is planned. `uri=` shows no values of a query string. `reason=` says why there was no answer; it is the last
+key and its value may contain spaces. The status is `blocked`, without a request, while
+`enable_external_access` is `false`.
 
 The `jwks_cache` detail string stably emits all 9 metrics across all states:
 - `entries`: Count of currently cached valid signing keys.
@@ -459,7 +471,7 @@ the first 8 hex characters of its SHA-256.
 | `token_rejected` | `unusable_key` | Key contents unparseable or curve unrecognised (e.g. malformed base64url or missing parameters). |
 | `token_rejected` | `unknown_kid` | Token `kid` was not found in the IdP's JWKS document. |
 | `token_rejected` | `no_matching_key` | Token algorithm or use did not match any active key for the `kid` in the JWKS document. |
-| `token_rejected` | `jwks_fetch_failed` | Outbound HTTP request to JWKS or introspection endpoint failed. |
+| `token_rejected` | `jwks_fetch_failed` | No usable answer from the JWKS or introspection endpoint. DuckDB's HTTP log (`CALL enable_logging('HTTP')`) says why. |
 | `token_rejected` | `jwks_throttled` | Transient rejection: outbound JWKS fetch throttled by either global budget window (2s) on cold miss or per-kid negative-cache cooldown (`quack_oauth_jwks_min_refresh_s`, default 30s). Inspect `quack_oauth_diagnose().jwks_cache` detail counters (`budget_throttled` vs `kid_throttled`) to determine whether retry applies after the 2-second global window or after `min_refresh_s`. |
 | `jwks_refresh` | `refresh_rotated` | IdP rotated key material under the same `kid`; fresh keys successfully ingested. |
 | `jwks_refresh` | `refresh_revoked` | Previously cached key for kid was removed from authoritative 200 JWKS response. |
@@ -634,7 +646,7 @@ All settings are global (SET applies to the whole database). The settings of a c
 | `quack_oauth_jwks_min_refresh_s`     | INTEGER | `30`        | Min seconds between JWKS refreshes per kid (R-S-4). Clamped to `[startup_floor, 3600]`; cannot be lowered below the process startup floor (default 30, override via `QUACK_OAUTH_JWKS_MIN_REFRESH_S`). `RESET GLOBAL quack_oauth_jwks_min_refresh_s` restores the configured startup floor. Fixed limits: 2s global fetch budget window and 4 keys cached per kid. |
 
 
-| `quack_oauth_introspect_cache_s`     | INTEGER | `30`        | Cache lifetime for `introspect`-mode decisions, capped at token `exp` (R-S-5). |
+| `quack_oauth_introspect_cache_s`     | INTEGER | `30`        | How long a positive answer of the provider about a token counts in the modes `introspect`, `tokeninfo` and `github_check`: 0 (not stored) to 300, at most until the token's `exp` (R-S-5). So long a withdrawn token may still be accepted. |
 | `quack_oauth_renew_skew_s`           | INTEGER | `60`        | Client refreshes the access token this many seconds before `expires_at` (R-C-2). |
 | `quack_oauth_policy_default`         | VARCHAR | `'deny'`    | Default decision when no `policy_table` rule matches: `allow` or `deny` (R-S-7). |
 | `quack_oauth_trust_plaintext`        | BOOLEAN | `false`     | Allow enabling auth without a TLS terminator (R-N-4). Disabled by default. |
