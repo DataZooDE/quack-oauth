@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -44,6 +45,12 @@ struct VerifyOptions {
 	// `std::chrono::system_clock::now()` -- the verifier must be deterministic
 	// under Catch2).
 	std::int64_t now_s = 0;
+	// Optional: the wall clock itself. A validator that asked the provider reads
+	// the time again afterwards, so the answer is judged by when it arrived.
+	std::function<std::int64_t()> clock;
+	std::int64_t Now() const {
+		return clock ? clock() : now_s;
+	}
 	// Allowed `alg` values. Empty means use the architecture default
 	// {RS256, RS384, RS512, ES256, ES384, EdDSA}. `none` and HS* are rejected unconditionally per
 	// R-S-3 regardless of this list.

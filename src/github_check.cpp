@@ -158,7 +158,7 @@ VerifyResult ValidateTokenViaGithubCheck(std::string_view token, const VerifyOpt
 	const auto principal = ParseGithubCheckResponse(resp->body);
 	if (!principal.has_value())
 		return VerifyResult::Malformed;
-	ctx.decision_cache.Store(key, *principal, opts.now_s);
+	ctx.decision_cache.Store(key, *principal, opts.Now());
 	if (out_principal != nullptr)
 		*out_principal = *principal;
 	return VerifyResult::Ok;

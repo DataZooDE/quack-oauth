@@ -2265,3 +2265,24 @@ TEST_CASE("Validator: a clock set back does not prolong the trust in a key", "[v
 	CHECK(f.http.call_count == 1);
 	CHECK(f.At(-kDay) != VerifyResult::Ok);
 }
+
+// --- The clock is read again after a request ---------------------------------------------------------------------
+
+TEST_CASE("Validator: a token that ends while the keys are fetched is refused", "[validator][clock]") {
+	std::int64_t now_s = 1700000000;
+	auto opts = BaseOpts(now_s);
+	opts.clock = [&] {
+		return now_s;
+	};
+	JwksCache cache(30);
+	FakeHttpClient http;
+	http.next_response = IHttpClient::Response {200, JwksWith(GetValidatorKey().jwk)};
+	http.on_get = [&] {
+		now_s += 20;
+	};
+	ValidateContext ctx {http, cache, kTestJwksUri};
+	// the skew is 60 s: one token ends 61 s before the answer, the other 60 s
+	CHECK(ValidateToken(Sign(GetValidatorKey(), now_s - 41, now_s - 600), opts, ctx) == VerifyResult::Expired);
+	CHECK(http.call_count == 1);
+	CHECK(ValidateToken(Sign(GetValidatorKey(), now_s - 60, now_s - 600), opts, ctx) == VerifyResult::Ok);
+}

@@ -567,6 +567,7 @@ quack_oauth::VerifyResult VerifyWithIssuer(QuackOauthServerState &state, IssuerR
 	opts.expected_audience = issuer.config.audience;
 	opts.clock_skew_s = state.config.clock_skew_s;
 	opts.now_s = now_s;
+	opts.clock = QuackOauthNowS;
 	opts.allowed_algorithms = AllowedAlgorithms();
 	const auto deadline = Clock::now() + std::chrono::milliseconds(std::max<int64_t>(0, state.config.jwks_wait_ms));
 

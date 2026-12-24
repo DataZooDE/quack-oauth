@@ -147,6 +147,9 @@ struct IntrospectContext {
 // Refresh failure or network error preserves the last-good cached keys without
 // mutating the cache; they count until kKeyMaxAgeSeconds after the provider last
 // published them.
+//
+// `opts.now_s` is the time for the cache; whether the token has ended is decided
+// by `opts.Now()` after the requests.
 VerifyResult ValidateToken(std::string_view token, const VerifyOptions &opts, ValidateContext &ctx,
                            RefreshEvent *out_refresh = nullptr);
 

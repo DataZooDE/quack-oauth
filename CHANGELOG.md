@@ -76,6 +76,11 @@
   issuer and audience and the token. After a change of the configuration, or with several server
   secrets in one database, a token is asked about again instead of being answered from a decision
   made under another configuration.
+- The time a token is judged by is read after the requests to the identity provider, and for
+  every row of a query, so a token that ends while the provider answers is refused.
+- When the listeners of a loaded quack cannot be listed, `quack_oauth_check_token` and
+  `AuthenticateQuackOauthSession` refuse the token instead of assuming there is no listener
+  without TLS. `quack_oauth_trust_plaintext = true` skips this check as before.
 - A token issued in the future (`iat`, or `nbf`, beyond `clock_skew_s`) is reported as not
   valid yet instead of expired: `VerifyResult::NotYetValid` / GW-A014 "the token is not
   valid yet (issued in the future)", whose fix text says the clocks of the gateway host

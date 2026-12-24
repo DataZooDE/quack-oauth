@@ -40,9 +40,9 @@ static bool SignatureMatchesCandidate(VerifyResult res) noexcept {
 	       res == VerifyResult::NotYetValid || res == VerifyResult::WrongIssuer || res == VerifyResult::WrongAudience;
 }
 
-// `exp` as the provider's answer gives it, 0 when it has none: whether the token has ended.
-static bool HasEnded(std::int64_t exp, const VerifyOptions &opts) noexcept {
-	return exp != 0 && opts.now_s - std::clamp<std::int64_t>(opts.clock_skew_s, 0, 3600) > exp;
+// Whether a token that ends at `exp` (0: it names no end) has ended by now, after the requests.
+static bool HasEnded(std::int64_t exp, const VerifyOptions &opts) {
+	return exp != 0 && opts.Now() - std::clamp<std::int64_t>(opts.clock_skew_s, 0, 3600) > exp;
 }
 
 static bool JwkMatchesTokenHeader(const Jwk &k, const std::string &token_alg) noexcept {
@@ -427,13 +427,8 @@ std::size_t IngestJwksDocument(JwksCache &cache, std::string_view body, std::int
 	return stored;
 }
 
-VerifyResult ValidateToken(std::string_view token, const VerifyOptions &opts, ValidateContext &ctx,
-                           RefreshEvent *out_refresh) {
-	const auto parsed = ParseJwt(token);
-	if (!parsed) {
-		return VerifyResult::Malformed;
-	}
-
+static VerifyResult ValidateParsedToken(std::string_view token, const std::optional<JwtParsed> &parsed,
+                                        const VerifyOptions &opts, ValidateContext &ctx, RefreshEvent *out_refresh) {
 	if (IsForbiddenAlgorithm(parsed->alg) || !IsAlgorithmAllowed(parsed->alg, opts.allowed_algorithms)) {
 		return VerifyResult::DisallowedAlgorithm;
 	}
@@ -543,6 +538,17 @@ VerifyResult ValidateToken(std::string_view token, const VerifyOptions &opts, Va
 	return VerifyAgainstCachedKid(token, parsed->alg, second_lookup.keys, opts);
 }
 
+VerifyResult ValidateToken(std::string_view token, const VerifyOptions &opts, ValidateContext &ctx,
+                           RefreshEvent *out_refresh) {
+	const auto parsed = ParseJwt(token);
+	if (!parsed) {
+		return VerifyResult::Malformed;
+	}
+	const auto result = ValidateParsedToken(token, parsed, opts, ctx, out_refresh);
+	// The keys may have come over the network, or after a wait for the lock: the token must still be valid now.
+	return result == VerifyResult::Ok && HasEnded(parsed->exp, opts) ? VerifyResult::Expired : result;
+}
+
 VerifyResult ValidateTokenViaTokeninfo(std::string_view token, const VerifyOptions &opts, TokeninfoContext &ctx,
                                        Principal *out_principal) {
 	if (token.empty()) {
@@ -597,7 +603,7 @@ VerifyResult ValidateTokenViaTokeninfo(std::string_view token, const VerifyOptio
 		}
 	}
 	p.exp = resp->exp;
-	ctx.decision_cache.Store(key, p, opts.now_s);
+	ctx.decision_cache.Store(key, p, opts.Now());
 	if (out_principal != nullptr) {
 		*out_principal = p;
 	}
@@ -671,7 +677,7 @@ VerifyResult ValidateTokenViaIntrospection(std::string_view token, const VerifyO
 	}
 	p.exp = resp->exp;
 
-	ctx.decision_cache.Store(key, p, opts.now_s);
+	ctx.decision_cache.Store(key, p, opts.Now());
 	if (out_principal != nullptr) {
 		*out_principal = p;
 	}

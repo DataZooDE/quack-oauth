@@ -322,6 +322,47 @@ class HardeningTests(unittest.TestCase):
                 self.use(db, secret, mode)
                 self.assertEqual(db.sql("client", row)[0], expected)
 
+    # --- The guard for listeners without TLS --------------------------------------------------------------------
+
+    def test_the_plaintext_guard_refuses_when_it_cannot_see_the_listeners(self):
+        idp = self.provider({"/check": {"active": True, "sub": "u"}})
+        db = self.database()
+        self.secret(db, "s", introspection_endpoint=idp.url + "/check")
+        self.use(db, "s", "introspect")
+        check = "SELECT quack_oauth_check_token('opaque-1')"
+        self.assertEqual(db.value("client", check), "true", "no quack, no listener")
+        db.sql("admin", "!listener quack:localhost:9494")
+        self.assertEqual(db.value("client", check), "true")
+        db.sql("admin", "!listener quack:example.test:9494")
+        self.assertIn("bound to a non-loopback host", db.error("client", check))
+        db.sql("client", "CREATE MACRO quack_server_list() AS TABLE SELECT 'quack:localhost' AS listen_uri")
+        self.assertIn("bound to a non-loopback host", db.error("client", check))
+        db.sql("client", "DROP MACRO TABLE quack_server_list")
+        db.sql("admin", "!listener fails")
+        self.assertIn("cannot list quack's listeners", db.error("client", check))
+        self.assertIn("cannot list quack's listeners", db.error("client", "!authenticate session-1 opaque-1"))
+        db.sql("admin", "SET quack_oauth_trust_plaintext = true")
+        self.assertEqual(db.value("client", check), "true")
+
+    # --- The time of the check is the time after the request ----------------------------------------------------
+
+    def test_a_token_that_ends_during_the_request_is_refused(self):
+        key = self.key()
+        db, idp = self.jwt_database(key)
+        db.sql("admin", "SET quack_oauth_clock_skew_s = 0")
+        idp.delay = 3
+        self.assertEqual(self.reason(db, key.token(sub="u", exp=int(time.time()) + 2)), "authn:expired")
+
+        end = {}
+        slow = self.provider({"/check": lambda token: (200, {"active": True, "sub": "u", "exp": end["at"]})})
+        slow.delay = 3
+        self.secret(db, "slow", introspection_endpoint=slow.url + "/check")
+        for mode in ("introspect", "tokeninfo"):
+            with self.subTest(mode):
+                self.use(db, "slow", mode)
+                end["at"] = int(time.time()) + 2
+                self.assertEqual(self.reason(db, f"opaque-{mode}"), "authn:expired")
+
 
 if __name__ == "__main__":
     unittest.main()

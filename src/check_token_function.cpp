@@ -439,8 +439,11 @@ static void WithValidationContext(ClientContext &context, Fn &&run) {
 	opts.expected_issuer = cfg.issuer;
 	opts.expected_audience = cfg.audience;
 	opts.clock_skew_s = cfg.clock_skew_s;
-	opts.now_s =
-	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+	opts.clock = []() -> int64_t {
+		return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
+		    .count();
+	};
+	opts.now_s = opts.clock();
 
 	auto &shared_state = GetQuackOauthState(context);
 	// R-N-7: wrap with one retry on transient failure (5xx / transport).
@@ -468,6 +471,7 @@ static void WithValidationContext(ClientContext &context, Fn &&run) {
 		};
 		run(opts.now_s, shared_state, guard, std::string(), throttled_events, [&](string &token_str) -> RowValidation {
 			RowValidation r;
+			opts.now_s = opts.clock(); // the rows before may have waited for the provider
 			r.outcome = quack_oauth::ValidateTokenViaIntrospection(token_str, opts, ictx, &r.principal);
 			r.have_principal = r.outcome == quack_oauth::VerifyResult::Ok;
 			return r;
@@ -481,6 +485,7 @@ static void WithValidationContext(ClientContext &context, Fn &&run) {
 		};
 		run(opts.now_s, shared_state, guard, std::string(), throttled_events, [&](string &token_str) -> RowValidation {
 			RowValidation r;
+			opts.now_s = opts.clock(); // the rows before may have waited for the provider
 			r.outcome = quack_oauth::ValidateTokenViaTokeninfo(token_str, opts, tctx, &r.principal);
 			r.have_principal = r.outcome == quack_oauth::VerifyResult::Ok;
 			return r;
@@ -495,6 +500,7 @@ static void WithValidationContext(ClientContext &context, Fn &&run) {
 		};
 		run(opts.now_s, shared_state, guard, std::string(), throttled_events, [&](string &token_str) -> RowValidation {
 			RowValidation r;
+			opts.now_s = opts.clock(); // the rows before may have waited for the provider
 			r.outcome = quack_oauth::ValidateTokenViaGithubCheck(token_str, opts, gctx, &r.principal);
 			r.have_principal = r.outcome == quack_oauth::VerifyResult::Ok;
 			return r;
@@ -503,6 +509,7 @@ static void WithValidationContext(ClientContext &context, Fn &&run) {
 		quack_oauth::ValidateContext vctx {http, shared_state.jwks_cache, cfg.jwks_uri};
 		run(opts.now_s, shared_state, guard, cfg.jwks_uri, throttled_events, [&](string &token_str) -> RowValidation {
 			RowValidation r;
+			opts.now_s = opts.clock(); // the rows before may have waited for the provider
 			quack_oauth::RefreshEvent refresh_event;
 			r.outcome = quack_oauth::ValidateToken(token_str, opts, vctx, &refresh_event);
 			if (!refresh_event.reason.empty()) {
@@ -595,21 +602,29 @@ static void ValidateChunk(Vector &tokens, idx_t count, Vector &result, ClientCon
 
 // R-N-4: refuse to validate a token over the wire when the active quack
 // listener is bound to a non-loopback host AND the operator has not
-// explicitly opted in via `quack_oauth_trust_plaintext = true`. The check
-// is best-effort: if quack isn't loaded, or the listener list query fails,
-// we assume no public surface exists and let the call through. (In the
-// real wire path, our check_token is only invoked by quack's auth thread,
-// which by construction means a listener is up.)
+// explicitly opted in via `quack_oauth_trust_plaintext = true`. Without quack
+// (its function quack_server_list does not exist) there is no listener. When
+// the listeners cannot be listed for another reason, the token is refused.
 static void EnforcePlaintextGuard(ClientContext &context) {
 	Value v;
-	if (context.TryGetCurrentSetting("quack_oauth_trust_plaintext", v) && !v.IsNull() && v.GetValue<bool>()) {
+	if (ReadDatabaseSetting(context, "quack_oauth_trust_plaintext", v) && v.GetValue<bool>()) {
 		return; // operator has opted into plaintext.
 	}
 
+	// Extensions register in system.main; the full name leaves out functions of the user's schemas.
 	Connection conn(*context.db);
-	auto result = conn.Query("SELECT listen_uri FROM quack_server_list()");
+	auto result = conn.Query("SELECT listen_uri FROM system.main.quack_server_list()");
 	if (result->HasError()) {
-		return; // quack isn't loaded, or no server is running. Nothing to guard.
+		auto known = conn.Query("SELECT 1 FROM system.main.duckdb_functions() WHERE database_name = 'system' "
+		                        "AND schema_name = 'main' AND function_name = 'quack_server_list'");
+		if (!known->HasError() && known->RowCount() == 0) {
+			return;
+		}
+		throw InvalidInputException("quack_oauth: refusing to validate a bearer token because it cannot list quack's "
+		                            "listeners, so whether one of them is bound to a non-loopback host is unknown: %s. "
+		                            "If TLS is terminated in front of them, `SET quack_oauth_trust_plaintext = true` "
+		                            "skips this check. (R-N-4)",
+		                            result->GetError());
 	}
 	for (auto &row : result->Collection().GetRows()) {
 		const auto uri_v = row.GetValue(0);
