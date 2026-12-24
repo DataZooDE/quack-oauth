@@ -18,7 +18,7 @@ namespace duckdb {
 struct NewTokens {
 	string access_token;
 	string expires_at;    // ISO 8601
-	string refresh_token; // empty: the secret keeps the one it has
+	string refresh_token; // may be empty
 };
 NewTokens MakeNewTokens(const datazoo::oauth2::TokenAnswer &answer);
 
@@ -60,7 +60,7 @@ private:
 
 // Which fields of the secret say whose tokens these are, besides the client.
 enum class TokenOwner {
-	CLIENT, // the client itself
+	CLIENT, // the client itself; a refresh token in the secret stays
 	USER    // who logged in: the refresh token has to be the one it was, or one that it was exchanged for
 };
 

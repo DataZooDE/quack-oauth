@@ -228,6 +228,8 @@ static string PutTokens(KeyValueSecret &now, const TokenSecret &opened, const Ne
 	now.secret_map["expires_at"] = Value(tokens.expires_at);
 	if (!tokens.refresh_token.empty()) {
 		now.secret_map["refresh_token"] = Value(tokens.refresh_token);
+	} else if (owner == TokenOwner::USER) {
+		now.secret_map.erase("refresh_token"); // of the login before
 	}
 	return string();
 }
