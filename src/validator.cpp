@@ -3,6 +3,7 @@
 // 2. Multi-key verification supports overlapping keys during IdP rotation (F1).
 // 3. A (kid, alg) pair with a usable candidate in the fetched JWKS is never negative-cached (F3, F4).
 // 4. Outbound JWKS HTTP fetches are rate-limited per kid and bounded globally across all paths (F2, F3, F7).
+// 5. A cached key is confirmed by the provider after an hour of use and not trusted after a day without that.
 
 #include "validator.hpp"
 
@@ -200,9 +201,9 @@ static bool CommitAndAudit(const std::string &kid, uint64_t reservation_id, cons
 
 // Design note: Sibling key ingestion is intentionally additive for existing cached kids:
 // OnPassiveFetchSuccess unions freshly observed key material into existing entries without
-// resetting their active reservation or changing fetched_at_s. If total keys exceed capacity
-// (kMaxKeysPerKid = 4), oldest cached keys are trimmed to preserve fresh material while
-// keeping active unrotated keys undisturbed.
+// resetting their active reservation or changing fetched_at_s (the keys seen again are confirmed). If total keys exceed
+// capacity (kMaxKeysPerKid = 4), oldest cached keys are trimmed to preserve fresh material while keeping active
+// unrotated keys undisturbed.
 static void IngestSiblingKeys(const std::unordered_map<std::string, std::vector<Jwk>> &keys_by_kid,
                               const std::string &target_kid, int64_t now_s, ValidateContext &ctx) {
 	std::unordered_set<std::string> present_kids;
@@ -446,9 +447,12 @@ VerifyResult ValidateToken(std::string_view token, const VerifyOptions &opts, Va
 		const auto matching = MatchingKeys(first_lookup.keys, parsed->alg);
 		if (!matching.empty()) {
 			const auto cached_result = VerifyWithCachedKeys(token, matching, opts);
-			if (!IsCachedKeyUnusable(cached_result)) {
+			if (!IsCachedKeyUnusable(cached_result) &&
+			    !ctx.jwks_cache.RefreshDue(parsed->kid, opts.now_s, ctx.jwks_uri)) {
 				return cached_result;
 			}
+			// The key did not fit, or it is time to ask whether the provider still publishes it. Without an answer
+			// the cached key counts.
 			if (const auto refreshed = TryRefreshRotatedKid(token, parsed->kid, parsed->alg, opts, ctx, out_refresh)) {
 				return *refreshed;
 			}

@@ -123,7 +123,8 @@ struct IntrospectContext {
 // Validate a JWT end-to-end via JWKS-local verification:
 //   1. Parse the token, extract `kid`.
 //   2. Look up the `kid` in the cache.
-//      - Hit: verify against the cached JWK. On InvalidSignature, reserve one
+//      - Hit: verify against the cached JWK. On InvalidSignature, or when the
+//        key was last seen at the provider over an hour ago, reserve one
 //        rate-limited refresh, fetch JWKS, test candidates for `kid` before
 //        mutating the cache, and commit on success. Concurrent valid tokens
 //        arriving while a refresh is in flight see InvalidSignature until the
@@ -144,7 +145,8 @@ struct IntrospectContext {
 // with the document. On a fetch that does not contain the target `kid`, the cache
 // records a miss so subsequent calls within the rate-limit window short-circuit.
 // Refresh failure or network error preserves the last-good cached keys without
-// mutating the cache.
+// mutating the cache; they count until kKeyMaxAgeSeconds after the provider last
+// published them.
 VerifyResult ValidateToken(std::string_view token, const VerifyOptions &opts, ValidateContext &ctx,
                            RefreshEvent *out_refresh = nullptr);
 

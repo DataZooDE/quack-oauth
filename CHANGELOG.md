@@ -57,6 +57,10 @@
 - **A JWT without `exp` is refused** (audit reason `no_expiry`) in `jwks` mode, and an
   introspection answer whose `exp` lies in the past beyond `quack_oauth_clock_skew_s` is refused
   (`expired`). An introspection or tokeninfo answer without `exp` is accepted as before.
+- **Cached signing keys have an age**: a key last seen at the identity provider over an hour ago
+  is confirmed on its next use, and a key not confirmed for 24 hours is not used any more. When
+  the provider does not answer, the cached keys stay in use until then. Applies to `jwks` mode
+  and to server-callback mode.
 - **`roles` claim: a scalar string is one role** (G4 review F1), as flapi reads it, so the
   same token gives the same roles on the SQL and the MCP door. An array keeps its string
   items; absent or any other type means no roles. A `roles: null` claim no longer makes the

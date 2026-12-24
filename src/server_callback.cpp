@@ -571,12 +571,15 @@ quack_oauth::VerifyResult VerifyWithIssuer(QuackOauthServerState &state, IssuerR
 	const auto deadline = Clock::now() + std::chrono::milliseconds(std::max<int64_t>(0, state.config.jwks_wait_ms));
 
 	// F10: the common case, a cached key: copy it under the lock, verify the signature without it.
+	// A key that is due for its hourly confirmation takes the shared path below; while a fetch runs the others go on.
 	vector<quack_oauth::Jwk> cached;
+	bool refresh_due = false;
 	{
 		std::lock_guard<std::mutex> guard(issuer.mu);
 		auto hit = issuer.jwks.Lookup(kid, now_s, issuer.config.jwks_uri);
 		if (hit.status == quack_oauth::JwksLookupStatus::Hit) {
 			cached = std::move(hit.keys);
+			refresh_due = !issuer.fetching && issuer.jwks.RefreshDue(kid, now_s, issuer.config.jwks_uri);
 		}
 	}
 	std::unique_lock<std::mutex> lock(issuer.mu, std::defer_lock);
@@ -590,7 +593,7 @@ quack_oauth::VerifyResult VerifyWithIssuer(QuackOauthServerState &state, IssuerR
 		const bool key_unusable = result == quack_oauth::VerifyResult::InvalidSignature ||
 		                          result == quack_oauth::VerifyResult::UnusableKey ||
 		                          result == quack_oauth::VerifyResult::NoMatchingKey;
-		if (!key_unusable) {
+		if (!key_unusable && !refresh_due) {
 			return result;
 		}
 		// Review F5: the cached keys did not verify it, so the issuer may have rotated the key material

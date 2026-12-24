@@ -13,6 +13,19 @@ void JwksCache::SetMinRefreshSeconds(std::int64_t min_refresh_s) {
 	min_refresh_s_ = std::clamp<std::int64_t>(min_refresh_s, 1, 3600);
 }
 
+// Seconds since the provider published the key. The clock may have been set back: the distance counts then too.
+static std::int64_t KeyAge(const Jwk &key, std::int64_t now_s) noexcept {
+	const auto age = now_s - key.confirmed_at_s;
+	return age < 0 ? -age : age;
+}
+
+static std::vector<Jwk> ConfirmedAt(std::vector<Jwk> keys, std::int64_t now_s) {
+	for (auto &key : keys) {
+		key.confirmed_at_s = now_s;
+	}
+	return keys;
+}
+
 void JwksCache::TrimToCap(Entry &entry) {
 	if (entry.keys.size() > kMaxKeysPerKid) {
 		entry.keys.resize(kMaxKeysPerKid);
@@ -37,9 +50,15 @@ JwksCache::FindMiss(const std::string &jwks_uri, const std::string &kid) const {
 JwksLookup JwksCache::Lookup(const std::string &kid, std::int64_t now_s, const std::string &jwks_uri) const {
 	if (const auto hit = FindHit(jwks_uri, kid); hit != hits_.end()) {
 		JwksLookup result;
-		result.status = JwksLookupStatus::Hit;
-		result.keys = hit->second.keys;
-		return result;
+		for (const auto &key : hit->second.keys) {
+			if (KeyAge(key, now_s) < kKeyMaxAgeSeconds) {
+				result.keys.push_back(key);
+			}
+		}
+		if (!result.keys.empty()) {
+			result.status = JwksLookupStatus::Hit;
+			return result;
+		}
 	}
 
 	JwksLookup result;
@@ -90,7 +109,7 @@ void JwksCache::OnFetchSuccess(const std::string &kid, const std::vector<Jwk> &k
 		if (!SameKeyMaterial(hit->second.keys, keys)) {
 			hit->second.current_reservation_id = 0;
 		}
-		hit->second.keys = keys;
+		hit->second.keys = ConfirmedAt(keys, now_s);
 		TrimToCap(hit->second);
 		hit->second.fetched_at_s = std::max(hit->second.fetched_at_s, now_s);
 		hit->second.consecutive_absent_count = 0;
@@ -102,7 +121,7 @@ void JwksCache::OnFetchSuccess(const std::string &kid, const std::vector<Jwk> &k
 
 	hit_lru_.push_front(cache_key);
 	Entry entry;
-	entry.keys = keys;
+	entry.keys = ConfirmedAt(keys, now_s);
 	TrimToCap(entry);
 	entry.fetched_at_s = now_s;
 	entry.last_refresh_attempt_s = now_s;
@@ -127,10 +146,11 @@ void JwksCache::OnPassiveFetchSuccess(const std::string &kid, const std::vector<
 		// Strictly additive: union new keys into existing entry without clearing reservation or changing fetched_at_s
 		// (F4). When over cap, drop oldest cached keys (from the front) so that freshly observed key material
 		// (appended to the back) is preserved under kMaxKeysPerKid.
-		for (const auto &k : keys) {
+		for (const auto &k : ConfirmedAt(keys, now_s)) {
 			bool exists = false;
-			for (const auto &existing : hit->second.keys) {
+			for (auto &existing : hit->second.keys) {
 				if (SameKeyMaterial(existing, k)) {
+					existing.confirmed_at_s = now_s;
 					exists = true;
 					break;
 				}
@@ -295,6 +315,22 @@ bool JwksCache::CanReserveRefresh(const std::string &kid, std::int64_t now_s, co
 	return now_s - hit->second.last_refresh_attempt_s >= min_refresh_s_;
 }
 
+bool JwksCache::RefreshDue(const std::string &kid, std::int64_t now_s, const std::string &jwks_uri) const {
+	const auto hit = FindHit(jwks_uri, kid);
+	if (hit == hits_.end() || !CanFetchJwks(now_s) || !CanReserveRefresh(kid, now_s, jwks_uri)) {
+		return false;
+	}
+	const auto &entry = hit->second;
+	const bool old = std::any_of(entry.keys.begin(), entry.keys.end(),
+	                             [&](const Jwk &key) { return KeyAge(key, now_s) >= kKeyRefreshAgeSeconds; });
+	if (!old) {
+		return false;
+	}
+	// A kid the provider left out once is looked at again as soon as the throttle allows (see RecordKidAbsent).
+	return entry.consecutive_absent_count > 0 || RelateClock(now_s, entry.last_refresh_attempt_s) == ClockRel::Reset ||
+	       now_s - entry.last_refresh_attempt_s >= kKeyRefreshRetrySeconds;
+}
+
 bool JwksCache::CommitRefresh(const std::string &kid, std::uint64_t reservation_id, const std::vector<Jwk> &keys,
                               std::int64_t now_s, const std::string &jwks_uri) {
 	if (reservation_id == 0 || keys.empty()) {
@@ -314,7 +350,7 @@ bool JwksCache::CommitRefresh(const std::string &kid, std::uint64_t reservation_
 
 	hit->second.current_reservation_id = 0;
 	hit->second.consecutive_absent_count = 0;
-	hit->second.keys = keys;
+	hit->second.keys = ConfirmedAt(keys, now_s);
 	TrimToCap(hit->second);
 	hit->second.fetched_at_s = now_s;
 	hit_lru_.erase(hit->second.lru_it);
