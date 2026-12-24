@@ -589,13 +589,16 @@ TEST_CASE("M2: VerifyBearerToken reuses cached JWKS, enforces claims/min_iat_s/r
 	// Thread-safety under concurrent calls
 	std::vector<std::thread> threads;
 	std::atomic<int> ok_count {0};
+	std::atomic<int> refused_count {0}; // Catch's macros are for the main thread only
 	for (int t = 0; t < 8; t++) {
 		threads.emplace_back([&] {
 			for (int i = 0; i < 25; i++) {
 				if (host->VerifyBearerToken(bob).ok) {
 					ok_count++;
 				}
-				CHECK_FALSE(host->VerifyBearerToken(valid).ok);
+				if (!host->VerifyBearerToken(valid).ok) {
+					refused_count++;
+				}
 			}
 		});
 	}
@@ -603,6 +606,7 @@ TEST_CASE("M2: VerifyBearerToken reuses cached JWKS, enforces claims/min_iat_s/r
 		th.join();
 	}
 	CHECK(ok_count.load() == 200);
+	CHECK(refused_count.load() == 200);
 	CHECK(jwks.hits.load() == 1);
 	CHECK(host->Sessions().empty());
 }

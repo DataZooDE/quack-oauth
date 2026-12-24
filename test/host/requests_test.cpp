@@ -366,16 +366,22 @@ TEST_CASE("the HTTP log has the requests without tokens, session ids and headers
 	}
 	CHECK(host->QuackSessionCount() == 0);
 	CHECK(host->Metrics().termination_undelivered_total == 0);
-	std::this_thread::sleep_for(Millis(100)); // the log entry of the last message
-	const auto log = HttpLog(*host);
+	auto log = HttpLog(*host);
+	for (int i = 0; i < 500 && Count(log, "/quack") < 3; i++) { // the entry of the last message may come a moment later
+		std::this_thread::sleep_for(Millis(10));
+		log = HttpLog(*host);
+	}
 	INFO(log);
 	CHECK(Count(log, jwks.Uri()) == 1);
 	CHECK(Count(log, "/quack") == 3); // the sentinel, CANCEL and DISCONNECT, each sent once
 	CHECK(Count(log, "'headers': {}") == 2 * 4);
 	CHECK(log.find(token) == string::npos);
 	string audit;
-	for (auto &record : audited.records) {
-		audit += record.detail + record.principal + "\n";
+	{
+		std::lock_guard<std::mutex> guard(audited.mu);
+		for (auto &record : audited.records) {
+			audit += record.detail + record.principal + "\n";
+		}
 	}
 	for (auto &id : connection_ids) {
 		CHECK(log.find(id) == string::npos);
