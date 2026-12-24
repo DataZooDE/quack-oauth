@@ -31,15 +31,15 @@ public:
 	RetryingHttpClient(IHttpClient &inner, int max_retries = 1,
 	                   std::chrono::milliseconds initial_delay = std::chrono::milliseconds(1000));
 
-	std::optional<Response> Get(std::string_view url) override;
-	std::optional<Response> Post(const PostRequest &req) override;
+	Answer Get(std::string_view url) override;
+	Answer Post(const PostRequest &req) override;
 
 	// Returns true iff the outcome warrants another attempt.
-	static bool ShouldRetry(const std::optional<Response> &r);
+	static bool ShouldRetry(const Answer &r);
 
 private:
 	template <typename CallFn>
-	std::optional<Response> RunWithRetries(CallFn &&call);
+	Answer RunWithRetries(CallFn &&call);
 
 	IHttpClient &inner_;
 	int max_retries_;

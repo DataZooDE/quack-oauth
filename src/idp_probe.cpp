@@ -25,6 +25,7 @@ IdpProbeResult ProbeIdpReachability(IHttpClient &http, std::string_view jwks_uri
 	if (!resp.has_value()) {
 		out.status = IdpProbeResult::Status::Unreachable;
 		out.http_status = 0;
+		out.reason = resp.Reason();
 		return out;
 	}
 	out.http_status = resp->status_code;

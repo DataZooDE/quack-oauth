@@ -25,8 +25,8 @@ public:
 	}
 	~DuckdbHttpClient() override = default;
 
-	std::optional<Response> Get(std::string_view url) override;
-	std::optional<Response> Post(const PostRequest &req) override;
+	Answer Get(std::string_view url) override;
+	Answer Post(const PostRequest &req) override;
 
 private:
 	std::chrono::milliseconds connect_timeout {5000};

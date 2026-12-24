@@ -17,14 +17,14 @@ RetryingHttpClient::RetryingHttpClient(IHttpClient &inner, int max_retries, std:
     : RetryingHttpClient(inner, max_retries, initial_delay, DefaultSleeper) {
 }
 
-bool RetryingHttpClient::ShouldRetry(const std::optional<Response> &r) {
+bool RetryingHttpClient::ShouldRetry(const Answer &r) {
 	if (!r.has_value())
 		return true; // transport failure
 	return r->status_code >= 500 && r->status_code <= 599;
 }
 
 template <typename CallFn>
-std::optional<IHttpClient::Response> RetryingHttpClient::RunWithRetries(CallFn &&call) {
+IHttpClient::Answer RetryingHttpClient::RunWithRetries(CallFn &&call) {
 	auto delay = initial_delay_;
 	auto result = call();
 	for (int i = 0; i < max_retries_; ++i) {
@@ -39,11 +39,11 @@ std::optional<IHttpClient::Response> RetryingHttpClient::RunWithRetries(CallFn &
 	return result;
 }
 
-std::optional<IHttpClient::Response> RetryingHttpClient::Get(std::string_view url) {
+IHttpClient::Answer RetryingHttpClient::Get(std::string_view url) {
 	return RunWithRetries([&]() { return inner_.Get(url); });
 }
 
-std::optional<IHttpClient::Response> RetryingHttpClient::Post(const PostRequest &req) {
+IHttpClient::Answer RetryingHttpClient::Post(const PostRequest &req) {
 	return RunWithRetries([&]() { return inner_.Post(req); });
 }
 

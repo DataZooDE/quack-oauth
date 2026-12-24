@@ -17,7 +17,7 @@ struct FakeHttp : public IHttpClient {
 	std::string last_url;
 	int get_calls = 0;
 
-	std::optional<Response> Get(std::string_view url) override {
+	Answer Get(std::string_view url) override {
 		last_url = std::string(url);
 		++get_calls;
 		return next_get;
@@ -74,4 +74,13 @@ TEST_CASE("ProbeIdpReachability: transport failure → Unreachable, status=0", "
 	const auto r = ProbeIdpReachability(http, "https://idp/jwks");
 	CHECK(r.status == IdpProbeResult::Status::Unreachable);
 	CHECK(r.http_status == 0);
+}
+
+TEST_CASE("ProbeIdpReachability: the reason why there is no answer is kept", "[idp-probe]") {
+	struct Refused : IHttpClient {
+		Answer Get(std::string_view) override {
+			return Answer::None("the connection was refused");
+		}
+	} http;
+	CHECK(ProbeIdpReachability(http, "https://idp/jwks").reason == "the connection was refused");
 }

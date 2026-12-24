@@ -20,11 +20,11 @@ struct ScriptedHttpClient : public IHttpClient {
 	std::size_t get_calls = 0;
 	std::size_t post_calls = 0;
 
-	std::optional<Response> Get(std::string_view) override {
+	Answer Get(std::string_view) override {
 		REQUIRE(get_calls < get_script.size());
 		return get_script[get_calls++];
 	}
-	std::optional<Response> Post(const PostRequest &) override {
+	Answer Post(const PostRequest &) override {
 		REQUIRE(post_calls < post_script.size());
 		return post_script[post_calls++];
 	}

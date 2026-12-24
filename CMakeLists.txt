@@ -109,6 +109,7 @@ set(PURE_SOURCES
     src/device_code.cpp
     src/env_overrides.cpp
     src/github_check.cpp
+    src/http_client.cpp
     src/idp_probe.cpp
     src/introspect.cpp
     src/jwks_cache.cpp

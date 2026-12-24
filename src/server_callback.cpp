@@ -471,8 +471,8 @@ class DeadlineHttpClient : public quack_oauth::IHttpClient {
 public:
 	explicit DeadlineHttpClient(Clock::time_point deadline_p) : deadline(deadline_p) {
 	}
-	std::optional<Response> Get(std::string_view url) override {
-		std::optional<Response> response;
+	Answer Get(std::string_view url) override {
+		Answer response;
 		for (int attempt = 0; attempt < 2; attempt++) {
 			auto left = Left();
 			if (left < std::chrono::milliseconds(50)) {
@@ -493,7 +493,7 @@ public:
 		}
 		return response; // the last answer (a 5xx), or none
 	}
-	std::optional<Response> Post(const PostRequest &) override {
+	Answer Post(const PostRequest &) override {
 		return std::nullopt; // the JWKS path only reads
 	}
 
@@ -508,11 +508,11 @@ private:
 // the cached keys did not settle it (a rotated key), and the caller takes the locked path instead.
 class NoNetworkHttpClient : public quack_oauth::IHttpClient {
 public:
-	std::optional<Response> Get(std::string_view) override {
+	Answer Get(std::string_view) override {
 		attempted = true;
 		return std::nullopt;
 	}
-	std::optional<Response> Post(const PostRequest &) override {
+	Answer Post(const PostRequest &) override {
 		attempted = true;
 		return std::nullopt;
 	}
@@ -528,13 +528,13 @@ public:
 	                       Clock::time_point deadline_p)
 	    : inner(inner_p), issuer(issuer_p), lock(lock_p), deadline(deadline_p) {
 	}
-	std::optional<Response> Get(std::string_view url) override {
+	Answer Get(std::string_view url) override {
 		if (!issuer.fetch_cv.wait_until(lock, deadline, [&] { return !issuer.fetching; })) {
 			return std::nullopt;
 		}
 		issuer.fetching = true;
 		lock.unlock();
-		std::optional<Response> response;
+		Answer response;
 		try {
 			QUACK_OAUTH_PAUSE("jwks.fetch");
 			response = inner.Get(url);
@@ -549,7 +549,7 @@ public:
 		issuer.fetch_cv.notify_all();
 		return response;
 	}
-	std::optional<Response> Post(const PostRequest &) override {
+	Answer Post(const PostRequest &) override {
 		return std::nullopt;
 	}
 

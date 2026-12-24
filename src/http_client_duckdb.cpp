@@ -99,7 +99,7 @@ static std::optional<quack_oauth::IHttpClient::Response> DoPost(Client &client, 
 	return out;
 }
 
-std::optional<quack_oauth::IHttpClient::Response> DuckdbHttpClient::Get(std::string_view url) {
+quack_oauth::IHttpClient::Answer DuckdbHttpClient::Get(std::string_view url) {
 	UrlParts u;
 	if (!ParseUrl(url, u)) {
 		return std::nullopt;
@@ -119,7 +119,7 @@ std::optional<quack_oauth::IHttpClient::Response> DuckdbHttpClient::Get(std::str
 	return std::nullopt;
 }
 
-std::optional<quack_oauth::IHttpClient::Response>
+quack_oauth::IHttpClient::Answer
 DuckdbHttpClient::Post(const quack_oauth::IHttpClient::PostRequest &req) {
 	UrlParts u;
 	if (!ParseUrl(req.url, u)) {

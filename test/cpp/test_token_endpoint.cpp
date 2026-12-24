@@ -15,10 +15,10 @@ class FakeHttpClient : public IHttpClient {
 public:
 	std::optional<Response> next_post_response;
 	std::optional<PostRequest> last_post;
-	std::optional<Response> Get(std::string_view) override {
+	Answer Get(std::string_view) override {
 		return std::nullopt;
 	}
-	std::optional<Response> Post(const PostRequest &r) override {
+	Answer Post(const PostRequest &r) override {
 		last_post = r;
 		return next_post_response;
 	}

@@ -261,7 +261,7 @@ public:
 	int post_call_count = 0;
 	std::function<void()> on_get;
 
-	std::optional<Response> Get(std::string_view url) override {
+	Answer Get(std::string_view url) override {
 		++call_count;
 		last_url = std::string(url);
 		if (on_get) {
@@ -270,7 +270,7 @@ public:
 		return next_response;
 	}
 
-	std::optional<Response> Post(const PostRequest &) override {
+	Answer Post(const PostRequest &) override {
 		++post_call_count;
 		return std::nullopt;
 	}
@@ -2119,11 +2119,11 @@ TEST_CASE("IngestJwksDocument stores every usable signing key per kid (JWKS pref
 
 	// a token signed with a prefetched key verifies without any network access
 	struct NoNetwork : IHttpClient {
-		std::optional<Response> Get(std::string_view) override {
+		Answer Get(std::string_view) override {
 			FAIL("no fetch expected after a prefetch");
 			return std::nullopt;
 		}
-		std::optional<Response> Post(const PostRequest &) override {
+		Answer Post(const PostRequest &) override {
 			return std::nullopt;
 		}
 	} none;

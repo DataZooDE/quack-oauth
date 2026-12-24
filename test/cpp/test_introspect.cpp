@@ -20,11 +20,11 @@ public:
 	std::optional<Response> next_post_response;
 	std::optional<PostRequest> last_post;
 
-	std::optional<Response> Get(std::string_view) override {
+	Answer Get(std::string_view) override {
 		++get_calls;
 		return std::nullopt;
 	}
-	std::optional<Response> Post(const PostRequest &req) override {
+	Answer Post(const PostRequest &req) override {
 		++post_calls;
 		last_post = req;
 		return next_post_response;
@@ -113,6 +113,7 @@ TEST_CASE("IntrospectToken: happy path POSTs with form body + Basic auth", "[int
 	CHECK(http.last_post->content_type == "application/x-www-form-urlencoded");
 	CHECK(http.last_post->basic_user == "quack-client");
 	CHECK(http.last_post->basic_pass == "shh");
+	CHECK(http.last_post->secrets == std::vector<std::string> {"raw.token.value"});
 	// Body is `token=<urlencoded>&token_type_hint=access_token`. The dots in
 	// our test token are unreserved per RFC 3986 -- pass through.
 	CHECK(http.last_post->body == "token=raw.token.value&token_type_hint=access_token");

@@ -303,7 +303,7 @@ public:
 	    : inner_(inner), guard_(guard) {
 	}
 
-	std::optional<Response> Get(std::string_view url) override {
+	Answer Get(std::string_view url) override {
 		guard_.unlock();
 		try {
 			auto result = inner_.Get(url);
@@ -315,7 +315,7 @@ public:
 		}
 	}
 
-	std::optional<Response> Post(const PostRequest &req) override {
+	Answer Post(const PostRequest &req) override {
 		guard_.unlock();
 		try {
 			auto result = inner_.Post(req);

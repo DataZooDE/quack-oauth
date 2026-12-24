@@ -95,6 +95,7 @@ std::optional<IntrospectionResponse> IntrospectToken(IHttpClient &http, const st
 	req.body = "token=" + UrlEncode(token) + "&token_type_hint=access_token";
 	req.basic_user = client_id;
 	req.basic_pass = client_secret;
+	req.secrets = {std::string(token)};
 
 	const auto resp = http.Post(req);
 	if (!resp.has_value() || resp->status_code != 200) {

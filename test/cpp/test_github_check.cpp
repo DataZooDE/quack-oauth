@@ -28,10 +28,10 @@ struct FakeHttp : public IHttpClient {
 	PostRequest last_post;
 	int post_calls = 0;
 
-	std::optional<Response> Get(std::string_view) override {
+	Answer Get(std::string_view) override {
 		return next_get;
 	}
-	std::optional<Response> Post(const PostRequest &req) override {
+	Answer Post(const PostRequest &req) override {
 		++post_calls;
 		last_post = req;
 		return next_post;
@@ -93,6 +93,7 @@ TEST_CASE("ValidateTokenViaGithubCheck: 200 OK populates Principal", "[github]")
 	// HTTP Basic with client_id:client_secret.
 	CHECK(http.last_post.basic_user == "Iv1.client");
 	CHECK(http.last_post.basic_pass == "github_app_secret");
+	CHECK(http.last_post.secrets == std::vector<std::string> {"gho_xyz"});
 
 	// Second call hits the decision cache -- no additional POST.
 	const int posts_before = http.post_calls;

@@ -50,6 +50,7 @@ std::optional<TokeninfoResponse> QueryTokeninfo(IHttpClient &http, const std::st
 	req.url = endpoint;
 	req.content_type = "application/x-www-form-urlencoded";
 	req.body = "access_token=" + UrlEncode(token);
+	req.secrets = {std::string(token)};
 	// Tokeninfo is unauthenticated (Google rejects Basic auth here).
 	// Leave basic_user / basic_pass empty.
 
