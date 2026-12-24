@@ -45,12 +45,8 @@ if(BUILD_UNITTESTS AND NOT EMSCRIPTEN)
   endif()
 endif()
 
-# DuckDB ships cpp-httplib (namespace `duckdb_httplib_openssl`) under its
-# third_party tree. Use it directly rather than adding a separate vcpkg dep,
-# matching `../erpl-web/CMakeLists.txt` precedent. Pure-logic targets
-# (Catch2 unit tests) intentionally do NOT get this include path -- only
-# the DUCKDB_SOURCES module `http_client_duckdb.cpp` uses it.
-# This dependency is in the pinned DuckDB source tree, not the extension.
+# The telemetry library uses the cpp-httplib that DuckDB ships (namespace `duckdb_httplib_openssl`). The extension's own
+# requests go through datazoo-http.
 include_directories("${CMAKE_SOURCE_DIR}/third_party/httplib")
 
 # Anonymous usage telemetry (shared library with ../erpl and ../erpl-web).
@@ -146,8 +142,7 @@ set(DUCKDB_WASM_SAFE_SOURCES
     src/tracing_log.cpp
 )
 
-# DuckDB-coupled sources that DO touch the network (duckdb_httplib_openssl
-# or rely on it via the validator). Compiled into native builds only; the
+# DuckDB-coupled sources that DO touch the network, through datazoo-http. Compiled into native builds only; the
 # matching Register* calls in quack_oauth_extension.cpp are guarded with
 # `#ifndef __EMSCRIPTEN__` so the wasm build links cleanly without them.
 set(DUCKDB_NATIVE_ONLY_SOURCES
@@ -155,7 +150,6 @@ set(DUCKDB_NATIVE_ONLY_SOURCES
     src/authorize_sql_function.cpp
     src/check_token_function.cpp
     src/device_login_function.cpp
-    src/http_client_duckdb.cpp
     src/http_send.cpp
     src/key_fetches.cpp
     src/login_function.cpp
