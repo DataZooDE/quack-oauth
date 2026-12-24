@@ -200,7 +200,7 @@ Decided for all extensions: this setting blocks every request, tokens and logins
 | login, refresh, device login, `acquire` when it needs a token | refused before anything is sent |
 | `check_token`, `authorize_sql`, `AuthenticateQuackOauthSession` when a request is needed | refused; with cached keys they work |
 | `quack_oauth_diagnose` | no request; the row says "external access is off" |
-| server-callback mode: signing keys | **question 1** |
+| server-callback mode: signing keys | refused, unless the C++ host allowed it for addresses that it fixed before serving (decided, question 1) |
 | `SendToSelf` | allowed: the process talks to its own listener, no data leaves it |
 
 ## 8. What a user notices
@@ -289,8 +289,8 @@ check the opaque tokens of one chunk in parallel, and renew signing keys in the 
 
 1. *Server-callback mode with `enable_external_access = false`.* The gateway host turns the setting off before `Start`, and
    `test_host_starts_with_external_access_off` requires that logins work then. Blocking the key fetch would lock everybody out.
-   Recommendation: the setting binds what SQL can trigger. Addresses that the C++ host fixed before serving stay allowed, through an
-   option of the host's configuration with a name and a comment, off by default, and listed in the changelog.
+   **Decided 2026-12-24:** the setting binds what SQL can trigger. Addresses that the C++ host fixed before serving stay allowed, through an
+   option of the host's configuration with a name and a comment, off by default, not reachable from SQL, and listed in the changelog.
 2. *Limit for a whole call*: 20 s for checks and logins? Recommendation: yes, and no setting until somebody needs one.
 3. *Token without `expires_in`*: 30 min, or ask again each time as today? Recommendation: 30 min; the function's result says the time.
 4. *`quack_oauth_introspect_cache_s`*: make it work or remove it? Recommendation: make it work, from 0 to 300 s.
