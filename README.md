@@ -237,7 +237,7 @@ make verify_readme             # verify README SQL snippets against the built ex
 
 Hit a bug or an IdP quirk? Please [open an issue](https://github.com/DataZooDE/quack-oauth/issues). Silence the daily interactive load banner with `SET datazoo_banner = false;` or `DATAZOO_NO_BANNER=1`.
 
-Anonymous usage telemetry (extension version, DuckDB version, OS, function name, salted machine hash — **no tokens, claims, SQL, secrets, or IdP URLs**) is enabled by default. Disable via `SET quack_oauth_telemetry_enabled = false;` or `export DATAZOO_DISABLE_TELEMETRY=1`. Policy: <https://erpl.io/telemetry>.
+Anonymous usage telemetry (extension version, DuckDB version, OS, function name, salted machine hash — **no tokens, claims, SQL, secrets, or IdP URLs**) is enabled by default. Disable via `SET quack_oauth_telemetry_enabled = false;` or `export DATAZOO_DISABLE_TELEMETRY=1`. Nothing is sent while `enable_external_access` is `false`. Policy: <https://erpl.io/telemetry>.
 
 ## License
 

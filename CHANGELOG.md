@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Telemetry obeys `enable_external_access = false`, and a telemetry server that hangs up no
+  longer ends the process (SIGPIPE on Linux and macOS).
 - An identity provider that dropped a TLS connection ended the whole process without a
   message (SIGPIPE on Linux and macOS): login, refresh, device login and token checks now
   report an ordinary failure.
