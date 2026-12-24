@@ -96,6 +96,7 @@ AdmitStatus SessionRegistry::ReserveAndBind(const std::string &id, const Session
 	entry.last_activity_ms = now_ms;
 	entry.state = SessionState::Bound;
 	entry.reason = TerminateReason::None;
+	entry.listed = false;
 	entry.in_flight = 0;
 	entries_.emplace(id, std::move(entry));
 	return AdmitStatus::Ok;
@@ -190,10 +191,12 @@ SweepPlan SessionRegistry::Plan(const SweepInput &in) {
 		auto &id = it->first;
 		auto &entry = it->second;
 		const bool live = in.live_ids.count(id) != 0;
+		entry.listed = entry.listed || live;
+		// authn binds before quack inserts the session, so a fresh entry may not be live yet
+		const bool in_grace = in.now_ms - entry.bound_ms <= bind_grace_ms;
 		if (entry.state == SessionState::Bound) {
 			if (!live) {
-				// authn binds before quack inserts the session, so a fresh BOUND entry may not be live yet
-				if (in.now_ms - entry.bound_ms > bind_grace_ms) {
+				if (!in_grace) {
 					if (entry.in_flight == 0) {
 						plan.reaped.emplace_back(id, entry);
 						it = entries_.erase(it);
@@ -218,7 +221,7 @@ SweepPlan SessionRegistry::Plan(const SweepInput &in) {
 		if (entry.state == SessionState::Terminating) {
 			if (live) {
 				plan.terminate.emplace_back(id, entry.reason);
-			} else {
+			} else if (entry.listed || !in_grace) {
 				plan.finish.push_back(id);
 			}
 		}

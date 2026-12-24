@@ -25,7 +25,8 @@ The host must:
    Do not expose the native authentication API through a SQL wrapper, and do not
    treat a client's own call to the authorization scalar as an enforcement hook.
 5. Reauthenticate only with the same session ID. Failed reauthentication removes
-   the old principal, including on configuration/transport failures. A different
+   the old principal, including on configuration/transport failures and in a transaction
+   that is already aborted. A different
    ID is rejected; create a fresh connection for another session.
 6. Destroy the session connection on disconnect or expiration. Do not pool or
    reuse an authenticated ClientContext for a different user.

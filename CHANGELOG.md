@@ -16,6 +16,10 @@
   decision always counted for 30 s.
 - `EXPLAIN` and `PREPARE` of `quack_oauth_diagnose()` send no request.
 - An answer of the provider that is larger than 1 MiB is refused.
+- `AuthenticateQuackOauthSession` in an explicit transaction that was already aborted kept the
+  old principal of the session. It is removed.
+- Server-callback mode: the statement of a session that was revoked during its login could get
+  GW-A012 instead of GW-A008. It was refused either way.
 
 ### Breaking
 

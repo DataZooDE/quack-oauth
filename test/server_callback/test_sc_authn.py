@@ -755,15 +755,19 @@ def test_a_session_whose_authn_was_slow_is_not_reaped_before_quack_lists_it(host
     assert whoami(c)
 
 
-def test_statement_on_a_session_revoked_during_authn_gets_a008(host, client, keycloak):
+@pytest.mark.parametrize("sweep", [True, False])
+def test_statement_on_a_session_revoked_during_authn_gets_a008(host, client, keycloak, sweep):
     """A session revoked between bind and quack's insert is TERMINATING: its statements are refused with
-    GW-A008 (§8: a terminating session answers "the session ended", no longer GW-A012)."""
+    GW-A008 (§8: a terminating session answers "the session ended", no longer GW-A012). The revoke wakes the
+    sweeper. If its tick came before quack's insert, it erased the entry, and the statement got GW-A012."""
     h = host("--sweep-ms", "600000")
     h.ok("arm authn.after_bind 0")
     c = client()
     wait = c.send_async({"op": "attach", "uri": h.uri, "token": keycloak.token("alice"), "alias": "gw"})
     assert h.ok("wait authn.after_bind 1 30000") == ""
     h.ok("revoke " + keycloak.principal(keycloak.token("alice")))  # entry -> TERMINATING before quack inserts
+    if sweep:
+        h.ok("sweep")  # a whole tick while quack does not list the connection
     h.ok("release authn.after_bind")
     r = wait()
     if r["ok"]:

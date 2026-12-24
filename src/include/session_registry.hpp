@@ -38,6 +38,7 @@ struct SessionEntry {
 	int64_t last_activity_ms = 0;
 	SessionState state = SessionState::Bound;
 	TerminateReason reason = TerminateReason::None;
+	bool listed = false; // a sweep has seen it in quack's list
 	// Statement-time handlers (gw_invoke, policy checks) inside a SAP call. A TERMINATING entry is
 	// kept until this drains to zero.
 	int in_flight = 0;
@@ -70,8 +71,9 @@ struct SweepInput {
 	std::set<std::string> lease_dead_ids;
 	int64_t idle_timeout_ms = 0; // 0 = no idle limit
 	int64_t interval_ms = 5000;
-	// How long a BOUND entry quack does not list yet is kept: authn binds before quack inserts the
-	// session, and a slow audit sink or a busy scheduler can stretch that past a sweep interval.
+	// How long an entry quack does not list yet is kept: authn binds before quack inserts the
+	// session, and a slow audit sink or a busy scheduler can stretch that past a sweep interval. Also
+	// a TERMINATING one, revoked meanwhile: without it the session's statements get GW-A012, not A008.
 	// 0 = max(2 * interval_ms, 5000).
 	int64_t bind_grace_ms = 0;
 };
@@ -79,7 +81,7 @@ struct SweepInput {
 struct SweepPlan {
 	// Entries in TERMINATING that quack still serves: the host runs termination steps 2-4.
 	std::vector<std::pair<std::string, TerminateReason>> terminate;
-	// TERMINATING entries quack no longer serves: the host erases each once it has drained.
+	// TERMINATING entries quack no longer serves (or has not listed within the bind grace): the host erases each once it has drained.
 	std::vector<std::string> finish;
 	// Ids quack serves with no registry entry at all: the host disconnects them.
 	std::vector<std::string> orphans;
