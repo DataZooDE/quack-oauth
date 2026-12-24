@@ -85,6 +85,16 @@ class TokenRequestCase(unittest.TestCase):
         self.secret(db, site, **values)
         return site, db
 
+    def gated(self, answer=None, **values):
+        """A site that answers when `go` is set, and a database with a secret for it."""
+        go, answer = threading.Event(), answer or Tokens()
+        self.addCleanup(go.set)
+
+        def wait(reply, request):
+            go.wait(30)
+            answer(reply, request)
+        return go, *self.ready(wait, **values)
+
     def described(self, db, name="c", session="admin"):
         """persistent, storage, scope, and the fields that are not redacted"""
         return db.sql(session, "SELECT persistent, storage, scope, regexp_replace(secret_string, "
@@ -199,6 +209,93 @@ class StoredTests(TokenRequestCase):
         self.assertEqual(db.value("client", "SELECT quack_oauth_acquire('c')"), "at-1")
         db.value("client", "SELECT quack_oauth_refresh('c')")
         self.assertEqual([fields(request)["refresh_token"] for request in site.requests], ["rt-0", "rt-1"])
+
+    def during(self, function, change, kind="", **values):
+        """Runs the function; `change(db, site)` happens while the site is asked. Answer of the function, site, db."""
+        go, site, db = self.gated(kind=kind, scope="a b", audience="x", refresh_token="rt-0", **values)
+        db.sql("client", f"!start SELECT {function}('c')")
+        site.wait_for_request()
+        change(db, site)
+        go.set()
+        return db._run("client", "!wait"), site, db
+
+    def test_other_fields_that_change_during_the_request_stay_changed(self):
+        for function in ("quack_oauth_login", "quack_oauth_refresh"):
+            for kind in ("TEMPORARY", "PERSISTENT"):
+                with self.subTest(function=function, kind=kind):
+                    (answer, _), site, db = self.during(function, lambda db, site: self.secret(
+                        db, site, kind=kind, scope="a b", audience="y", client_secret="new", refresh_token="rt-0"),
+                                                        kind=kind)
+                    self.assertEqual(answer, "ok")
+                    self.assertIn("audience=y", self.described(db)[0][3])
+                    self.assertEqual(db.value("other", "SELECT quack_oauth_acquire('c')"), "at-1")
+                    db.value("other", "SELECT quack_oauth_login('c')")
+                    self.assertEqual(site.requests[-1].headers["authorization"],
+                                     "Basic " + base64.b64encode(b"app:new").decode())
+
+    def test_a_secret_with_another_login_is_not_overwritten(self):
+        changes = {
+            "client": ("another client_id", {"client_id": "other"}),
+            "endpoint": ("another token_endpoint", {"token_endpoint": "https://other.test/token"}),
+            "scope": ("another scope", {"scope": "c"}),
+            "user": ("another login", {"refresh_token": "rt-other"}),
+            "nobody": ("another login", {"refresh_token": None}),
+        }
+        for function in ("quack_oauth_login", "quack_oauth_refresh"):
+            for kind in ("TEMPORARY", "PERSISTENT"):
+                for name, (what, change) in changes.items():
+                    if function == "quack_oauth_login" and what == "another login":
+                        continue  # the client is the login
+                    with self.subTest(function=function, kind=kind, change=name):
+                        values = {"scope": "a b", "refresh_token": "rt-0", "access_token": "at-other",
+                                  "expires_at": "2099-01-01T00:00:00Z", **change}
+                        (answer, rows), site, db = self.during(
+                            function, lambda db, site: self.secret(db, site, kind=kind, **values), kind=kind)
+                        self.assertEqual((answer, rows[0]), ("error",
+                            f"Invalid Input Error: {function}: SECRET 'c' was changed during the request and now has "
+                            f"{what}: the new tokens were not stored"))
+                        self.assertEqual(db.value("other", "SELECT quack_oauth_acquire('c')"), "at-other")
+                        if kind == "PERSISTENT":  # and its file
+                            again = self.database(home=db.home.name)
+                            self.assertEqual(again.value("admin", "SELECT quack_oauth_acquire('c')"), "at-other")
+
+    def test_a_secret_that_is_dropped_stays_dropped(self):
+        for function in ("quack_oauth_login", "quack_oauth_refresh"):
+            with self.subTest(function):
+                (answer, rows), site, db = self.during(function, lambda db, site: db.sql("admin", "DROP SECRET c"))
+                self.assertEqual((answer, rows[0]), ("error", f"Invalid Input Error: {function}: SECRET 'c' was dropped "
+                                                              "during the request: the new tokens were not stored"))
+                self.assertEqual(self.described(db), [])
+
+    def test_a_replaced_secret_in_a_transaction(self):
+        go, site, db = self.gated(kind="PERSISTENT", refresh_token="rt-0")
+        db.sql("client", "BEGIN")
+        db.sql("client", "!start SELECT quack_oauth_login('c')")
+        site.wait_for_request()
+        self.secret(db, site, kind="PERSISTENT", client_id="other", access_token="at-other",
+                    expires_at="2099-01-01T00:00:00Z")
+        go.set()
+        self.assertEqual(db.error("client", "!wait"),
+                         "Invalid Input Error: quack_oauth_login: SECRET 'c' was changed during the request and now has "
+                         "another client_id: the new tokens were not stored")
+        db.sql("client", "ROLLBACK")
+        for database in (db, self.database(home=db.home.name)):
+            self.assertEqual(database.value("other", "SELECT quack_oauth_acquire('c')"), "at-other")
+
+    def test_a_secret_of_the_own_transaction(self):
+        site, db = self.site(), self.database()
+        db.sql("client", "BEGIN")
+        self.secret(db, site, session="client")
+        db.value("client", "SELECT quack_oauth_login('c')")
+        self.assertEqual(db.value("client", "SELECT quack_oauth_acquire('c')"), "at-1")
+        db.sql("client", "COMMIT")
+        self.assertEqual(db.value("other", "SELECT quack_oauth_acquire('c')"), "at-1")
+        self.assertEqual(len(site.requests), 1)
+
+    def test_several_calls_in_one_statement(self):
+        site, db = self.ready(refresh_token="rt-0")
+        db.sql("client", "SELECT quack_oauth_refresh(name) FROM (VALUES ('c'), ('c'), ('c')) t(name)")
+        self.assertEqual([fields(request)["refresh_token"] for request in site.requests], ["rt-0", "rt-1", "rt-2"])
 
 
 if __name__ == "__main__":

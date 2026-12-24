@@ -2,6 +2,12 @@
 
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database.hpp"
+
+#include "duckdb_compat.hpp"
+
+#include <mutex>
 
 namespace duckdb {
 
@@ -54,18 +60,82 @@ SecretAccessor TryOpenSecret(ClientContext &context, const string &secret_name, 
 	return SecretAccessor {std::move(entry), kv};
 }
 
-void PersistTokenFields(ClientContext &context, const SecretAccessor &accessor, const string &access_token,
-                        const string &expires_at_iso8601, const string &refresh_token) {
-	KeyValueSecret updated(*accessor.kv);
-	updated.secret_map["access_token"] = Value(access_token);
-	updated.secret_map["expires_at"] = Value(expires_at_iso8601);
-	if (!refresh_token.empty()) {
-		updated.secret_map["refresh_token"] = Value(refresh_token);
+// A transaction of its own, which sees what is committed now and commits what `work` changes.
+static void WithNewTransaction(ClientContext &context, const std::function<void(CatalogTransaction)> &work) {
+	Connection conn(*context.db);
+	conn.context->RunFunctionInTransaction(
+	    [&]() { work(CatalogTransaction::GetSystemCatalogTransaction(*conn.context)); });
+}
+
+static SecretAccessor FindVersion(CatalogTransaction transaction, const SecretAccessor &like) {
+	auto &secret_manager = SecretManager::Get(transaction.GetContext());
+	auto entry = secret_manager.GetSecretByName(transaction, duckdb_compat::Str(like.kv->GetName()),
+	                                            duckdb_compat::Str(like.entry->storage_mode));
+	const auto *kv = entry ? dynamic_cast<const KeyValueSecret *>(entry->secret.get()) : nullptr;
+	if (!kv || kv->GetType() != like.kv->GetType()) {
+		return {};
 	}
-	auto &secret_manager = SecretManager::Get(context);
-	auto txn = CatalogTransaction::GetSystemCatalogTransaction(context);
-	secret_manager.RegisterSecret(txn, make_uniq<KeyValueSecret>(updated), OnCreateConflict::REPLACE_ON_CONFLICT,
-	                              accessor.entry->persist_type, accessor.entry->storage_mode);
+	return SecretAccessor {std::move(entry), kv};
+}
+
+static SecretAccessor FindCommitted(ClientContext &context, const SecretAccessor &like) {
+	SecretAccessor found;
+	WithNewTransaction(context, [&](CatalogTransaction transaction) { found = FindVersion(transaction, like); });
+	return found;
+}
+
+static string AllFields(const SecretAccessor &accessor) {
+	return accessor.kv ? accessor.kv->ToString(SecretDisplayType::UNREDACTED) : string();
+}
+
+TokenSecret OpenTokenSecret(ClientContext &context, const string &secret_name, const char *function) {
+	TokenSecret opened;
+	static_cast<SecretAccessor &>(opened) = OpenSecret(context, secret_name, "quack_oauth", function);
+	auto committed = FindCommitted(context, opened);
+	if (context.transaction.IsAutoCommit() && committed.kv) {
+		static_cast<SecretAccessor &>(opened) = std::move(committed);
+	} else {
+		opened.in_query = true;
+		opened.committed = AllFields(committed);
+	}
+	return opened;
+}
+
+void UpdateTokenSecret(ClientContext &context, const TokenSecret &opened, const char *function,
+                       const std::function<void(KeyValueSecret &)> &change) {
+	const auto dropped = [&]() {
+		return InvalidInputException("%s: SECRET '%s' was dropped during the request: the new tokens were not stored",
+		                             function, duckdb_compat::Str(opened.kv->GetName()));
+	};
+	static std::mutex one_update; // two at the same time would be a conflict of their transactions
+	std::lock_guard<std::mutex> guard(one_update);
+	const auto update = [&](CatalogTransaction transaction) {
+		const auto now = FindVersion(transaction, opened);
+		if (!now.kv) {
+			throw dropped();
+		}
+		auto updated = make_uniq<KeyValueSecret>(*now.kv);
+		change(*updated);
+		SecretManager::Get(context).RegisterSecret(transaction, std::move(updated),
+		                                           OnCreateConflict::REPLACE_ON_CONFLICT, now.entry->persist_type,
+		                                           now.entry->storage_mode);
+	};
+	if (!opened.in_query) {
+		WithNewTransaction(context, update);
+		return;
+	}
+	const auto committed = FindCommitted(context, opened);
+	if (AllFields(committed) != opened.committed) { // before the conflict, which comes after a file was written
+		if (!committed.kv) {
+			throw dropped();
+		}
+		auto changed = *committed.kv;
+		change(changed); // knows a better reason, perhaps
+		throw InvalidInputException("%s: SECRET '%s' was changed by another session during the request: the new tokens "
+		                            "were not stored",
+		                            function, duckdb_compat::Str(opened.kv->GetName()));
+	}
+	update(CatalogTransaction::GetSystemCatalogTransaction(context));
 }
 
 } // namespace duckdb

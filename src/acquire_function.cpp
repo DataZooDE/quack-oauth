@@ -62,7 +62,7 @@ static int64_t ParseIso8601ToUnixSeconds(const string &iso) {
 }
 
 static quack_oauth::ClientSecretView LoadClientSecretView(ClientContext &context, const string &secret_name) {
-	auto accessor = OpenSecret(context, secret_name, "quack_oauth", "quack_oauth_acquire");
+	auto accessor = OpenTokenSecret(context, secret_name, "quack_oauth_acquire");
 	quack_oauth::ClientSecretView v;
 	v.access_token = accessor.Get("access_token");
 	v.expires_at_unix_s = ParseIso8601ToUnixSeconds(accessor.Get("expires_at"));

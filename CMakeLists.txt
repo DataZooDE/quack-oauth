@@ -162,6 +162,7 @@ set(DUCKDB_NATIVE_ONLY_SOURCES
     src/key_fetches.cpp
     src/login_function.cpp
     src/logout_function.cpp
+    src/oauth_tokens.cpp
     src/refresh_function.cpp
 )
 

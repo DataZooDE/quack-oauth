@@ -16,9 +16,9 @@
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 
 #include "http_client_duckdb.hpp"
+#include "oauth_tokens.hpp"
 #include "platform_time.hpp"
 #include "retry_http_client.hpp"
-#include "secret_accessor.hpp"
 #include "telemetry.hpp"
 #include "token_endpoint.hpp"
 #include "quack_oauth_banner.hpp"
@@ -29,7 +29,7 @@ namespace duckdb {
 using quack_oauth::FormatUtcIso8601;
 
 string DoRefresh(ClientContext &context, const string &secret_name) {
-	auto accessor = OpenSecret(context, secret_name, "quack_oauth", "quack_oauth_refresh");
+	auto accessor = OpenTokenSecret(context, secret_name, "quack_oauth_refresh");
 
 	const auto token_endpoint = accessor.Get("token_endpoint");
 	const auto client_id = accessor.Get("client_id");
@@ -62,9 +62,10 @@ string DoRefresh(ClientContext &context, const string &secret_name) {
 
 	// Persist on the SECRET. R-C-5: refresh_tokens are persisted via the
 	// SecretManager, never to a separate file. Empty refresh_token means
-	// the IdP didn't rotate -- PersistTokenFields keeps the existing one.
+	// the IdP didn't rotate -- StoreTokens keeps the existing one.
 	const auto expires_at_iso = FormatUtcIso8601(expires_at);
-	PersistTokenFields(context, accessor, tok->access_token, expires_at_iso, tok->refresh_token);
+	StoreTokens(context, accessor, "quack_oauth_refresh", {tok->access_token, expires_at_iso, tok->refresh_token},
+	            TokenOwner::USER);
 	return expires_at_iso;
 }
 

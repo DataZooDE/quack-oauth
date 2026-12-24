@@ -19,9 +19,9 @@
 
 #include "device_code.hpp"
 #include "http_client_duckdb.hpp"
+#include "oauth_tokens.hpp"
 #include "platform_time.hpp"
 #include "retry_http_client.hpp"
-#include "secret_accessor.hpp"
 #include "telemetry.hpp"
 #include "quack_oauth_banner.hpp"
 #include "duckdb_compat.hpp"
@@ -41,7 +41,7 @@ static void EmitUserNotice(const quack_oauth::DeviceAuthorizationResponse &auth)
 }
 
 string DoDeviceLoginImpl(ClientContext &context, const string &secret_name) {
-	auto accessor = OpenSecret(context, secret_name, "quack_oauth", "quack_oauth_device_login");
+	auto accessor = OpenTokenSecret(context, secret_name, "quack_oauth_device_login");
 
 	const auto device_endpoint = accessor.Get("device_authorization_endpoint");
 	const auto token_endpoint = accessor.Get("token_endpoint");
@@ -95,8 +95,8 @@ string DoDeviceLoginImpl(ClientContext &context, const string &secret_name) {
 			    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
 			        .count();
 			const auto expires_at_iso = FormatUtcIso8601(now + poll.tokens->expires_in);
-			PersistTokenFields(context, accessor, poll.tokens->access_token, expires_at_iso,
-			                   poll.tokens->refresh_token);
+			StoreTokens(context, accessor, "quack_oauth_device_login",
+			            {poll.tokens->access_token, expires_at_iso, poll.tokens->refresh_token}, TokenOwner::USER);
 			return expires_at_iso;
 		}
 		case quack_oauth::DevicePollOutcome::Denied:

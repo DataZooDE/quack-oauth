@@ -16,9 +16,9 @@
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 
 #include "http_client_duckdb.hpp"
+#include "oauth_tokens.hpp"
 #include "platform_time.hpp"
 #include "retry_http_client.hpp"
-#include "secret_accessor.hpp"
 #include "telemetry.hpp"
 #include "token_endpoint.hpp"
 #include "quack_oauth_banner.hpp"
@@ -29,7 +29,7 @@ namespace duckdb {
 using quack_oauth::FormatUtcIso8601;
 
 string DoLogin(ClientContext &context, const string &secret_name) {
-	auto accessor = OpenSecret(context, secret_name, "quack_oauth", "quack_oauth_login");
+	auto accessor = OpenTokenSecret(context, secret_name, "quack_oauth_login");
 
 	const auto token_endpoint = accessor.Get("token_endpoint");
 	const auto client_id = accessor.Get("client_id");
@@ -61,8 +61,7 @@ string DoLogin(ClientContext &context, const string &secret_name) {
 	// Persist on the SECRET so subsequent queries see the fresh token.
 	// client_credentials doesn't return a refresh_token; pass "" to skip.
 	const auto expires_at_iso = FormatUtcIso8601(expires_at);
-	PersistTokenFields(context, accessor, tok->access_token, expires_at_iso,
-	                   /*refresh_token=*/"");
+	StoreTokens(context, accessor, "quack_oauth_login", {tok->access_token, expires_at_iso, ""}, TokenOwner::CLIENT);
 	return expires_at_iso;
 }
 
