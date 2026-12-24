@@ -100,6 +100,12 @@ at `WARNING` level. Setup and environment errors (e.g. missing `quack_oauth_serv
 unrecognized secret, or plaintext guard violation without `quack_oauth_trust_plaintext`)
 throw standard DuckDB exceptions.
 
+A check that needs a request takes at most 20 s, with one repeat after a broken connection, a 5xx or a 429. Two
+outcomes say nothing about the token and are errors, not `false`: the query was interrupted (Ctrl-C,
+`max_execution_time`), and `enable_external_access` is `false` although a request is needed
+(`Permission Error: quack_oauth: <host> cannot be reached: enable_external_access is false in this session`). The
+native `AuthenticateQuackOauthSession` throws them, too, and then the session has no principal.
+
 ```sql
 SELECT quack_oauth_check_token('eyJhbGciOiJSUzI1NiIs...');
 ```
@@ -223,8 +229,9 @@ SELECT quack_oauth_authorize_sql('eyJhbGciOiJSUzI1NiIs...', NULL);  -- AuthN-onl
 
 One-stop client orchestrator (R-C-2 / R-C-4). Returns a valid access token from the named client SECRET:
 - If a cached `access_token` exists and is still fresh (based on `expires_at` with a safety margin), returns it immediately without network traffic.
-- If expired and a `refresh_token` is present, transparently executes `quack_oauth_refresh(secret_name)`.
-- If expired or empty without a refresh token, transparently executes `quack_oauth_login(secret_name)`.
+- Otherwise it gets a new one: with the `refresh_token`, else with client credentials (as `quack_oauth_login`), else with a device login (as `quack_oauth_device_login`), whichever the SECRET has the fields for.
+- If the provider refuses the refresh token, or its answer was lost, the next of these ways follows, and this refresh token is not sent again by `quack_oauth_acquire`. Without another way the error says that a new login is needed.
+- If the provider is in trouble (5xx, no connection), the error says so and the next call tries again.
 
 Designed for threading directly into DuckDB `ATTACH`:
 
@@ -248,9 +255,21 @@ ATTACH 'quack:rs.example.com:9494' AS rs (
 
 Runs an RFC 6749 §4.4 `client_credentials` grant. POSTs the SECRET's
 `token_endpoint` with `grant_type=client_credentials` (plus `scope` if
-present), parses the JSON response, **persists** `access_token`,
-`refresh_token` (if returned), and `expires_at` (UTC ISO 8601) back
-onto the SECRET, and returns the new `expires_at` timestamp.
+present), parses the JSON response, **persists** `access_token` and
+`expires_at` (UTC ISO 8601) back onto the SECRET, and returns the new
+`expires_at` timestamp. An answer without `expires_in` counts for 30
+minutes.
+
+What all functions that get a token have in common:
+
+- A request takes at most 20 s with its one repeat and ends with Ctrl-C.
+- `SET enable_external_access = false` refuses them before anything is sent.
+- The SECRET is read again after the request and only its token fields change; type of storage and
+  scope stay. If it has another client, endpoint, scope or login by then, nothing is stored:
+  `quack_oauth_login: SECRET 'cli' was changed during the request and now has another client_id: the
+  new tokens were not stored`.
+- New tokens are committed at once and seen by all sessions, except in a transaction that was begun
+  with `BEGIN`.
 
 Use for machine-to-machine (service-account) flows.
 
@@ -285,6 +304,13 @@ persists the rotated `access_token` + `refresh_token` (if rotated) + new
 timestamp.
 Public and confidential clients both supported.
 
+Many providers replace the refresh token with each use and end the login if the old one comes again. So it
+is sent again only if the provider cannot have seen it, and sessions that refresh the same login at the same
+time share one request. Ctrl-C waits for the answer of a refresh that was sent. If the answer is lost, the
+error says that a new login is needed; calling `quack_oauth_refresh` once more sends the old refresh token
+again, at your own risk. If the new refresh token cannot be stored, the error says so; the next call stores
+it, as long as DuckDB was not closed.
+
 ```sql
 SELECT quack_oauth_refresh('cli');
 ```
@@ -299,7 +325,7 @@ SELECT quack_oauth_refresh('cli');
 |---------------|---------|-------------|
 | `secret_name` | VARCHAR | Name of a `quack_oauth` (client) SECRET. |
 
-Clears `access_token`, `refresh_token`, and `expires_at` on the named `quack_oauth` SECRET (R-C-8). Returns `true`. Use when a user or session explicitly logs out so that cached credentials are removed from local storage and cannot be reused.
+Clears `access_token`, `refresh_token`, and `expires_at` on the named `quack_oauth` SECRET (R-C-8). Returns `true`. Use when a user or session explicitly logs out so that cached credentials are removed from local storage and cannot be reused. This process forgets the login, too, and a refresh that is under way does not store its tokens. Nothing is sent to the provider.
 
 ```sql
 SELECT quack_oauth_logout('cli');
@@ -324,9 +350,10 @@ Runs the full RFC 8628 device authorization flow:
    can complete it on a second device.
 3. Poll `token_endpoint` with `grant_type=urn:ietf:params:oauth:grant-type:device_code`,
    honouring RFC 8628 §3.5 errors (`authorization_pending`, `slow_down`
-   back-off, `access_denied`, `expired_token`).
+   back-off, `access_denied`, `expired_token`). A poll without an answer or with
+   a 5xx does not end the login; the next one waits twice as long, at most 60 s.
 4. On success, persist `access_token` + `refresh_token` + `expires_at`
-   back onto the SECRET and return the new `expires_at` timestamp.
+   back onto the SECRET (a refresh token of the login before is removed) and return the new `expires_at` timestamp.
 
 Use for interactive authentication on input-constrained devices.
 
@@ -355,6 +382,7 @@ with a status and a `detail` string of `key=value` pairs:
 |-----------------------|---------------------------|------------------------|
 | `decision_cache`      | `empty` \| `warm`         | `entries=` |
 | `extension`           | `configured` \| `unconfigured` | `enabled= secret_name= validation_mode= provider=` |
+| `idp_reachability`    | `reachable` \| `unreachable` \| `blocked` \| `unconfigured` \| `unavailable_on_wasm` | `uri= http_status= reason=` |
 | `jwks_cache`          | `empty` \| `warm` \| `misses_only` | `entries= unknown_kids= min_refresh_s= min_refresh_floor= throttled= budget_throttled= kid_throttled= last_refresh_reason= last_throttled_at=` |
 | `recent_decisions`    | `empty` \| `active`       | `count=N/CAP accepted= rejected= allowed= denied= refreshed= refresh_noop= refresh_failed=` |
 | `session_principals`  | `empty` \| `active`       | `sessions=` |
@@ -363,6 +391,11 @@ with a status and a `detail` string of `key=value` pairs:
 `token_checks` is `warning` when the active server secret names no `issuer` or no `audience` (and the
 provider preset fills in none): tokens are then accepted whatever that claim says. In `introspect` mode
 both are compared only when the provider's answer contains them.
+
+`idp_reachability` sends one GET to `jwks_uri` (or `introspection_endpoint`) when the function runs, not
+when it is planned. `uri=` shows no values of a query string. `reason=` says why there was no answer; it is the last
+key and its value may contain spaces. The status is `blocked`, without a request, while
+`enable_external_access` is `false`.
 
 The `jwks_cache` detail string stably emits all 9 metrics across all states:
 - `entries`: Count of currently cached valid signing keys.
@@ -459,7 +492,7 @@ the first 8 hex characters of its SHA-256.
 | `token_rejected` | `unusable_key` | Key contents unparseable or curve unrecognised (e.g. malformed base64url or missing parameters). |
 | `token_rejected` | `unknown_kid` | Token `kid` was not found in the IdP's JWKS document. |
 | `token_rejected` | `no_matching_key` | Token algorithm or use did not match any active key for the `kid` in the JWKS document. |
-| `token_rejected` | `jwks_fetch_failed` | Outbound HTTP request to JWKS or introspection endpoint failed. |
+| `token_rejected` | `jwks_fetch_failed` | No usable answer from the JWKS or introspection endpoint. DuckDB's HTTP log (`CALL enable_logging('HTTP')`) says why. |
 | `token_rejected` | `jwks_throttled` | Transient rejection: outbound JWKS fetch throttled by either global budget window (2s) on cold miss or per-kid negative-cache cooldown (`quack_oauth_jwks_min_refresh_s`, default 30s). Inspect `quack_oauth_diagnose().jwks_cache` detail counters (`budget_throttled` vs `kid_throttled`) to determine whether retry applies after the 2-second global window or after `min_refresh_s`. |
 | `jwks_refresh` | `refresh_rotated` | IdP rotated key material under the same `kid`; fresh keys successfully ingested. |
 | `jwks_refresh` | `refresh_revoked` | Previously cached key for kid was removed from authoritative 200 JWKS response. |
@@ -634,7 +667,7 @@ All settings are global (SET applies to the whole database). The settings of a c
 | `quack_oauth_jwks_min_refresh_s`     | INTEGER | `30`        | Min seconds between JWKS refreshes per kid (R-S-4). Clamped to `[startup_floor, 3600]`; cannot be lowered below the process startup floor (default 30, override via `QUACK_OAUTH_JWKS_MIN_REFRESH_S`). `RESET GLOBAL quack_oauth_jwks_min_refresh_s` restores the configured startup floor. Fixed limits: 2s global fetch budget window and 4 keys cached per kid. |
 
 
-| `quack_oauth_introspect_cache_s`     | INTEGER | `30`        | Cache lifetime for `introspect`-mode decisions, capped at token `exp` (R-S-5). |
+| `quack_oauth_introspect_cache_s`     | INTEGER | `30`        | How long a positive answer of the provider about a token counts in the modes `introspect`, `tokeninfo` and `github_check`: 0 (not stored) to 300, at most until the token's `exp` (R-S-5). So long a withdrawn token may still be accepted. |
 | `quack_oauth_renew_skew_s`           | INTEGER | `60`        | Client refreshes the access token this many seconds before `expires_at` (R-C-2). |
 | `quack_oauth_policy_default`         | VARCHAR | `'deny'`    | Default decision when no `policy_table` rule matches: `allow` or `deny` (R-S-7). |
 | `quack_oauth_trust_plaintext`        | BOOLEAN | `false`     | Allow enabling auth without a TLS terminator (R-N-4). Disabled by default. |

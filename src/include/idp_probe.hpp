@@ -18,6 +18,7 @@ struct IdpProbeResult {
 	Status status = Status::Unconfigured;
 	int http_status = 0;    // 0 if transport error
 	std::string probed_uri; // for `detail` formatting
+	std::string reason;     // why there is no answer
 };
 
 // Issue a GET on `jwks_uri` and classify the outcome. Empty `jwks_uri`

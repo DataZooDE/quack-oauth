@@ -60,14 +60,14 @@ class ReplayHttpClient : public IHttpClient {
 public:
 	std::map<std::string, Response> get_responses;
 
-	std::optional<Response> Get(std::string_view url) override {
+	Answer Get(std::string_view url) override {
 		const auto it = get_responses.find(std::string(url));
 		if (it == get_responses.end()) {
 			return std::nullopt;
 		}
 		return it->second;
 	}
-	std::optional<Response> Post(const PostRequest &) override {
+	Answer Post(const PostRequest &) override {
 		return std::nullopt;
 	}
 };

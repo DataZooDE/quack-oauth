@@ -167,3 +167,37 @@ TEST_CASE("DecisionCache: Store on existing key updates the value (and refreshes
 	CHECK(p->subject == "bob");
 	CHECK(cache.Size() == 1);
 }
+
+TEST_CASE("DecisionCache: a new time limit counts for the decisions that are stored already", "[decision-cache]") {
+	DecisionCache cache(1000, 30);
+	const auto key = DecisionCache::KeyOf({"t1"});
+	cache.Store(key, MakePrincipal("alice", /*exp=*/2000), 1000);
+
+	cache.SetTtlSeconds(300); // a longer one does not make them last longer than was decided
+	CHECK(cache.Lookup(key, 1029).has_value());
+	CHECK_FALSE(cache.Lookup(key, 1030).has_value());
+
+	cache.Store(key, MakePrincipal("alice", /*exp=*/2000), 1100);
+	cache.SetTtlSeconds(10);
+	CHECK(cache.Lookup(key, 1109).has_value());
+	CHECK_FALSE(cache.Lookup(key, 1110).has_value());
+}
+
+TEST_CASE("DecisionCache: with a time limit of 0 nothing is stored and nothing is used", "[decision-cache]") {
+	DecisionCache cache(1000, 30);
+	const auto key = DecisionCache::KeyOf({"t1"});
+	cache.Store(key, MakePrincipal("alice", /*exp=*/2000), 1000);
+	cache.SetTtlSeconds(0);
+	CHECK_FALSE(cache.Lookup(key, 1000).has_value());
+	cache.Store(key, MakePrincipal("alice", /*exp=*/2000), 1000);
+	CHECK(cache.Size() == 0);
+}
+
+TEST_CASE("DecisionCache: the end of the token stays the upper bound", "[decision-cache]") {
+	DecisionCache cache(1000, 30);
+	cache.SetTtlSeconds(300);
+	const auto key = DecisionCache::KeyOf({"t1"});
+	cache.Store(key, MakePrincipal("alice", /*exp=*/1100), 1000);
+	CHECK(cache.Lookup(key, 1099).has_value());
+	CHECK_FALSE(cache.Lookup(key, 1100).has_value());
+}

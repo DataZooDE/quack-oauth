@@ -2,16 +2,23 @@
 // only the IdP is synthetic. No SQL-callable trusted-session hook is registered.
 #include "duckdb.hpp"
 #include "duckdb_compat.hpp"
+#include "http_send.hpp"
 #include "quack_oauth_extension.hpp"
 #include "check_token_function.hpp"
 #include "quack_oauth_state.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_set.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/main/secret/secret_storage.hpp"
 
 #include <iostream>
 #include <map>
+#include <sstream>
 #include <stdexcept>
+#include <thread>
 
 using namespace duckdb;
 
@@ -45,7 +52,8 @@ static bool Boolean(Connection &conn, const string &sql, Args... args) {
 
 static idx_t PrincipalCount(Connection &conn, const string &sid) {
 	return Query(conn, "SELECT count(*) FROM quack_oauth_current_principal() WHERE session_id = ?", sid)
-	    .at(0).at(0)
+	    .at(0)
+	    .at(0)
 	    .GetValue<int64_t>();
 }
 
@@ -59,7 +67,8 @@ static void RequirePrincipal(Connection &conn, const string &sid, const string &
 
 static idx_t AuditCount(Connection &conn, const string &subject) {
 	return Query(conn, "SELECT count(*) FROM quack_oauth_audit_log() WHERE subject = ?", subject)
-	    .at(0).at(0)
+	    .at(0)
+	    .at(0)
 	    .GetValue<int64_t>();
 }
 
@@ -86,10 +95,9 @@ struct AuthzSqlResult {
 };
 
 static AuthzSqlResult CallAuthorizeSql(Connection &conn, const Value &token, const Value &sql) {
-	unique_ptr<QueryResult> result =
-	    conn.Query("SELECT r.allowed, r.reason, r.subject, r.action "
-	               "FROM (SELECT quack_oauth_authorize_sql(?, ?) AS r)",
-	               token, sql);
+	unique_ptr<QueryResult> result = conn.Query("SELECT r.allowed, r.reason, r.subject, r.action "
+	                                            "FROM (SELECT quack_oauth_authorize_sql(?, ?) AS r)",
+	                                            token, sql);
 	if (result->HasError()) {
 		throw std::runtime_error(result->GetError());
 	}
@@ -110,21 +118,21 @@ static AuthzSqlResult CallAuthorizeSql(Connection &conn, const Value &token, con
 }
 
 static idx_t TotalPrincipalCount(Connection &conn) {
-	return Query(conn, "SELECT count(*) FROM quack_oauth_current_principal()")
-	    .at(0).at(0)
-	    .GetValue<int64_t>();
+	return Query(conn, "SELECT count(*) FROM quack_oauth_current_principal()").at(0).at(0).GetValue<int64_t>();
 }
 
 static idx_t AuditEventCount(Connection &conn, const string &event_type) {
 	return Query(conn, "SELECT count(*) FROM quack_oauth_audit_log() WHERE event_type = ?", event_type)
-	    .at(0).at(0)
+	    .at(0)
+	    .at(0)
 	    .GetValue<int64_t>();
 }
 
 static idx_t AuditEventCountFor(Connection &conn, const string &event_type, const string &subject) {
 	return Query(conn, "SELECT count(*) FROM quack_oauth_audit_log() WHERE event_type = ? AND subject = ?", event_type,
 	             subject)
-	    .at(0).at(0)
+	    .at(0)
+	    .at(0)
 	    .GetValue<int64_t>();
 }
 
@@ -395,6 +403,7 @@ static void Run(const string &test, const string &endpoint, const string &owner_
 
 // The statement harness of test_check_hardening.py: one database, any number of connections. Each input line is
 // "<connection>\t<SQL or !command>", each answer one line: "ok" and the rows, or "error" and the text.
+// "!start <SQL or !command>" runs it on a thread and answers at once, "!wait" gives its answer.
 struct FakeListenerState : public GlobalTableFunctionState {
 	bool done = false;
 };
@@ -423,6 +432,15 @@ static void FakeListenerScan(ClientContext &, TableFunctionInput &input, DataChu
 	}
 }
 
+// Stands for the secret storage of another extension.
+class OtherStorage : public CatalogSetSecretStorage {
+public:
+	OtherStorage(DatabaseInstance &db, const string &name) : CatalogSetSecretStorage(db, name, 50) {
+		persistent = true;
+		secrets = make_uniq<CatalogSet>(Catalog::GetSystemCatalog(db));
+	}
+};
+
 static string OneLine(string text) {
 	for (auto &c : text) {
 		if (c == '\n' || c == '\r') {
@@ -441,7 +459,8 @@ static string RunLine(DuckDB &db, Connection &conn, const string &text) {
 		return "ok";
 	}
 	if (text.rfind("!listener ", 0) == 0) { // "!listener fails" or "!listener <uri>"
-		const bool registered = !Query(conn, "SELECT 1 FROM duckdb_functions() WHERE function_name = 'quack_server_list'").empty();
+		const bool registered =
+		    !Query(conn, "SELECT 1 FROM duckdb_functions() WHERE function_name = 'quack_server_list'").empty();
 		fake_listener = after("!listener ") == "fails" ? "" : after("!listener ");
 		if (!registered) {
 			ExtensionLoader loader(*db.instance, "fake_quack");
@@ -455,6 +474,20 @@ static string RunLine(DuckDB &db, Connection &conn, const string &text) {
 		const auto space = rest.find(' ');
 		const bool ok = AuthenticateQuackOauthSession(*conn.context, rest.substr(0, space), rest.substr(space + 1));
 		return ok ? "ok\ttrue" : "ok\tfalse";
+	}
+	if (text.rfind("!storage ", 0) == 0) { // "!storage <name>": one more place for persistent secrets
+		SecretManager::Get(*db.instance).LoadSecretStorage(make_uniq<OtherStorage>(*db.instance, after("!storage ")));
+		return "ok";
+	}
+	if (text.rfind("!host ", 0) == 0) { // "!host setting|allowed <milliseconds> <url>": a GET without a query
+		std::istringstream words(after("!host "));
+		string access, url;
+		int64_t limit = 0;
+		words >> access >> limit >> url;
+		const HostCaller caller(*db.instance, std::chrono::steady_clock::now() + std::chrono::milliseconds(limit),
+		                        access == "allowed" ? HostAccess::ALLOWED_BY_HOST : HostAccess::BY_SETTING);
+		const auto response = CallerHttpClient(caller).Get(url);
+		return "ok\t" + (response ? to_string(response->status_code) : OneLine(response.Reason()));
 	}
 	unique_ptr<QueryResult> result;
 	if (text.rfind("!prepared ", 0) == 0) {
@@ -491,21 +524,48 @@ static int RunLines() {
 		Query(conn, "SET GLOBAL autoinstall_known_extensions = false");
 		Query(conn, "SET GLOBAL autoload_known_extensions = false");
 	}
-	std::map<string, unique_ptr<Connection>> connections;
+	struct Session {
+		unique_ptr<Connection> conn;
+		std::thread started;
+		string answer; // of `started`
+	};
+	std::map<string, Session> sessions;
+	auto run = [&](Connection &conn, const string &text) -> string {
+		try {
+			return RunLine(db, conn, text);
+		} catch (const std::exception &error) {
+			return "error\t" + OneLine(ErrorData(error).Message());
+		}
+	};
 	string line;
 	while (std::getline(std::cin, line)) {
 		const auto tab = line.find('\t');
-		auto &conn = connections[line.substr(0, tab)];
-		if (!conn) {
-			conn = make_uniq<Connection>(db);
+		const auto name = line.substr(0, tab);
+		const auto text = line.substr(tab + 1);
+		auto &session = sessions[name];
+		if (!session.conn) {
+			session.conn = make_uniq<Connection>(db);
 		}
-		string answer;
-		try {
-			answer = RunLine(db, *conn, line.substr(tab + 1));
-		} catch (const std::exception &error) {
-			answer = "error\t" + OneLine(error.what());
+		string answer = "ok";
+		if (text.rfind("!start ", 0) == 0) {
+			session.started = std::thread(
+			    [&session, &run, text] { session.answer = run(*session.conn, text.substr(string("!start ").size())); });
+		} else if (text == "!wait") {
+			session.started.join();
+			answer = session.answer;
+		} else if (text == "!interrupt") {
+			session.conn->Interrupt();
+		} else if (text == "!close") {
+			sessions.erase(name);
+		} else {
+			answer = run(*session.conn, text);
 		}
 		std::cout << answer << std::endl;
+	}
+	for (auto &session : sessions) {
+		if (session.second.started.joinable()) {
+			session.second.started.join();
+		}
 	}
 	return 0;
 }

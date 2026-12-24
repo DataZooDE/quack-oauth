@@ -366,3 +366,22 @@ TEST_CASE("a BOUND session quack dropped with nothing in flight is still reaped 
 	CHECK(plan.reaped[0].first == "x");
 	CHECK(reg.Size() == 0);
 }
+
+TEST_CASE("a session revoked before quack lists it stays TERMINATING for the bind grace", "[registry]") {
+	SessionRegistry reg(RegistryLimits {});
+	REQUIRE(reg.ReserveAndBind("x", Verified("alice", 10000), 0, 0) == AdmitStatus::Ok);
+	reg.Revoke("alice", 0);
+	// authn has not returned: quack will insert the connection after this sweep
+	CHECK(reg.Plan(Input(0, 100, {})).finish.empty());
+	CHECK(reg.Touch("x", 0, 101, nullptr) == LookupStatus::Terminating);
+	auto plan = reg.Plan(Input(0, 200, {"x"}));
+	REQUIRE(plan.terminate.size() == 1);
+	CHECK(plan.terminate[0].second == TerminateReason::Revoked);
+	CHECK(plan.orphans.empty());
+	// listed once, so quack has dropped it now
+	CHECK(reg.Plan(Input(0, 300, {})).finish == std::vector<std::string> {"x"});
+
+	REQUIRE(reg.ReserveAndBind("never", Verified("bob", 10000), 0, 0) == AdmitStatus::Ok);
+	reg.Revoke("bob", 0);
+	CHECK(reg.Plan(Input(0, 5001, {})).finish.size() == 2); // "x" and the one quack never listed
+}

@@ -56,12 +56,17 @@ public:
 	// Non-positive TTLs short-circuit -- nothing is inserted.
 	void Store(const std::string &key, const Principal &principal, std::int64_t now_s);
 
+	// How long a decision counts from now on, also one that is stored already; none counts longer than was decided when
+	// it was stored. 0: none is stored or used.
+	void SetTtlSeconds(std::int64_t ttl_s);
+
 	std::size_t Size() const noexcept;
 
 private:
 	struct Entry {
 		std::string key;
 		Principal principal;
+		std::int64_t stored_at_s;
 		std::int64_t expires_at_s;
 	};
 

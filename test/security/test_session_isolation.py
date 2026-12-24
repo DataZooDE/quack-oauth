@@ -8,6 +8,7 @@ ordinary SQL calls remain the operations under test. No quack server is involved
 import json
 import os
 from pathlib import Path
+import tempfile
 import threading
 import time
 import unittest
@@ -71,11 +72,12 @@ class SessionIsolationTests(unittest.TestCase):
         self.endpoint = f"http://127.0.0.1:{server.server_port}/introspect"
 
     def run_case(self, case):
-        result = subprocess.run(
-            [str(DRIVER), case, self.endpoint, self.owner_token, self.other_token,
-             self.subject, self.other_subject],
-            capture_output=True, text=True, timeout=30,
-        )
+        with tempfile.TemporaryDirectory() as home:  # not the user's: DuckDB keeps persistent secrets there
+            result = subprocess.run(
+                [str(DRIVER), case, self.endpoint, self.owner_token, self.other_token,
+                 self.subject, self.other_subject],
+                capture_output=True, text=True, timeout=30, env={**os.environ, "HOME": home},
+            )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"PASS {case}", result.stdout)
 

@@ -40,7 +40,8 @@ struct QuackOauthHostOptions {
 	// `quack:<host>:<port>`; port 0 binds any free port (see QuackOauthHost::ListenUri).
 	string listen_uri = "quack:localhost:9494";
 	// TLS: required unless the host is loopback (I8). Empty files use quack's self-signed pair. The
-	// host's own termination messages then go over TLS too, verified against ssl_cert_file when given.
+	// host's own messages then go over TLS too: the listener must show the first certificate of ssl_cert_file, for
+	// whatever name it was made. The file is read once, at Start.
 	bool tls = false;
 	string ssl_cert_file;
 	string ssl_key_file;
@@ -158,6 +159,8 @@ public:
 	static unique_ptr<QuackOauthHost> Start(DatabaseInstance &db, QuackOauthHostOptions options);
 	~QuackOauthHost();
 
+	// Ends a running request for signing keys at once and returns when it has ended; VerifyBearerToken knows only
+	// cached keys afterwards. No call on this host may still run when it is destroyed.
 	void Stop();
 	bool Serving() const;
 	// The URI quack actually bound (after port 0 resolution), e.g. quack:localhost:41234.
@@ -243,6 +246,7 @@ private:
 		uint8_t type = 0;
 		string error;
 	};
+	// Never throws. No host lock held: quack answers a CANCEL only when the statement has ended.
 	SelfAnswer SendToSelf(const string &body);
 
 	DatabaseInstance &db;
@@ -255,6 +259,7 @@ private:
 	// Where the host reaches its own /quack.
 	string self_host;
 	int self_port = 0;
+	string self_certificate; // PEM: with TLS and ssl_cert_file, what the listener must show
 	// F3: quack's server_id for our server and the id of a connection only that instance holds (see
 	// TickLocked). Both fixed at Start.
 	string server_id;

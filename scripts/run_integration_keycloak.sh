@@ -15,26 +15,17 @@ INTROSPECT_TEMPLATE="$INTEGRATION_DIR/oauth_introspect_keycloak.test.template"
 LOGIN_TEMPLATE="$INTEGRATION_DIR/oauth_login_keycloak.test.template"
 PRESET_TEMPLATE="$INTEGRATION_DIR/oauth_provider_preset_keycloak.test.template"
 REFRESH_TEMPLATE="$INTEGRATION_DIR/oauth_refresh_keycloak.test.template"
-AUTHZ_TEMPLATE="$INTEGRATION_DIR/oauth_authz_keycloak.test.template"
-POLICY_TEMPLATE="$INTEGRATION_DIR/oauth_policy_table_keycloak.test.template"
-AUDIT_TEMPLATE="$INTEGRATION_DIR/oauth_audit_keycloak.test.template"
 # Generated INSIDE test/ so DuckDB's unittest scanner discovers them; gitignored.
 JWKS_TEST="$INTEGRATION_DIR/oauth_jwks_keycloak.test"
 INTROSPECT_TEST="$INTEGRATION_DIR/oauth_introspect_keycloak.test"
 LOGIN_TEST="$INTEGRATION_DIR/oauth_login_keycloak.test"
 PRESET_TEST="$INTEGRATION_DIR/oauth_provider_preset_keycloak.test"
 REFRESH_TEST="$INTEGRATION_DIR/oauth_refresh_keycloak.test"
-AUTHZ_TEST="$INTEGRATION_DIR/oauth_authz_keycloak.test"
-POLICY_TEST="$INTEGRATION_DIR/oauth_policy_table_keycloak.test"
-AUDIT_TEST="$INTEGRATION_DIR/oauth_audit_keycloak.test"
 JWKS_REL="test/integration/keycloak/oauth_jwks_keycloak.test"
 INTROSPECT_REL="test/integration/keycloak/oauth_introspect_keycloak.test"
 LOGIN_REL="test/integration/keycloak/oauth_login_keycloak.test"
 PRESET_REL="test/integration/keycloak/oauth_provider_preset_keycloak.test"
 REFRESH_REL="test/integration/keycloak/oauth_refresh_keycloak.test"
-AUTHZ_REL="test/integration/keycloak/oauth_authz_keycloak.test"
-POLICY_REL="test/integration/keycloak/oauth_policy_table_keycloak.test"
-AUDIT_REL="test/integration/keycloak/oauth_audit_keycloak.test"
 UNITTEST="$PROJ_DIR/build/release/test/unittest"
 
 REALM="quack-test"
@@ -55,6 +46,17 @@ if [[ ! -x "$UNITTEST" ]]; then
     exit 2
 fi
 
+# The runner succeeds, too, if it finds no such test or skips it.
+run_test() {
+    local out
+    out=$("$UNITTEST" --test-dir "$PROJ_DIR" "$1" 2>&1) || { echo "$out"; return 1; }
+    echo "$out"
+    if ! grep -q "All tests passed" <<<"$out" || grep -q "skipped" <<<"$out"; then
+        echo "FAIL: $1 did not run (is the extension in build/release/repository?)" >&2
+        return 1
+    fi
+}
+
 cleanup() {
     local rc=$?
     echo "=== tearing down Keycloak ==="
@@ -62,7 +64,7 @@ cleanup() {
     # The generated test files MUST NOT linger inside `test/` -- DuckDB's
     # unittest scanner picks up everything there, so `make test` would
     # otherwise try to run the integration tests without Keycloak.
-    rm -f "$JWKS_TEST" "$INTROSPECT_TEST" "$LOGIN_TEST" "$PRESET_TEST" "$REFRESH_TEST" "$AUTHZ_TEST" "$POLICY_TEST" "$AUDIT_TEST"
+    rm -f "$JWKS_TEST" "$INTROSPECT_TEST" "$LOGIN_TEST" "$PRESET_TEST" "$REFRESH_TEST"
     exit $rc
 }
 trap cleanup EXIT
@@ -166,51 +168,21 @@ sed \
     -e "s|@REFRESH_TOKEN@|$REFRESH_TOKEN|g" \
     "$REFRESH_TEMPLATE" > "$REFRESH_TEST"
 
-sed \
-    -e "s|@ISSUER@|$ISSUER|g" \
-    -e "s|@JWKS_URI@|$JWKS_URI|g" \
-    -e "s|@TOKEN@|$ACCESS_TOKEN|g" \
-    "$AUTHZ_TEMPLATE" > "$AUTHZ_TEST"
-
-# The SQL-table policy test creates its own table inside the test body --
-# no external file needed. Just substitute the live token.
-sed \
-    -e "s|@ISSUER@|$ISSUER|g" \
-    -e "s|@JWKS_URI@|$JWKS_URI|g" \
-    -e "s|@TOKEN@|$ACCESS_TOKEN|g" \
-    "$POLICY_TEMPLATE" > "$POLICY_TEST"
-
-# Audit test creates its own audit table inside the test body.
-sed \
-    -e "s|@ISSUER@|$ISSUER|g" \
-    -e "s|@JWKS_URI@|$JWKS_URI|g" \
-    -e "s|@TOKEN@|$ACCESS_TOKEN|g" \
-    "$AUDIT_TEMPLATE" > "$AUDIT_TEST"
-
 echo "=== running JWKS integration test ==="
 cd "$PROJ_DIR"
-"$UNITTEST" "$JWKS_REL"
+run_test "$JWKS_REL"
 
 echo "=== running INTROSPECT integration test ==="
-"$UNITTEST" "$INTROSPECT_REL"
+run_test "$INTROSPECT_REL"
 
 echo "=== running LOGIN (client_credentials) integration test ==="
-"$UNITTEST" "$LOGIN_REL"
+run_test "$LOGIN_REL"
 
 echo "=== running PROVIDER PRESET (keycloak) integration test ==="
-"$UNITTEST" "$PRESET_REL"
+run_test "$PRESET_REL"
 
 echo "=== running REFRESH (refresh_token) integration test ==="
-"$UNITTEST" "$REFRESH_REL"
-
-echo "=== running AUTHZ (check_authorization) integration test ==="
-"$UNITTEST" "$AUTHZ_REL"
-
-echo "=== running POLICY TABLE integration test ==="
-"$UNITTEST" "$POLICY_REL"
-
-echo "=== running AUDIT integration test ==="
-"$UNITTEST" "$AUDIT_REL"
+run_test "$REFRESH_REL"
 
 echo "=== running DEVICE_CODE end-to-end test ==="
 bash "$PROJ_DIR/scripts/run_device_code_test.sh" \

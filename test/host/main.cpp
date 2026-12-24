@@ -169,6 +169,7 @@ struct Args {
 	string quack_extension = quack_oauth_test::DefaultQuackPath();
 	bool no_quack = false; // start the host without LOADing quack (it must refuse)
 	bool external_access_off = false; // as erpl-gateway (P29): external access off before Start
+	bool allow_key_fetch = false;     // the option that a gateway needs together with --external-access-off
 	vector<QuackOauthIssuer> issuers;
 	idx_t max_sessions = 256;
 	idx_t max_per_principal = 8;
@@ -224,6 +225,8 @@ bool ParseArgs(int argc, char **argv, Args &args) {
 			args.quack_extension = next();
 		} else if (a == "--no-quack") {
 			args.no_quack = true;
+		} else if (a == "--allow-key-fetch") {
+			args.allow_key_fetch = true;
 		} else if (a == "--external-access-off") {
 			args.external_access_off = true;
 		} else if (a == "--issuer") {
@@ -447,6 +450,7 @@ int main(int argc, char **argv) {
 	if (args.teardown_queue >= 0) {
 		options.teardown_queue_max = static_cast<idx_t>(args.teardown_queue);
 	}
+	options.identity.allow_key_fetch_without_external_access = args.allow_key_fetch;
 	if (args.jwks_allow_plain_http) {
 		options.identity.jwks_require_https = false;
 	}

@@ -56,7 +56,7 @@ std::optional<Principal> DecisionCache::Lookup(const std::string &key, std::int6
 	if (it == index_.end()) {
 		return std::nullopt;
 	}
-	if (it->second->expires_at_s <= now_s) {
+	if (it->second->expires_at_s <= now_s || it->second->stored_at_s + default_ttl_s_ <= now_s) {
 		// Expired -- evict in passing.
 		entries_.erase(it->second);
 		index_.erase(it);
@@ -84,12 +84,13 @@ void DecisionCache::Store(const std::string &key, const Principal &principal, st
 	const auto existing = index_.find(key);
 	if (existing != index_.end()) {
 		existing->second->principal = principal;
+		existing->second->stored_at_s = now_s;
 		existing->second->expires_at_s = now_s + ttl;
 		entries_.splice(entries_.begin(), entries_, existing->second);
 		return;
 	}
 
-	entries_.push_front(Entry {key, principal, now_s + ttl});
+	entries_.push_front(Entry {key, principal, now_s, now_s + ttl});
 	index_[key] = entries_.begin();
 
 	while (entries_.size() > max_entries_) {
@@ -97,6 +98,10 @@ void DecisionCache::Store(const std::string &key, const Principal &principal, st
 		index_.erase(victim.key);
 		entries_.pop_back();
 	}
+}
+
+void DecisionCache::SetTtlSeconds(std::int64_t ttl_s) {
+	default_ttl_s_ = ttl_s;
 }
 
 std::size_t DecisionCache::Size() const noexcept {

@@ -1,39 +1,14 @@
 #include <catch2/catch_test_macros.hpp>
 
-#include <queue>
+#include <cstdint>
 
 #include "device_code.hpp"
-#include "http_client.hpp"
 
-using quack_oauth::DeviceAuthorizationResponse;
-using quack_oauth::DevicePollOutcome;
-using quack_oauth::DevicePollResult;
-using quack_oauth::IHttpClient;
+using quack_oauth::DeviceAuthorizationRequest;
 using quack_oauth::ParseDeviceAuthorizationResponse;
-using quack_oauth::ParseDevicePollResponse;
-using quack_oauth::PollDeviceTokenEndpoint;
-using quack_oauth::RequestDeviceAuthorization;
-
-namespace {
-
-class FakeHttpClient : public IHttpClient {
-public:
-	std::queue<Response> next_responses;
-	std::optional<PostRequest> last_post;
-	std::optional<Response> Get(std::string_view) override {
-		return std::nullopt;
-	}
-	std::optional<Response> Post(const PostRequest &r) override {
-		last_post = r;
-		if (next_responses.empty())
-			return std::nullopt;
-		auto out = next_responses.front();
-		next_responses.pop();
-		return out;
-	}
-};
-
-} // namespace
+using quack_oauth::PollingTime;
+using quack_oauth::PollPauses;
+using quack_oauth::TerminalText;
 
 TEST_CASE("ParseDeviceAuthorizationResponse: full body", "[device-code][parse]") {
 	const auto r = ParseDeviceAuthorizationResponse(R"({
@@ -68,88 +43,59 @@ TEST_CASE("ParseDeviceAuthorizationResponse: defaults interval to 5s", "[device-
 	CHECK(r->interval == 5);
 }
 
-TEST_CASE("ParseDevicePollResponse: 200 with valid body → Success + tokens", "[device-code][poll]") {
-	const auto r = ParseDevicePollResponse(200, R"({"access_token": "AT", "expires_in": 3600})");
-	CHECK(r.outcome == DevicePollOutcome::Success);
-	REQUIRE(r.tokens.has_value());
-	CHECK(r.tokens->access_token == "AT");
-	CHECK(r.tokens->expires_in == 3600);
+TEST_CASE("DeviceAuthorizationRequest: a public client", "[device-code]") {
+	const auto request = DeviceAuthorizationRequest("https://idp.test/device", "app%id", "", "openid a:b");
+	CHECK(request.url == "https://idp.test/device");
+	CHECK(request.content_type == "application/x-www-form-urlencoded");
+	CHECK(request.body == "client_id=app%25id&scope=openid%20a%3Ab");
+	CHECK(request.basic_user.empty());
 }
 
-TEST_CASE("ParseDevicePollResponse: maps each RFC 8628 error code correctly", "[device-code][poll]") {
-	CHECK(ParseDevicePollResponse(400, R"({"error": "authorization_pending"})").outcome == DevicePollOutcome::Pending);
-	CHECK(ParseDevicePollResponse(400, R"({"error": "slow_down"})").outcome == DevicePollOutcome::SlowDown);
-	CHECK(ParseDevicePollResponse(400, R"({"error": "access_denied"})").outcome == DevicePollOutcome::Denied);
-	CHECK(ParseDevicePollResponse(400, R"({"error": "expired_token"})").outcome == DevicePollOutcome::Expired);
-	CHECK(ParseDevicePollResponse(400, R"({"error": "invalid_grant"})").outcome == DevicePollOutcome::Error);
-	CHECK(ParseDevicePollResponse(500, "").outcome == DevicePollOutcome::Error);
+TEST_CASE("DeviceAuthorizationRequest: a client with a secret", "[device-code]") {
+	const auto request = DeviceAuthorizationRequest("https://idp.test/device", "c", "s", "");
+	CHECK(request.body == "client_id=c");
+	CHECK(request.basic_user == "c");
+	CHECK(request.basic_pass == "s");
 }
 
-TEST_CASE("ParseDevicePollResponse: 200 with junk body → Error", "[device-code][poll][error]") {
-	const auto r = ParseDevicePollResponse(200, "not json");
-	CHECK(r.outcome == DevicePollOutcome::Error);
-	CHECK_FALSE(r.tokens.has_value());
+TEST_CASE("PollPauses: longer when the site asks for it, and while it does not answer", "[device-code]") {
+	PollPauses pauses(5);
+	CHECK(pauses.Next() == 5);
+	pauses.SlowDown();
+	CHECK(pauses.Next() == 10);
+	pauses.NoAnswer();
+	CHECK(pauses.Next() == 20);
+	pauses.NoAnswer();
+	CHECK(pauses.Next() == 40);
+	pauses.NoAnswer();
+	CHECK(pauses.Next() == 60);
+	pauses.Answered();
+	CHECK(pauses.Next() == 10);
 }
 
-TEST_CASE("RequestDeviceAuthorization: happy path POSTs client_id + scope", "[device-code][http]") {
-	FakeHttpClient http;
-	http.next_responses.push(IHttpClient::Response {200, R"({"device_code": "DC", "user_code": "UC",
-	            "verification_uri": "https://idp.test/d",
-	            "expires_in": 600, "interval": 5})"});
-	const auto r = RequestDeviceAuthorization(http, "https://idp.test/device", "the-client", "", "openid");
-	REQUIRE(r.has_value());
-	CHECK(r->device_code == "DC");
-	REQUIRE(http.last_post.has_value());
-	CHECK(http.last_post->url == "https://idp.test/device");
-	CHECK(http.last_post->body == "client_id=the-client&scope=openid");
+TEST_CASE("PollPauses: from 1 to 60 seconds", "[device-code]") {
+	CHECK(PollPauses(1).Next() == 1);
+	CHECK(PollPauses(0).Next() == 5);
+	CHECK(PollPauses(-3).Next() == 5);
+	PollPauses pauses(INT64_MAX);
+	pauses.SlowDown();
+	for (int i = 0; i < 100; i++) {
+		pauses.NoAnswer();
+	}
+	CHECK(pauses.Next() == 60);
 }
 
-TEST_CASE("RequestDeviceAuthorization: confidential client adds Basic auth", "[device-code][http]") {
-	FakeHttpClient http;
-	http.next_responses.push(IHttpClient::Response {200, R"({"device_code": "DC", "user_code": "UC",
-	            "verification_uri": "https://idp.test/d"})"});
-	RequestDeviceAuthorization(http, "https://idp.test/device", "c", "s", "");
-	REQUIRE(http.last_post.has_value());
-	CHECK(http.last_post->basic_user == "c");
-	CHECK(http.last_post->basic_pass == "s");
+TEST_CASE("PollingTime", "[device-code]") {
+	CHECK(PollingTime(900) == 900);
+	CHECK(PollingTime(0) == 600);
+	CHECK(PollingTime(-1) == 600);
+	CHECK(PollingTime(INT64_MAX) == 86400);
 }
 
-TEST_CASE("PollDeviceTokenEndpoint: body shape (urn grant + device_code)", "[device-code][http]") {
-	FakeHttpClient http;
-	http.next_responses.push(IHttpClient::Response {400, R"({"error": "authorization_pending"})"});
-	const auto r = PollDeviceTokenEndpoint(http, "https://idp.test/token", "c", "", "DC-xyz");
-	CHECK(r.outcome == DevicePollOutcome::Pending);
-	REQUIRE(http.last_post.has_value());
-	CHECK(http.last_post->body.find("grant_type=urn:ietf:params:oauth:grant-type:device_code") != std::string::npos);
-	CHECK(http.last_post->body.find("device_code=DC-xyz") != std::string::npos);
-	CHECK(http.last_post->body.find("client_id=c") != std::string::npos);
-}
-
-TEST_CASE("PollDeviceTokenEndpoint: simulated full polling loop", "[device-code][http]") {
-	// Simulates: pending → pending → slow_down → success.
-	FakeHttpClient http;
-	http.next_responses.push(IHttpClient::Response {400, R"({"error": "authorization_pending"})"});
-	http.next_responses.push(IHttpClient::Response {400, R"({"error": "authorization_pending"})"});
-	http.next_responses.push(IHttpClient::Response {400, R"({"error": "slow_down"})"});
-	http.next_responses.push(
-	    IHttpClient::Response {200, R"({"access_token": "AT", "refresh_token": "RT", "expires_in": 3600})"});
-
-	auto step = [&]() {
-		return PollDeviceTokenEndpoint(http, "https://idp.test/token", "c", "", "DC");
-	};
-	CHECK(step().outcome == DevicePollOutcome::Pending);
-	CHECK(step().outcome == DevicePollOutcome::Pending);
-	CHECK(step().outcome == DevicePollOutcome::SlowDown);
-	const auto last = step();
-	REQUIRE(last.outcome == DevicePollOutcome::Success);
-	REQUIRE(last.tokens.has_value());
-	CHECK(last.tokens->access_token == "AT");
-	CHECK(last.tokens->refresh_token == "RT");
-}
-
-TEST_CASE("RequestDeviceAuthorization: empty endpoint / client_id short-circuit", "[device-code][http]") {
-	FakeHttpClient http;
-	CHECK_FALSE(RequestDeviceAuthorization(http, "", "c", "", "").has_value());
-	CHECK_FALSE(RequestDeviceAuthorization(http, "https://idp.test/d", "", "", "").has_value());
-	CHECK_FALSE(http.last_post.has_value());
+TEST_CASE("TerminalText: no control characters", "[device-code]") {
+	CHECK(TerminalText("AB\x1b[2J\r\n\x07\x7f"
+	                   "C") == "AB[2JC");
+	CHECK(TerminalText("a\xc2\x9b"
+	                   "2Jb") == "a2Jb");
+	CHECK(TerminalText("gr\xc3\xbc\xc3\x9f \xc2\xa9") == "gr\xc3\xbc\xc3\x9f \xc2\xa9");
 }

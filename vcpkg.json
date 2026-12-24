@@ -3,6 +3,7 @@
                 "openssl",
                 "jwt-cpp",
                 "picojson",
+		"zlib",
                 "catch2"
         ],
         "vcpkg-configuration": {

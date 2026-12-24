@@ -52,10 +52,10 @@ public:
 	std::map<std::string, Response> post_responses;
 	std::optional<PostRequest> last_post;
 
-	std::optional<Response> Get(std::string_view) override {
+	Answer Get(std::string_view) override {
 		return std::nullopt;
 	}
-	std::optional<Response> Post(const PostRequest &req) override {
+	Answer Post(const PostRequest &req) override {
 		last_post = req;
 		const auto it = post_responses.find(req.url);
 		if (it == post_responses.end()) {
@@ -166,6 +166,7 @@ TEST_CASE("Google: QueryTokeninfo POSTs with access_token in body", "[google][ht
 	// Tokeninfo is unauthenticated -- NO Basic auth header.
 	CHECK(http.last_post->basic_user.empty());
 	CHECK(http.last_post->basic_pass.empty());
+	CHECK(http.last_post->secrets == std::vector<std::string> {"the-opaque-token"});
 }
 
 TEST_CASE("Google: QueryTokeninfo: HTTP 400 surfaces as active=false", "[google][http]") {

@@ -245,7 +245,6 @@ static std::optional<std::vector<Jwk>> FetchAndParseJwks(const std::string &kid,
 		}
 		return std::nullopt;
 	}
-	ctx.jwks_cache.RecordJwksFetchSuccess(opts.now_s, ctx.jwks_uri);
 	return keys;
 }
 
@@ -393,6 +392,7 @@ static std::optional<VerifyResult> TryRefreshRotatedKid(std::string_view token, 
 	CommitTargetKid(kid, reservation_id, token, token_alg, keys_by_kid, opts, ctx, effective_refresh,
 	                verified_candidate);
 	IngestSiblingKeys(keys_by_kid, kid, opts.now_s, ctx);
+	ctx.jwks_cache.RecordJwksFetchSuccess(opts.Now(), ctx.jwks_uri); // as fresh as the answer, not as the request
 
 	ctx.jwks_cache.SetLastRefreshReason(ToString(effective_refresh->reason_enum));
 	return ReverifyAfterCommit(token, kid, token_alg, opts, ctx, verified_candidate);
@@ -427,6 +427,39 @@ std::size_t IngestJwksDocument(JwksCache &cache, std::string_view body, std::int
 	return stored;
 }
 
+// The keys may have changed or ended while the refresh was on its way: `before`, and what it said about the token,
+// count only if they are still there.
+static VerifyResult VerifyAfterFailedRefresh(std::string_view token, const JwtParsed &parsed,
+                                             const std::vector<Jwk> &before, VerifyResult said,
+                                             const VerifyOptions &opts, ValidateContext &ctx) {
+	const auto lookup = ctx.jwks_cache.Lookup(parsed.kid, opts.Now(), ctx.jwks_uri);
+	if (lookup.status != JwksLookupStatus::Hit) {
+		return VerifyResult::JwksFetchFailed;
+	}
+	const auto matching = MatchingKeys(lookup.keys, parsed.alg);
+	if (SameKeyMaterial(matching, before)) {
+		return said;
+	}
+	return matching.empty() ? VerifyResult::NoMatchingKey : VerifyWithCachedKeys(token, matching, opts);
+}
+
+// Whether a request may follow. If not, `out` says what counts instead. A client that refuses throws when it is asked,
+// before any throttle has noted the request.
+static bool MayFetch(ValidateContext &ctx, VerifyResult &out) {
+	switch (ctx.http.ReadyFor(ctx.jwks_uri)) {
+	case IHttpClient::Ready::RUNNING:
+		out = VerifyResult::JwksFetchRunning;
+		return false;
+	case IHttpClient::Ready::REFUSED:
+		ctx.http.Get(ctx.jwks_uri);
+		out = VerifyResult::JwksFetchFailed;
+		return false;
+	case IHttpClient::Ready::YES:
+		break;
+	}
+	return true;
+}
+
 static VerifyResult ValidateParsedToken(std::string_view token, const std::optional<JwtParsed> &parsed,
                                         const VerifyOptions &opts, ValidateContext &ctx, RefreshEvent *out_refresh) {
 	if (IsForbiddenAlgorithm(parsed->alg) || !IsAlgorithmAllowed(parsed->alg, opts.allowed_algorithms)) {
@@ -440,24 +473,22 @@ static VerifyResult ValidateParsedToken(std::string_view token, const std::optio
 	const auto first_lookup = ctx.jwks_cache.Lookup(parsed->kid, opts.now_s, ctx.jwks_uri);
 	if (first_lookup.status == JwksLookupStatus::Hit) {
 		const auto matching = MatchingKeys(first_lookup.keys, parsed->alg);
-		if (!matching.empty()) {
-			const auto cached_result = VerifyWithCachedKeys(token, matching, opts);
-			if (!IsCachedKeyUnusable(cached_result) &&
-			    !ctx.jwks_cache.RefreshDue(parsed->kid, opts.now_s, ctx.jwks_uri)) {
-				return cached_result;
-			}
-			// The key did not fit, or it is time to ask whether the provider still publishes it. Without an answer
-			// the cached key counts.
-			if (const auto refreshed = TryRefreshRotatedKid(token, parsed->kid, parsed->alg, opts, ctx, out_refresh)) {
-				return *refreshed;
-			}
+		const auto cached_result =
+		    matching.empty() ? VerifyResult::NoMatchingKey : VerifyWithCachedKeys(token, matching, opts);
+		if (!matching.empty() && !IsCachedKeyUnusable(cached_result) &&
+		    (!ctx.jwks_cache.RefreshDue(parsed->kid, opts.now_s, ctx.jwks_uri) ||
+		     ctx.http.ReadyFor(ctx.jwks_uri) != IHttpClient::Ready::YES)) {
 			return cached_result;
 		}
-		// matching is empty: cached key has different alg or use. Attempt rate-limited refresh.
+		// The key did not fit, or it is time to ask whether the provider still publishes it.
+		VerifyResult instead;
+		if (!MayFetch(ctx, instead)) {
+			return instead;
+		}
 		if (const auto refreshed = TryRefreshRotatedKid(token, parsed->kid, parsed->alg, opts, ctx, out_refresh)) {
 			return *refreshed;
 		}
-		return VerifyResult::NoMatchingKey;
+		return VerifyAfterFailedRefresh(token, *parsed, matching, cached_result, opts, ctx);
 	}
 	if (first_lookup.status == JwksLookupStatus::RateLimited) {
 		ctx.jwks_cache.IncrementThrottledRefreshes(/*is_budget=*/false, opts.now_s);
@@ -470,6 +501,11 @@ static VerifyResult ValidateParsedToken(std::string_view token, const std::optio
 
 	if (ctx.jwks_cache.HasFreshJwksDocument(opts.now_s, kGlobalFetchBudgetWindowSeconds, ctx.jwks_uri)) {
 		return VerifyResult::UnknownKid;
+	}
+
+	VerifyResult instead;
+	if (!MayFetch(ctx, instead)) {
+		return instead;
 	}
 
 	if (!ctx.jwks_cache.CanFetchJwks(opts.now_s)) {
@@ -492,7 +528,6 @@ static VerifyResult ValidateParsedToken(std::string_view token, const std::optio
 		ctx.jwks_cache.OnFetchMiss(parsed->kid, opts.now_s, ctx.jwks_uri);
 		return VerifyResult::UnknownKid;
 	}
-	ctx.jwks_cache.RecordJwksFetchSuccess(opts.now_s, ctx.jwks_uri);
 
 	const auto keys_by_kid = GroupSigningKeysByKid(keys);
 
@@ -506,6 +541,8 @@ static VerifyResult ValidateParsedToken(std::string_view token, const std::optio
 			ctx.jwks_cache.OnPassiveFetchSuccess(k_kid, usable, opts.now_s, ctx.jwks_uri);
 		}
 	}
+
+	ctx.jwks_cache.RecordJwksFetchSuccess(opts.Now(), ctx.jwks_uri); // as fresh as the answer, not as the request
 
 	const auto second_lookup = ctx.jwks_cache.Lookup(parsed->kid, opts.now_s, ctx.jwks_uri);
 	if (second_lookup.status != JwksLookupStatus::Hit || second_lookup.keys.empty()) {

@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -25,13 +24,13 @@
 #include "audit.hpp"
 #include "audit_sink.hpp"
 #include "github_check.hpp"
-#include "http_client_duckdb.hpp"
+#include "http_send.hpp"
 #include "jwt_parse.hpp"
 #include "jwt_verify.hpp"
+#include "key_fetches.hpp"
 #include "plaintext_guard.hpp"
 #include "providers.hpp"
 #include "quack_oauth_state.hpp"
-#include "retry_http_client.hpp"
 #include "secret_accessor.hpp"
 #include "secrets.hpp"
 #include "secure_scrub.hpp"
@@ -250,6 +249,8 @@ static const char *VerifyResultReason(quack_oauth::VerifyResult r) {
 		return "unknown_kid";
 	case quack_oauth::VerifyResult::JwksFetchFailed:
 		return "jwks_fetch_failed";
+	case quack_oauth::VerifyResult::JwksFetchRunning:
+		return "jwks_fetch_running";
 	case quack_oauth::VerifyResult::JwksThrottled:
 		return "jwks_throttled";
 	case quack_oauth::VerifyResult::NoMatchingKey:
@@ -271,6 +272,11 @@ static void EmitTokenAudit(ClientContext &context, const string &token, quack_oa
 	}
 	e.reason = reason;
 	EmitAuditEvent(context, e);
+}
+
+static int64_t NowSeconds() {
+	return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
+	    .count();
 }
 
 // Per-row validation result the row-validator lambdas return. `principal`
@@ -297,13 +303,14 @@ struct ThrottledLogEvent {
 	}
 };
 
+// Releases the lock of the database around a request, its repeats and its pauses.
 class UnlockingHttpClient : public quack_oauth::IHttpClient {
 public:
 	UnlockingHttpClient(quack_oauth::IHttpClient &inner, std::unique_lock<std::mutex> &guard)
 	    : inner_(inner), guard_(guard) {
 	}
 
-	std::optional<Response> Get(std::string_view url) override {
+	Answer Get(std::string_view url) override {
 		guard_.unlock();
 		try {
 			auto result = inner_.Get(url);
@@ -315,7 +322,7 @@ public:
 		}
 	}
 
-	std::optional<Response> Post(const PostRequest &req) override {
+	Answer Post(const PostRequest &req) override {
 		guard_.unlock();
 		try {
 			auto result = inner_.Post(req);
@@ -327,9 +334,89 @@ public:
 		}
 	}
 
+	Ready ReadyFor(std::string_view url) override {
+		return inner_.ReadyFor(url);
+	}
+
 private:
 	quack_oauth::IHttpClient &inner_;
 	std::unique_lock<std::mutex> &guard_;
+};
+
+// Fetches signing keys, one request at a time for each address and all sessions of the database. The request belongs to
+// nobody: it has no ClientContext, and goes on when the session that needed it first is interrupted.
+class KeyFetchClient : public quack_oauth::IHttpClient {
+public:
+	KeyFetchClient(ClientContext &context_p, const Caller &caller_p, QuackOauthState &state_p,
+	               std::unique_lock<std::mutex> &guard_p)
+	    : context(context_p), caller(caller_p), state(state_p), guard(guard_p) {
+		if (!state.key_fetches) {
+			state.key_fetches = std::make_shared<quack_oauth::KeyFetches>(state.mu);
+		}
+	}
+
+	// From now on this session waits no longer than REQUEST_TIME_LIMIT, however many requests it waits for.
+	void Begin() {
+		stops = caller.Stops();
+	}
+
+	Ready ReadyFor(std::string_view url) override {
+		return !caller.MayAccess()                       ? Ready::REFUSED
+		       : state.key_fetches->Running(string(url)) ? Ready::RUNNING
+		                                                 : Ready::YES;
+	}
+
+	Answer Get(std::string_view url_p) override {
+		RequireRequest(caller, url_p);
+		const string url(url_p);
+		auto &db = *context.db;
+		auto &shared = state;
+		return state.key_fetches->Get(
+		    guard, url,
+		    [&db, url](const std::atomic<bool> &stop) {
+			    const HostCaller host(db, std::chrono::steady_clock::now() + REQUEST_TIME_LIMIT, HostAccess::BY_SETTING,
+				                      &stop);
+			    return CallerHttpClient(host).Get(url);
+		    },
+		    [&shared, url](const Answer &answer) {
+			    std::string error;
+			    quack_oauth::IngestJwksDocument(shared.jwks_cache, answer->body, NowSeconds(), url, error);
+		    },
+		    stops.deadline, Check());
+	}
+
+	// For the fetch that JwksFetchRunning speaks of. False: it failed.
+	bool Wait(const string &url) {
+		return state.key_fetches->Wait(guard, url, stops.deadline, Check());
+	}
+
+private:
+	quack_oauth::KeyFetches::Check Check() const {
+		return [this] {
+			if (stops.Stopped()) {
+				caller.ThrowIfStopped();
+			}
+		};
+	}
+
+	ClientContext &context;
+	const Caller &caller;
+	QuackOauthState &state;
+	std::unique_lock<std::mutex> &guard;
+	datazoo::http::Canceller stops;
+};
+
+// R-N-3: also if the check ends with an exception.
+class ScrubbedToken {
+public:
+	explicit ScrubbedToken(std::string_view raw_token) : text(quack_oauth::StripBearerPrefix(raw_token)) {
+	}
+	~ScrubbedToken() {
+		quack_oauth::SecureScrub(text);
+	}
+	ScrubbedToken(const ScrubbedToken &) = delete;
+	ScrubbedToken &operator=(const ScrubbedToken &) = delete;
+	std::string text;
 };
 
 static std::string EmitAuditsAndScrub(ClientContext &context, string &token_str, const RowValidation &row,
@@ -388,7 +475,7 @@ static void LogThrottledEvents(ClientContext &context, QuackOauthState &shared_s
 	throttled_events.erase(std::unique(throttled_events.begin(), throttled_events.end()), throttled_events.end());
 	for (const auto &item : throttled_events) {
 		const string safe_kid = SanitizeLogField(item.kid, 256);
-		const string safe_uri = SanitizeLogField(item.jwks_uri, 512);
+		const string safe_uri = SanitizeLogField(quack_oauth::AddressForText(item.jwks_uri), 512);
 		const string dedup_key = safe_kid + ":" + item.reason + ":" + safe_uri;
 
 		auto it = shared_state.last_throttle_logged_s.find(dedup_key);
@@ -439,24 +526,15 @@ static void WithValidationContext(ClientContext &context, Fn &&run) {
 	opts.expected_issuer = cfg.issuer;
 	opts.expected_audience = cfg.audience;
 	opts.clock_skew_s = cfg.clock_skew_s;
-	opts.clock = []() -> int64_t {
-		return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
-		    .count();
-	};
+	opts.clock = NowSeconds;
 	opts.now_s = opts.clock();
 
 	auto &shared_state = GetQuackOauthState(context);
-	// R-N-7: wrap with one retry on transient failure (5xx / transport).
-	DuckdbHttpClient base_http;
+	QueryCaller caller(context);
+	CallerHttpClient sending_http(caller); // R-N-7: one repeat after a transient failure
 
 	std::unique_lock<std::mutex> guard(shared_state.mu);
-	UnlockingHttpClient unlocking_http(base_http, guard);
-	quack_oauth::RetryingHttpClient http(unlocking_http, /*max_retries=*/1, std::chrono::milliseconds(1000),
-	                                     [&](std::chrono::milliseconds delay) {
-		                                     guard.unlock();
-		                                     std::this_thread::sleep_for(delay);
-		                                     guard.lock();
-	                                     });
+	UnlockingHttpClient http(sending_http, guard);
 	std::vector<ThrottledLogEvent> throttled_events;
 
 	if (cfg.mode == "introspect") {
@@ -506,12 +584,24 @@ static void WithValidationContext(ClientContext &context, Fn &&run) {
 			return r;
 		});
 	} else { // jwks
-		quack_oauth::ValidateContext vctx {http, shared_state.jwks_cache, cfg.jwks_uri};
+		KeyFetchClient keys(context, caller, shared_state, guard);
+		quack_oauth::ValidateContext vctx {keys, shared_state.jwks_cache, cfg.jwks_uri};
 		run(opts.now_s, shared_state, guard, cfg.jwks_uri, throttled_events, [&](string &token_str) -> RowValidation {
 			RowValidation r;
-			opts.now_s = opts.clock(); // the rows before may have waited for the provider
 			quack_oauth::RefreshEvent refresh_event;
-			r.outcome = quack_oauth::ValidateToken(token_str, opts, vctx, &refresh_event);
+			keys.Begin();
+			while (true) {
+				opts.now_s = opts.clock(); // the rows before, or this one, may have waited for the provider
+				refresh_event = quack_oauth::RefreshEvent();
+				r.outcome = quack_oauth::ValidateToken(token_str, opts, vctx, &refresh_event);
+				if (r.outcome != quack_oauth::VerifyResult::JwksFetchRunning) {
+					break;
+				}
+				if (!keys.Wait(cfg.jwks_uri)) {
+					r.outcome = quack_oauth::VerifyResult::JwksFetchFailed;
+					break;
+				}
+			}
 			if (!refresh_event.reason.empty()) {
 				r.refresh_kid = std::move(refresh_event.kid);
 				r.refresh_reason = std::move(refresh_event.reason);
@@ -559,7 +649,8 @@ static void RunValidationLoop(Vector &tokens, idx_t count, Vector &result, Clien
 			}
 
 			const auto raw_token = tok_data[tok_idx].GetString();
-			auto token_str = std::string(quack_oauth::StripBearerPrefix(raw_token));
+			ScrubbedToken token(raw_token);
+			auto &token_str = token.text;
 			const auto row = validate_row(token_str);
 			const bool ok = row.outcome == quack_oauth::VerifyResult::Ok;
 			out_data[i] = ok;
@@ -576,9 +667,10 @@ static void RunValidationLoop(Vector &tokens, idx_t count, Vector &result, Clien
 			EmitAuditsAndScrub(context, token_str, row, now_s, guard, jwks_uri, throttled_events);
 		}
 	} else {
-		UnaryExecutor::Execute<string_t, bool>(tokens, result, count, [&](string_t token) {
-			const auto raw_token = token.GetString();
-			auto token_str = std::string(quack_oauth::StripBearerPrefix(raw_token));
+		UnaryExecutor::Execute<string_t, bool>(tokens, result, count, [&](string_t raw) {
+			const auto raw_token = raw.GetString();
+			ScrubbedToken token(raw_token);
+			auto &token_str = token.text;
 			const auto row = validate_row(token_str);
 			const bool ok = row.outcome == quack_oauth::VerifyResult::Ok;
 			EmitAuditsAndScrub(context, token_str, row, now_s, guard, jwks_uri, throttled_events);
@@ -660,21 +752,24 @@ static void CheckTokenScalarFun3(DataChunk &args, ExpressionState &state, Vector
 }
 
 bool AuthenticateQuackOauthSession(ClientContext &context, const string &session_id, const string &token) {
+	auto &session = GetQuackOauthSessionState(context);
+	auto forget = [&session]() {
+		std::lock_guard<std::mutex> guard(session.mu);
+		session.session_principals.clear();
+	};
+	{
+		std::lock_guard<std::mutex> guard(session.mu);
+		if (session_id.empty() || (!session.session_id.empty() && session.session_id != session_id)) {
+			throw InvalidInputException("quack_oauth: a connection must belong to exactly one host session");
+		}
+		session.session_id = session_id;
+	}
+	// Failed reauthentication must not leave the previous identity active. Before the transaction, because one that was
+	// aborted refuses to run anything.
+	forget();
 	bool accepted = false;
-	bool attempted = false;
 	try {
 		context.RunFunctionInTransaction([&]() {
-			auto &session = GetQuackOauthSessionState(context);
-			{
-				std::lock_guard<std::mutex> guard(session.mu);
-				if (session_id.empty() || (!session.session_id.empty() && session.session_id != session_id)) {
-					throw InvalidInputException("quack_oauth: a connection must belong to exactly one host session");
-				}
-				session.session_id = session_id;
-				attempted = true;
-				// Failed reauthentication must not leave the previous identity active.
-				session.session_principals.clear();
-			}
 			EnforcePlaintextGuard(context);
 			Vector tokens(LogicalType::VARCHAR);
 			tokens.SetValue(0, Value(token));
@@ -685,11 +780,7 @@ bool AuthenticateQuackOauthSession(ClientContext &context, const string &session
 			accepted = result.GetValue(0).GetValue<bool>();
 		});
 	} catch (...) {
-		if (attempted) {
-			auto &session = GetQuackOauthSessionState(context);
-			std::lock_guard<std::mutex> guard(session.mu);
-			session.session_principals.clear();
-		}
+		forget();
 		throw;
 	}
 	return accepted;
@@ -706,7 +797,8 @@ bool ValidateSingleQuackOauthToken(ClientContext &context, const string &token,
 		                      if (out_now_s != nullptr) {
 			                      *out_now_s = now_s;
 		                      }
-		                      auto token_str = std::string(quack_oauth::StripBearerPrefix(token));
+		                      ScrubbedToken scrubbed(token);
+		                      auto &token_str = scrubbed.text;
 		                      const auto row = validate_row(token_str);
 		                      ok = row.outcome == quack_oauth::VerifyResult::Ok;
 		                      if (ok && row.have_principal) {

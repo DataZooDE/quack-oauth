@@ -123,6 +123,7 @@ VerifyResult ValidateTokenViaGithubCheck(std::string_view token, const VerifyOpt
 	req.content_type = "application/json";
 	req.basic_user = ctx.client_id;
 	req.basic_pass = ctx.client_secret;
+	req.secrets = {std::string(token)};
 	{
 		std::ostringstream body;
 		body << R"({"access_token":")" << JsonEscape(token) << R"("})";

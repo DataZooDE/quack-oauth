@@ -25,7 +25,8 @@ The host must:
    Do not expose the native authentication API through a SQL wrapper, and do not
    treat a client's own call to the authorization scalar as an enforcement hook.
 5. Reauthenticate only with the same session ID. Failed reauthentication removes
-   the old principal, including on configuration/transport failures. A different
+   the old principal, including on configuration/transport failures and in a transaction
+   that is already aborted. A different
    ID is rejected; create a fresh connection for another session.
 6. Destroy the session connection on disconnect or expiration. Do not pool or
    reuse an authenticated ClientContext for a different user.
@@ -33,8 +34,8 @@ The host must:
 Current upstream quack's SQL callback interface does not implement this contract.
 It needs a host integration change before successful OAuth sessions can resume.
 This PR does not change that separate repository or claim end-to-end wire support.
-Legacy E2E success tests and SQL templates that seed through the three-argument
-callback are migration work, not expected passing tests for this version.
+What a session may do after a login through the native API is tested in
+`test/security/test_policies.py` and `test/security/test_session_isolation.py`.
 
 ## State and visibility
 

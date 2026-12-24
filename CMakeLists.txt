@@ -45,12 +45,8 @@ if(BUILD_UNITTESTS AND NOT EMSCRIPTEN)
   endif()
 endif()
 
-# DuckDB ships cpp-httplib (namespace `duckdb_httplib_openssl`) under its
-# third_party tree. Use it directly rather than adding a separate vcpkg dep,
-# matching `../erpl-web/CMakeLists.txt` precedent. Pure-logic targets
-# (Catch2 unit tests) intentionally do NOT get this include path -- only
-# the DUCKDB_SOURCES module `http_client_duckdb.cpp` uses it.
-# This dependency is in the pinned DuckDB source tree, not the extension.
+# The telemetry library uses the cpp-httplib that DuckDB ships (namespace `duckdb_httplib_openssl`). The extension's own
+# requests go through datazoo-http.
 include_directories("${CMAKE_SOURCE_DIR}/third_party/httplib")
 
 # Anonymous usage telemetry (shared library with ../erpl and ../erpl-web).
@@ -80,6 +76,22 @@ if(NOT TARGET datazoo_banner)
     add_subdirectory(datazoo-banner)
 endif()
 
+# datazoo-http: the HTTP client and the OAuth2 grants our extensions share (docs/design/datazoo-http-move.md),
+# pinned by commit. Linked, not used by request code yet. Native only, like the sources that send requests.
+# Guards: a host that links several of our extensions has each extension's own copy; the first one defines the
+# target. duckdb-compat goes first, the library takes its include path (never a link: DuckDB exports our targets).
+if(NOT EMSCRIPTEN)
+  if(NOT TARGET duckdb_compat)
+    add_subdirectory(duckdb-compat)
+  endif()
+  set(DATAZOO_HTTP_TRANSPORT ON CACHE BOOL "" FORCE)
+  # The client of before datazoo::http: nothing here uses it.
+  set(DATAZOO_OAUTH2_OLD_CLIENT OFF CACHE BOOL "" FORCE)
+  if(NOT TARGET datazoo_oauth2)
+    add_subdirectory(datazoo-http)
+  endif()
+endif()
+
 # Pure-logic sources (no DuckDB includes) -- compiled into BOTH the extension
 # and the Catch2 unit-test binary. See docs/IMPLEMENTATION.md section 2.3.
 set(PURE_SOURCES
@@ -93,6 +105,7 @@ set(PURE_SOURCES
     src/device_code.cpp
     src/env_overrides.cpp
     src/github_check.cpp
+    src/http_client.cpp
     src/idp_probe.cpp
     src/introspect.cpp
     src/jwks_cache.cpp
@@ -105,9 +118,7 @@ set(PURE_SOURCES
     src/policy.cpp
     src/principal_expiry.cpp
     src/providers.cpp
-    src/retry_http_client.cpp
     src/secure_scrub.cpp
-    src/token_endpoint.cpp
     src/tokeninfo.cpp
     src/tracing_redact.cpp
     src/validator.cpp
@@ -131,8 +142,7 @@ set(DUCKDB_WASM_SAFE_SOURCES
     src/tracing_log.cpp
 )
 
-# DuckDB-coupled sources that DO touch the network (duckdb_httplib_openssl
-# or rely on it via the validator). Compiled into native builds only; the
+# DuckDB-coupled sources that DO touch the network, through datazoo-http. Compiled into native builds only; the
 # matching Register* calls in quack_oauth_extension.cpp are guarded with
 # `#ifndef __EMSCRIPTEN__` so the wasm build links cleanly without them.
 set(DUCKDB_NATIVE_ONLY_SOURCES
@@ -140,10 +150,13 @@ set(DUCKDB_NATIVE_ONLY_SOURCES
     src/authorize_sql_function.cpp
     src/check_token_function.cpp
     src/device_login_function.cpp
-    src/http_client_duckdb.cpp
+    src/http_send.cpp
+    src/key_fetches.cpp
     src/login_function.cpp
     src/logout_function.cpp
+    src/oauth_tokens.cpp
     src/refresh_function.cpp
+    src/token_site.cpp
 )
 
 # Server-callback mode (erpl-gateway IDENTITY-CONTRACT v3) targets quack 3bc63c0, which ships with
@@ -198,8 +211,8 @@ if(APPLE)
 endif()
 
 if(NOT EMSCRIPTEN)
-  target_link_libraries(${EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp posthog_telemetry datazoo_banner)
-  target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp posthog_telemetry datazoo_banner)
+  target_link_libraries(${EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp posthog_telemetry datazoo_banner datazoo_http_duckdb datazoo_http_transport datazoo_oauth2)
+  target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp posthog_telemetry datazoo_banner datazoo_http_duckdb datazoo_http_transport datazoo_oauth2)
 else()
   target_link_libraries(${EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp datazoo_banner)
   target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp datazoo_banner)
@@ -227,6 +240,8 @@ if(Catch2_FOUND AND NOT EMSCRIPTEN)
   if(QUACK_OAUTH_UNIT_TEST_SOURCES)
     add_executable(quack_oauth_unit_tests
       ${PURE_SOURCES}
+      src/key_fetches.cpp
+      src/token_site.cpp
       ${QUACK_OAUTH_UNIT_TEST_SOURCES}
     )
     target_include_directories(quack_oauth_unit_tests PRIVATE src/include)
@@ -236,6 +251,8 @@ if(Catch2_FOUND AND NOT EMSCRIPTEN)
       OpenSSL::SSL
       OpenSSL::Crypto
       jwt-cpp::jwt-cpp
+      datazoo_http_transport
+      datazoo_oauth2
     )
     set_target_properties(quack_oauth_unit_tests PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test"
