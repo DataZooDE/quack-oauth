@@ -642,6 +642,8 @@ void QuackOauthHost::StopInternal() {
 	// returns: SetWakeup takes wake_mu, under which a wake-up in flight runs.
 	if (state) {
 		QuackOauthSetWakeup(*state, nullptr);
+		// A connect that waits for signing keys ends now, before quack stops and the database may close.
+		QuackOauthStopFetches(*state);
 	}
 	{
 		std::lock_guard<std::mutex> guard(sweeper_mu);

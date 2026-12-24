@@ -158,6 +158,8 @@ public:
 	static unique_ptr<QuackOauthHost> Start(DatabaseInstance &db, QuackOauthHostOptions options);
 	~QuackOauthHost();
 
+	// Ends a running request for signing keys at once and returns when it has ended; VerifyBearerToken knows only cached
+	// keys afterwards. No call on this host may still run when it is destroyed.
 	void Stop();
 	bool Serving() const;
 	// The URI quack actually bound (after port 0 resolution), e.g. quack:localhost:41234.

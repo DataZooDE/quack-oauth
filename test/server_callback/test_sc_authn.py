@@ -48,12 +48,30 @@ def test_valid_token_is_accepted_and_bound(host, client, keycloak):
 def test_host_starts_with_external_access_off(host, client, keycloak):
     """erpl-gateway switches external access off after its pinned LOADs (P29) and only then starts the
     host (the host sets the configuration lock). Start must not depend on SQL that reads the
-    extension directory, such as duckdb_extensions(), which external access off refuses."""
-    h = host("--external-access-off")
+    extension directory, such as duckdb_extensions(), which external access off refuses. The gateway
+    allows the requests for the signing keys, and only these, in the host's configuration."""
+    h = host("--external-access-off", "--allow-key-fetch")
     assert h.query("SELECT current_setting('enable_external_access')") == [["false"]]
     c, r = connect(client, h, keycloak.token("alice"))
     assert r["ok"], r
     assert whoami(c) == keycloak.principal(keycloak.token("alice"))
+
+
+def test_external_access_off_refuses_logins_without_the_hosts_option(host, client, keycloak):
+    """The audit tells the host's author what to do. The client learns nothing about the host."""
+    h = host("--external-access-off")
+    c, r = connect(client, h, keycloak.token("alice"))
+    assert_gw(r["error"], "GW-A015", "unavailable")
+    for internal in ("external_access", "allow_key_fetch", "jwks", keycloak.issuer):
+        assert internal not in r["error"], r["error"]
+    denied = [a for a in h.audit() if a["event"] == "authn_denied"]
+    assert len(denied) == 1 and not denied[0]["principal"], denied
+    assert denied[0]["detail"] == (
+        f"token verification failed: the signing keys of {keycloak.issuer} cannot be fetched: "
+        "enable_external_access is false in this database. For the author of the host: "
+        "QuackOauthServerConfig::allow_key_fetch_without_external_access = true, set before "
+        "QuackOauthHost::Start, allows the requests to the configured jwks_uri addresses, and nothing else")
+    assert h.sessions() == []
 
 
 @pytest.mark.parametrize("listen", ["quack:[::1]:0", "quack:127.0.0.1:0"])

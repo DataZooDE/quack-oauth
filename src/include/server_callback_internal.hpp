@@ -33,6 +33,9 @@ quack_oauth::SessionRegistry &QuackOauthRegistry(QuackOauthServerState &state);
 vector<QuackOauthJwksPrefetchResult> QuackOauthPrefetchJwks(QuackOauthServerState &state,
                                                             std::chrono::steady_clock::time_point deadline,
                                                             int64_t timeout_ms);
+// When the host stops: ends the running requests for signing keys and returns when none is left; later ones fail at
+// once. Tokens whose key is cached are verified as before. Takes the issuer locks one after another.
+void QuackOauthStopFetches(QuackOauthServerState &state);
 const QuackOauthServerConfig &QuackOauthConfig(QuackOauthServerState &state);
 // Writes an audit record now (fills ts, key id and the session HMAC from `connection_id` if given). The
 // sink is a gateway call-out: never call this with a host lock held; collect into a

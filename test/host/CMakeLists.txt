@@ -116,7 +116,7 @@ duckdb_link_extensions(quack_oauth_wire_test PRIVATE ${TEST_HOST_EXTENSIONS})
 # provider needed.
 find_package(OpenSSL REQUIRED)
 find_package(jwt-cpp CONFIG REQUIRED)
-add_executable(quack_oauth_host_test host_test.cpp host_api_test.cpp mesh_peer_test.cpp)
+add_executable(quack_oauth_host_test host_test.cpp host_api_test.cpp mesh_peer_test.cpp requests_test.cpp)
 target_include_directories(quack_oauth_host_test PRIVATE
   ${CMAKE_CURRENT_BINARY_DIR}/generated
   ${DUCKDB_SOURCE_DIR}/src/include
