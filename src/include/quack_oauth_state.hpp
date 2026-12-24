@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -12,6 +13,10 @@
 #include "audit.hpp"
 #include "decision_cache.hpp"
 #include "jwks_cache.hpp"
+
+namespace quack_oauth {
+class KeyFetches; // native builds only
+}
 
 namespace duckdb {
 
@@ -27,6 +32,8 @@ struct QuackOauthState : public ObjectCacheEntry {
 	quack_oauth::DecisionCache decision_cache;
 	std::unordered_map<string, int64_t> last_throttle_logged_s;
 	std::mutex mu;
+	// Null until the first fetch. The last member, so that it ends first: a running fetch uses the others.
+	std::shared_ptr<quack_oauth::KeyFetches> key_fetches;
 
 	QuackOauthState();
 	static string ObjectType() {

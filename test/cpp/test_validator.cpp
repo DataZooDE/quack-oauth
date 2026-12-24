@@ -2387,3 +2387,25 @@ TEST_CASE("Validator: a document is as fresh as its answer, not as its request",
 	      VerifyResult::UnknownKid);
 	CHECK(http.call_count == 1);
 }
+
+TEST_CASE("Validator: while the keys are on their way for somebody else, only who needs them is told to wait",
+          "[validator][single-flight]") {
+	struct Running : FakeHttpClient {
+		Ready ReadyFor(std::string_view) override {
+			return Ready::RUNNING;
+		}
+	} http;
+	const auto &k = GetValidatorKey();
+	const auto rotated = GenerateValidatorKey(k.jwk.kid);
+	const auto unknown = GenerateValidatorKey("kid-unknown");
+	JwksCache cache(30);
+	cache.OnFetchSuccess(k.jwk.kid, {k.jwk}, 1700000000 - 4000, kTestJwksUri);
+	cache.RecordJwksFetch(1700000000); // the running one
+	ValidateContext ctx {http, cache, kTestJwksUri};
+	CHECK(ValidateToken(Sign(k, 1700003600, 1700000000), BaseOpts(), ctx) == VerifyResult::Ok);
+	CHECK(ValidateToken(Sign(k, 1700003600, 1700000000), BaseOpts(1700000010), ctx) == VerifyResult::Ok);
+	CHECK(ValidateToken(Sign(rotated, 1700003600, 1700000000), BaseOpts(), ctx) == VerifyResult::JwksFetchRunning);
+	CHECK(ValidateToken(Sign(unknown, 1700003600, 1700000000), BaseOpts(), ctx) == VerifyResult::JwksFetchRunning);
+	CHECK(http.call_count == 0);
+	CHECK(cache.GetThrottledRefreshesCount() == 0);
+}

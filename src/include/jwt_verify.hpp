@@ -32,6 +32,7 @@ enum class VerifyResult {
 	UnknownKid,
 	JwksFetchFailed,
 	JwksThrottled,
+	JwksFetchRunning, // for somebody else: wait for it and ask again. Only from a client that says so (ReadyFor)
 };
 
 struct VerifyOptions {

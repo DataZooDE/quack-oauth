@@ -227,9 +227,13 @@ http::ExchangeParts Way::Parts() const {
 	return {*transport, *pool, *governor, http::Clock::System()};
 }
 
+static void RequireAccessTo(const Caller &caller, const http::Origin &origin) {
+	caller.RequireAccess("quack_oauth: " + origin.host + " cannot be reached");
+}
+
 Way OpenWay(const Caller &caller, const http::Origin &origin, const SendOptions &options,
             const http::Redactor &redactor) {
-	caller.RequireAccess("quack_oauth: " + origin.host + " cannot be reached");
+	RequireAccessTo(caller, origin);
 	auto config = options.transport;
 	if (config.user_agent.empty()) {
 		config.user_agent = string("quack-oauth/") + QUACK_OAUTH_BANNER.version;
@@ -258,6 +262,10 @@ http::Url ParseAddress(std::string_view url) {
 	} catch (const std::invalid_argument &error) {
 		throw InvalidInputException("quack_oauth: a configured address cannot be used: %s", error.what());
 	}
+}
+
+void RequireRequest(const Caller &caller, std::string_view url) {
+	RequireAccessTo(caller, ParseAddress(url).origin);
 }
 
 quack_oauth::IHttpClient::Answer Send(const Caller &caller, const string &method,

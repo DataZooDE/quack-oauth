@@ -159,6 +159,7 @@ set(DUCKDB_NATIVE_ONLY_SOURCES
     src/device_login_function.cpp
     src/http_client_duckdb.cpp
     src/http_send.cpp
+    src/key_fetches.cpp
     src/login_function.cpp
     src/logout_function.cpp
     src/refresh_function.cpp
@@ -245,6 +246,7 @@ if(Catch2_FOUND AND NOT EMSCRIPTEN)
   if(QUACK_OAUTH_UNIT_TEST_SOURCES)
     add_executable(quack_oauth_unit_tests
       ${PURE_SOURCES}
+      src/key_fetches.cpp
       ${QUACK_OAUTH_UNIT_TEST_SOURCES}
     )
     target_include_directories(quack_oauth_unit_tests PRIVATE src/include)

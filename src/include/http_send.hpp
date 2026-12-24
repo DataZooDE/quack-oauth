@@ -110,6 +110,9 @@ Way OpenWay(const Caller &caller, const datazoo::http::Origin &origin, const Sen
 // The address of a request; throws an InvalidInputException, without the address, if there is no sending to it.
 datazoo::http::Url ParseAddress(std::string_view url);
 
+// Throws what Send() would throw before it sends.
+void RequireRequest(const Caller &caller, std::string_view url);
+
 // Sends a GET (`request.url` only) or a POST. Any status is an answer. Without an answer the reason is free of secrets.
 // Throws a PermissionException if the caller may not send, an InvalidInputException for an address that cannot be used,
 // and what Caller::ThrowIfStopped throws. No lock may be held that others need.

@@ -445,10 +445,16 @@ static VerifyResult VerifyAfterFailedRefresh(std::string_view token, const JwtPa
 // Whether a request may follow. If not, `out` says what counts instead. A client that refuses throws when it is asked, before
 // any throttle has noted the request.
 static bool MayFetch(ValidateContext &ctx, VerifyResult &out) {
-	if (ctx.http.ReadyFor(ctx.jwks_uri) == IHttpClient::Ready::REFUSED) {
+	switch (ctx.http.ReadyFor(ctx.jwks_uri)) {
+	case IHttpClient::Ready::RUNNING:
+		out = VerifyResult::JwksFetchRunning;
+		return false;
+	case IHttpClient::Ready::REFUSED:
 		ctx.http.Get(ctx.jwks_uri);
 		out = VerifyResult::JwksFetchFailed;
 		return false;
+	case IHttpClient::Ready::YES:
+		break;
 	}
 	return true;
 }

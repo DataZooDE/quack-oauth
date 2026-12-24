@@ -7,6 +7,7 @@ import base64
 import json
 import re
 import tempfile
+import threading
 import time
 import unittest
 
@@ -330,6 +331,120 @@ class RequestTests(unittest.TestCase):
                     self.assertLess(time.monotonic() - started, 0.5)
                     site.over.set()
                     self.assertEqual(db.value("waits", "!wait"), "false")
+
+    # --- One fetch of the keys for many sessions ----------------------------------------------------------------
+
+    def gated(self, answer=None):
+        """A site for keys that answers when `go` is set."""
+        go = threading.Event()
+        self.addCleanup(go.set)
+        answer = answer or self.good
+
+        def wait(reply, request):
+            go.wait(30)
+            answer(reply, request)
+        site, db = self.ready("jwks", wait)
+        return go, site, db
+
+    def test_the_second_session_waits_for_the_running_fetch(self):
+        go, site, db = self.gated()
+        names = [f"s{i}" for i in range(6)]
+        for name, statement in zip(names, self.statements("jwks") * 2):
+            db.sql(name, f"!start {statement}")
+        site.wait_for_request()
+        time.sleep(0.3)
+        go.set()
+        for name in names:
+            self.assertIn("true", db.value(name, "!wait"))
+        self.assertEqual(len(site.requests), 1)
+        self.assertEqual(decide(db, self.jwt), ("true", "ok"))
+
+    def test_a_fetch_survives_the_session_that_started_it(self):
+        for leave in ("!interrupt", "!interrupt and close"):
+            for statement in self.statements("jwks"):
+                with self.subTest(leave=leave, statement=statement[:40]):
+                    go, site, db = self.gated()
+                    db.sql("first", f"!start {statement}")
+                    site.wait_for_request()
+                    db.sql("second", f"!start {statement}")
+                    time.sleep(0.2)
+                    db.sql("first", "!interrupt")
+                    self.assertEqual(db.error("first", "!wait"), "INTERRUPT Error: Interrupted!")
+                    if leave != "!interrupt":
+                        db.sql("first", "!close")
+                    go.set()
+                    self.assertIn("true", db.value("second", "!wait"))
+                    self.assertEqual(len(site.requests), 1)
+
+    def test_a_fetch_without_anybody_keeps_its_keys(self):
+        go, site, db = self.gated()
+        db.sql("first", f"!start SELECT quack_oauth_check_token('{self.jwt}')")
+        site.wait_for_request()
+        db.sql("first", "!interrupt")
+        db.error("first", "!wait")
+        go.set()
+        time.sleep(0.3)
+        self.assertEqual(decide(db, self.jwt), ("true", "ok"))
+        self.assertEqual(len(site.requests), 1)
+
+    def test_who_waits_can_be_interrupted(self):
+        go, site, db = self.gated()
+        check = f"SELECT quack_oauth_check_token('{self.jwt}')"
+        db.sql("first", f"!start {check}")
+        site.wait_for_request()
+        db.sql("second", f"!start {check}")
+        time.sleep(0.2)
+        db.sql("second", "!interrupt")
+        self.assertEqual(db.error("second", "!wait"), "INTERRUPT Error: Interrupted!")
+        go.set()
+        self.assertEqual(db.value("first", "!wait"), "true")
+
+    def test_who_waits_does_not_hang_if_the_fetch_fails(self):
+        failures = {
+            "404": lambda reply, request: reply.send(404, {}),
+            "dropped": lambda reply, request: reply.drop(),
+            "HTML": lambda reply, request: reply.send(200, body=b"<html></html>"),
+        }
+        for name, fail in failures.items():
+            for starter_leaves in (False, True):
+                with self.subTest(site=name, starter_leaves=starter_leaves):
+                    go, site, db = self.gated(fail)
+                    for session in ("first", "second", "third"):
+                        db.sql(session, f"!start SELECT quack_oauth_check_token('{self.jwt}')")
+                        if session == "first":
+                            site.wait_for_request()
+                    time.sleep(0.2)
+                    if starter_leaves:
+                        db.sql("first", "!interrupt")
+                        db.error("first", "!wait")
+                    started = time.monotonic()
+                    go.set()
+                    for session in ("second", "third") if starter_leaves else ("first", "second", "third"):
+                        self.assertEqual(db.value(session, "!wait"), "false")
+                    self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_silent_provider_ends_every_wait(self):
+        site, db = self.ready("jwks", lambda reply, request: reply.silence())
+        started = time.monotonic()
+        for session in ("first", "second", "third"):
+            db.sql(session, f"!start SELECT quack_oauth_check_token('{self.jwt}')")
+            time.sleep(0.1)
+        for session in ("first", "second", "third"):
+            self.assertEqual(db.value(session, "!wait"), "false")
+        self.assertLess(time.monotonic() - started, 22)
+        self.assertEqual(len(site.requests), 2)
+
+    def test_the_database_closes_during_a_fetch(self):
+        site = self.site(lambda reply, request: reply.silence())
+        db = Statements()
+        configure(db, "jwks", site.url)
+        db.sql("first", f"!start SELECT quack_oauth_check_token('{self.jwt}')")
+        site.wait_for_request()
+        db.sql("first", "!interrupt")
+        db.error("first", "!wait")
+        started = time.monotonic()
+        db.close()
+        self.assertLess(time.monotonic() - started, 2)
 
     # --- Trust --------------------------------------------------------------------------------------------------
 

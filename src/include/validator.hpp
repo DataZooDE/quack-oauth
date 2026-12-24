@@ -131,6 +131,9 @@ struct IntrospectContext {
 //        refresh commits.
 //      - Miss: fetch the JWKS via `ctx.http.Get(ctx.jwks_uri)`, parse it into
 //        the cache, then verify against the newly-cached JWK.
+//      - A fetch that is needed but already on its way for somebody else (the
+//        client says so, see IHttpClient::ReadyFor): `JwksFetchRunning`. The
+//        caller waits for it and validates again.
 //      - RateLimited: do not fetch; return `JwksThrottled` so callers can
 //        retry after the rate-limit window.
 //   3. The token's `alg` is rejected early per R-S-3 (`none` / HS*); the
