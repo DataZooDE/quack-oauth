@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb_compat/logging.hpp"
 
@@ -692,6 +694,19 @@ static void ValidateChunk(Vector &tokens, idx_t count, Vector &result, ClientCon
 	                      });
 }
 
+// Whether quack is loaded, which registers quack_server_list in system.main. One lookup in the catalog, for each check:
+// duckdb_functions() builds the list of all functions (20 ms and more), and a query that names the missing function makes
+// DuckDB install and load quack. `conn` is a new connection: the transaction of the caller may be older than the listener.
+static bool HasListenerList(Connection &conn) {
+	bool found = false;
+	conn.context->RunFunctionInTransaction([&]() {
+		auto &schema = Catalog::GetSystemCatalog(*conn.context).GetSchema(*conn.context, DEFAULT_SCHEMA);
+		const auto transaction = CatalogTransaction::GetSystemCatalogTransaction(*conn.context);
+		found = schema.GetEntry(transaction, CatalogType::TABLE_FUNCTION_ENTRY, "quack_server_list") != nullptr;
+	});
+	return found;
+}
+
 // R-N-4: refuse to validate a token over the wire when the active quack
 // listener is bound to a non-loopback host AND the operator has not
 // explicitly opted in via `quack_oauth_trust_plaintext = true`. Without quack
@@ -703,15 +718,13 @@ static void EnforcePlaintextGuard(ClientContext &context) {
 		return; // operator has opted into plaintext.
 	}
 
-	// Extensions register in system.main; the full name leaves out functions of the user's schemas.
 	Connection conn(*context.db);
+	if (!HasListenerList(conn)) {
+		return;
+	}
+	// Extensions register in system.main; the full name leaves out functions of the user's schemas.
 	auto result = conn.Query("SELECT listen_uri FROM system.main.quack_server_list()");
 	if (result->HasError()) {
-		auto known = conn.Query("SELECT 1 FROM system.main.duckdb_functions() WHERE database_name = 'system' "
-		                        "AND schema_name = 'main' AND function_name = 'quack_server_list'");
-		if (!known->HasError() && known->RowCount() == 0) {
-			return;
-		}
 		throw InvalidInputException("quack_oauth: refusing to validate a bearer token because it cannot list quack's "
 		                            "listeners, so whether one of them is bound to a non-loopback host is unknown: %s. "
 		                            "If TLS is terminated in front of them, `SET quack_oauth_trust_plaintext = true` "

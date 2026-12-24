@@ -6,6 +6,8 @@ command line tool. No quack server is involved.
 """
 
 import base64
+import hashlib
+import hmac
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -281,9 +283,9 @@ class HardeningTests(unittest.TestCase):
 
     # --- Claims -------------------------------------------------------------------------------------------------
 
-    def jwt_database(self, key, **fields):
+    def jwt_database(self, key, env=None, **fields):
         idp = self.provider({"/keys": {"keys": [key.jwk]}})
-        db = self.database()
+        db = self.database(env=env)
         self.secret(db, "s", jwks_uri=idp.url + "/keys", **fields)
         self.use(db, "s", "jwks")
         return db, idp
@@ -349,6 +351,79 @@ class HardeningTests(unittest.TestCase):
         self.assertIn("cannot list quack's listeners", db.error("client", "!authenticate session-1 opaque-1"))
         db.sql("admin", "SET quack_oauth_trust_plaintext = true")
         self.assertEqual(db.value("client", check), "true")
+
+    def guarded_database(self):
+        """A check that the guard lets through and the provider accepts."""
+        idp = self.provider({"/check": {"active": True, "sub": "u"}})
+        db = self.database()
+        self.secret(db, "s", introspection_endpoint=idp.url + "/check")
+        self.use(db, "s", "introspect")
+        return db, "SELECT quack_oauth_check_token('opaque-1')"
+
+    def test_the_plaintext_guard_does_not_list_all_functions(self):
+        db, check = self.guarded_database()
+        db.sql("admin", "CALL enable_logging('QueryLog')")
+        for call in (check, "!authenticate session-1 opaque-1"):
+            self.assertEqual(db.value("client", call), "true")
+        logged = [row[0] for row in db.sql("admin", "SELECT message FROM duckdb_logs WHERE type = 'QueryLog'")]
+        self.assertTrue(any("quack_oauth_check_token" in query for query in logged), logged)
+        # It takes 20 ms or more, for each check.
+        self.assertEqual([query for query in logged if "FROM system.main.duckdb_functions()" in query], [])
+
+    def test_the_plaintext_guard_does_not_fetch_quack(self):
+        db, check = self.guarded_database()
+        repository = self.provider({})
+        db.sql("admin", f"SET GLOBAL autoinstall_extension_repository = '{repository.url}'")
+        db.sql("admin", "SET GLOBAL autoinstall_known_extensions = true")
+        db.sql("admin", "SET GLOBAL autoload_known_extensions = true")
+        self.assertEqual(db.value("client", check), "true")
+        self.assertEqual(repository.asked, [])
+
+    def test_the_plaintext_guard_sees_a_listener_that_came_during_the_transaction(self):
+        db, check = self.guarded_database()
+        db.sql("client", "BEGIN")
+        self.assertEqual(db.value("client", check), "true")
+        db.sql("admin", "!listener quack:example.test:9494")
+        self.assertIn("bound to a non-loopback host", db.error("client", check))
+
+    def test_a_bad_token_is_refused_with_and_without_a_listener(self):
+        key, other = self.key(), self.key("key-2")
+        db, idp = self.jwt_database(key, {"QUACK_OAUTH_JWKS_MIN_REFRESH_S": "1"}, issuer="https://a.test", audience="a")
+        db.sql("admin", "SET quack_oauth_jwks_min_refresh_s = 1")
+        now = int(time.time())
+        good = {"iss": "https://a.test", "aud": "a", "sub": "u", "exp": now + 600}
+        token = key.token(**good)
+        head, body, signature = token.split(".")
+        middle = len(signature) // 2
+        altered = signature[:middle] + ("A" if signature[middle] != "A" else "B") + signature[middle + 1:]
+        other.kid = other.jwk["kid"] = key.kid  # the same name, another key
+        public = subprocess.run(["openssl", "rsa", "-in", str(key.path), "-pubout"], check=True,
+                                capture_output=True).stdout
+        hs_head = b64(json.dumps({"alg": "HS256", "typ": "JWT", "kid": key.kid}).encode())
+        hs = b64(hmac.new(public, f"{hs_head}.{body}".encode(), hashlib.sha256).digest())
+        none_head = b64(json.dumps({"alg": "none", "typ": "JWT", "kid": key.kid}).encode())
+        bad = {
+            "expired": key.token(**{**good, "exp": now - 600}),
+            "wrong_audience": key.token(**{**good, "aud": "b"}),
+            "wrong_issuer": key.token(**{**good, "iss": "https://b.test"}),
+            "invalid_signature": f"{head}.{body}.{altered}",
+            "disallowed_algorithm": f"{hs_head}.{body}.{hs}",
+        }
+        for listener in (None, "quack:localhost:9494"):
+            if listener:
+                db.sql("admin", f"!listener {listener}")
+            with self.subTest(listener=listener):
+                self.assertEqual(self.reason(db, token), "ok")
+                for reason, text in bad.items():
+                    # A signature that does not fit asks for the keys again, which may be too early.
+                    self.assertIn(self.reason(db, text), {f"authn:{reason}"} | (
+                        {"authn:jwks_throttled"} if reason == "invalid_signature" else set()))
+                self.assertEqual(self.reason(db, f"{none_head}.{body}."), "authn:disallowed_algorithm")
+                self.assertNotEqual(self.reason(db, other.token(**good)), "ok")
+        idp.answers["/keys"] = {"keys": [other.jwk]}
+        time.sleep(3)
+        self.assertEqual(self.reason(db, other.token(**good)), "ok")
+        self.assertNotEqual(self.reason(db, token), "ok", "the key was replaced")
 
     # --- The time of the check is the time after the request ----------------------------------------------------
 
