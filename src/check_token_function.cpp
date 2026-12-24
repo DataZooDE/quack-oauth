@@ -275,7 +275,8 @@ static void EmitTokenAudit(ClientContext &context, const string &token, quack_oa
 }
 
 static int64_t NowSeconds() {
-	return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+	return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
+	    .count();
 }
 
 // Per-row validation result the row-validator lambdas return. `principal`
@@ -342,8 +343,8 @@ private:
 	std::unique_lock<std::mutex> &guard_;
 };
 
-// Fetches signing keys, one request at a time for each address and all sessions of the database. The request belongs to nobody:
-// it has no ClientContext, and goes on when the session that needed it first is interrupted.
+// Fetches signing keys, one request at a time for each address and all sessions of the database. The request belongs to
+// nobody: it has no ClientContext, and goes on when the session that needed it first is interrupted.
 class KeyFetchClient : public quack_oauth::IHttpClient {
 public:
 	KeyFetchClient(ClientContext &context_p, const Caller &caller_p, QuackOauthState &state_p,
@@ -360,7 +361,7 @@ public:
 	}
 
 	Ready ReadyFor(std::string_view url) override {
-		return !caller.MayAccess()                    ? Ready::REFUSED
+		return !caller.MayAccess()                       ? Ready::REFUSED
 		       : state.key_fetches->Running(string(url)) ? Ready::RUNNING
 		                                                 : Ready::YES;
 	}
@@ -374,7 +375,7 @@ public:
 		    guard, url,
 		    [&db, url](const std::atomic<bool> &stop) {
 			    const HostCaller host(db, std::chrono::steady_clock::now() + REQUEST_TIME_LIMIT, HostAccess::BY_SETTING,
-			                          &stop);
+				                      &stop);
 			    return CallerHttpClient(host).Get(url);
 		    },
 		    [&shared, url](const Answer &answer) {

@@ -119,8 +119,7 @@ quack_oauth::IHttpClient::Answer DuckdbHttpClient::Get(std::string_view url) {
 	return std::nullopt;
 }
 
-quack_oauth::IHttpClient::Answer
-DuckdbHttpClient::Post(const quack_oauth::IHttpClient::PostRequest &req) {
+quack_oauth::IHttpClient::Answer DuckdbHttpClient::Post(const quack_oauth::IHttpClient::PostRequest &req) {
 	UrlParts u;
 	if (!ParseUrl(req.url, u)) {
 		return std::nullopt;

@@ -427,10 +427,11 @@ std::size_t IngestJwksDocument(JwksCache &cache, std::string_view body, std::int
 	return stored;
 }
 
-// The keys may have changed or ended while the refresh was on its way: `before`, and what it said about the token, count only if
-// they are still there.
-static VerifyResult VerifyAfterFailedRefresh(std::string_view token, const JwtParsed &parsed, const std::vector<Jwk> &before,
-                                             VerifyResult said, const VerifyOptions &opts, ValidateContext &ctx) {
+// The keys may have changed or ended while the refresh was on its way: `before`, and what it said about the token,
+// count only if they are still there.
+static VerifyResult VerifyAfterFailedRefresh(std::string_view token, const JwtParsed &parsed,
+                                             const std::vector<Jwk> &before, VerifyResult said,
+                                             const VerifyOptions &opts, ValidateContext &ctx) {
 	const auto lookup = ctx.jwks_cache.Lookup(parsed.kid, opts.Now(), ctx.jwks_uri);
 	if (lookup.status != JwksLookupStatus::Hit) {
 		return VerifyResult::JwksFetchFailed;
@@ -442,8 +443,8 @@ static VerifyResult VerifyAfterFailedRefresh(std::string_view token, const JwtPa
 	return matching.empty() ? VerifyResult::NoMatchingKey : VerifyWithCachedKeys(token, matching, opts);
 }
 
-// Whether a request may follow. If not, `out` says what counts instead. A client that refuses throws when it is asked, before
-// any throttle has noted the request.
+// Whether a request may follow. If not, `out` says what counts instead. A client that refuses throws when it is asked,
+// before any throttle has noted the request.
 static bool MayFetch(ValidateContext &ctx, VerifyResult &out) {
 	switch (ctx.http.ReadyFor(ctx.jwks_uri)) {
 	case IHttpClient::Ready::RUNNING:

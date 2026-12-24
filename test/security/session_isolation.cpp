@@ -529,9 +529,8 @@ static int RunLines() {
 		}
 		string answer = "ok";
 		if (text.rfind("!start ", 0) == 0) {
-			session.started = std::thread([&session, &run, text] {
-				session.answer = run(*session.conn, text.substr(string("!start ").size()));
-			});
+			session.started = std::thread(
+			    [&session, &run, text] { session.answer = run(*session.conn, text.substr(string("!start ").size())); });
 		} else if (text == "!wait") {
 			session.started.join();
 			answer = session.answer;

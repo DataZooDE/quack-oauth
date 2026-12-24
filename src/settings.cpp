@@ -111,7 +111,8 @@ static void OnIntrospectCacheSeconds(ClientContext &, SetScope scope, Value &par
 		throw InvalidInputException("quack_oauth_introspect_cache_s must be non-negative (got %d)", val);
 	}
 	if (val > kIntrospectCacheMaxS) {
-		throw InvalidInputException("quack_oauth_introspect_cache_s must be at most %d (got %d)", kIntrospectCacheMaxS, val);
+		throw InvalidInputException("quack_oauth_introspect_cache_s must be at most %d (got %d)", kIntrospectCacheMaxS,
+		                            val);
 	}
 }
 
@@ -175,13 +176,14 @@ void RegisterQuackOauthSettings(DBConfig &config) {
 	                          SetScope::GLOBAL);
 
 	// R-S-5: cache RFC 7662 introspect results.
-	config.AddExtensionOption(kIntrospectCacheS,
-	                          "How long (0 to 300 seconds) a positive answer of the provider about a token counts in the "
-	                          "modes introspect, tokeninfo and github_check, at most until the token ends (R-S-5).",
-	                          LogicalType::INTEGER,
-	                          Value::INTEGER(std::clamp(quack_oauth::EnvIntOrDefault("QUACK_OAUTH_INTROSPECT_CACHE_S", 30), 0,
-	                                                    kIntrospectCacheMaxS)),
-	                          OnIntrospectCacheSeconds, SetScope::GLOBAL);
+	config.AddExtensionOption(
+	    kIntrospectCacheS,
+	    "How long (0 to 300 seconds) a positive answer of the provider about a token counts in the "
+	    "modes introspect, tokeninfo and github_check, at most until the token ends (R-S-5).",
+	    LogicalType::INTEGER,
+	    Value::INTEGER(
+	        std::clamp(quack_oauth::EnvIntOrDefault("QUACK_OAUTH_INTROSPECT_CACHE_S", 30), 0, kIntrospectCacheMaxS)),
+	    OnIntrospectCacheSeconds, SetScope::GLOBAL);
 
 	// R-C-2: client-side proactive renewal window.
 	config.AddExtensionOption(
