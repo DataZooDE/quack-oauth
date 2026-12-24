@@ -15,3 +15,6 @@
 [submodule "duckdb-compat"]
 	path = duckdb-compat
 	url = https://github.com/DataZooDE/duckdb-compat.git
+[submodule "datazoo-http"]
+	path = datazoo-http
+	url = https://github.com/DataZooDE/datazoo-http.git

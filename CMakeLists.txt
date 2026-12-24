@@ -80,6 +80,22 @@ if(NOT TARGET datazoo_banner)
     add_subdirectory(datazoo-banner)
 endif()
 
+# datazoo-http: the HTTP client and the OAuth2 grants our extensions share (docs/design/datazoo-http-move.md),
+# pinned by commit. Linked, not used by request code yet. Native only, like the sources that send requests.
+# Guards: a host that links several of our extensions has each extension's own copy; the first one defines the
+# target. duckdb-compat goes first, the library takes its include path (never a link: DuckDB exports our targets).
+if(NOT EMSCRIPTEN)
+  if(NOT TARGET duckdb_compat)
+    add_subdirectory(duckdb-compat)
+  endif()
+  set(DATAZOO_HTTP_TRANSPORT ON CACHE BOOL "" FORCE)
+  # The client of before datazoo::http: nothing here uses it.
+  set(DATAZOO_OAUTH2_OLD_CLIENT OFF CACHE BOOL "" FORCE)
+  if(NOT TARGET datazoo_oauth2)
+    add_subdirectory(datazoo-http)
+  endif()
+endif()
+
 # Pure-logic sources (no DuckDB includes) -- compiled into BOTH the extension
 # and the Catch2 unit-test binary. See docs/IMPLEMENTATION.md section 2.3.
 set(PURE_SOURCES
@@ -198,8 +214,8 @@ if(APPLE)
 endif()
 
 if(NOT EMSCRIPTEN)
-  target_link_libraries(${EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp posthog_telemetry datazoo_banner)
-  target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp posthog_telemetry datazoo_banner)
+  target_link_libraries(${EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp posthog_telemetry datazoo_banner datazoo_http_duckdb datazoo_http_transport datazoo_oauth2)
+  target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp posthog_telemetry datazoo_banner datazoo_http_duckdb datazoo_http_transport datazoo_oauth2)
 else()
   target_link_libraries(${EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp datazoo_banner)
   target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp datazoo_banner)
@@ -236,6 +252,8 @@ if(Catch2_FOUND AND NOT EMSCRIPTEN)
       OpenSSL::SSL
       OpenSSL::Crypto
       jwt-cpp::jwt-cpp
+      datazoo_http_transport
+      datazoo_oauth2
     )
     set_target_properties(quack_oauth_unit_tests PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test"
