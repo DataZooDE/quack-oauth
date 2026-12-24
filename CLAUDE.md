@@ -131,6 +131,14 @@ architecture.md §8):
 Header-only libs (jwt-cpp, spdlog when used as header-only) only need
 an `include_directories(...)` or the corresponding interface target.
 
+## datazoo-http
+
+The submodule `datazoo-http` is pinned by commit and needs zlib (`vcpkg.json`). It is added for native builds only,
+behind `if(NOT TARGET ...)` guards, after `duckdb-compat`. The library takes its DuckDB line from
+`CMAKE_SOURCE_DIR`, which is not DuckDB in `test/host` or a gateway host: `CMakeLists.txt` corrects
+`DATAZOO_HTTP_DUCKDB_2` there, and `test/host/CMakeLists.txt` fails the configure if it is wrong. A 1.5 build of the
+library compiles against 2.0, so only that check notices.
+
 ## Source layout conventions
 
 Follow the anofox-tabular / anofox-context pattern:

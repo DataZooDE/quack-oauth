@@ -94,6 +94,13 @@ if(NOT EMSCRIPTEN)
   if(NOT TARGET datazoo_oauth2)
     add_subdirectory(datazoo-http)
   endif()
+  # The library looks for DuckDB at CMAKE_SOURCE_DIR only. A host that adds DuckDB as a subdirectory (test/host,
+  # erpl-gateway) has another top directory, and the library would be built for 1.5 against 2.0.
+  if(EXISTS "${QUACK_OAUTH_DUCKDB_DIR}/src/include/duckdb/common/serializer/async_task_queue.hpp")
+    get_target_property(QUACK_OAUTH_HTTP_DEFS datazoo_http_duckdb COMPILE_DEFINITIONS)
+    list(TRANSFORM QUACK_OAUTH_HTTP_DEFS REPLACE "^DATAZOO_HTTP_DUCKDB_2=0$" "DATAZOO_HTTP_DUCKDB_2=1")
+    set_property(TARGET datazoo_http_duckdb PROPERTY COMPILE_DEFINITIONS ${QUACK_OAUTH_HTTP_DEFS})
+  endif()
 endif()
 
 # Pure-logic sources (no DuckDB includes) -- compiled into BOTH the extension

@@ -63,6 +63,13 @@ set(ENABLE_EXTENSION_AUTOINSTALL OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(${DUCKDB_SOURCE_DIR} duckdb EXCLUDE_FROM_ALL)
 
+# datazoo-http reads the DuckDB line from the source tree. Here DuckDB is a subdirectory, and a library built for 1.5
+# compiles against 2.0 as well, but does not see max_execution_time.
+get_target_property(QUACK_OAUTH_HOST_HTTP_DEFS datazoo_http_duckdb COMPILE_DEFINITIONS)
+if(NOT "DATAZOO_HTTP_DUCKDB_2=1" IN_LIST QUACK_OAUTH_HOST_HTTP_DEFS)
+  message(FATAL_ERROR "datazoo_http_duckdb is built with ${QUACK_OAUTH_HOST_HTTP_DEFS}, expected DATAZOO_HTTP_DUCKDB_2=1")
+endif()
+
 # What a host needs to LOAD a file: DuckDB's loadable-extension capability (and its local repository).
 set(TEST_HOST_CAPABILITIES httplib loadable_extensions local_extension_repository)
 
