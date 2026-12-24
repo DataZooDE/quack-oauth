@@ -2286,3 +2286,104 @@ TEST_CASE("Validator: a token that ends while the keys are fetched is refused", 
 	CHECK(http.call_count == 1);
 	CHECK(ValidateToken(Sign(GetValidatorKey(), now_s - 60, now_s - 600), opts, ctx) == VerifyResult::Ok);
 }
+
+namespace {
+
+// What a session whose requests are not allowed gets.
+class RefusedHttpClient : public IHttpClient {
+public:
+	Answer Get(std::string_view) override {
+		throw std::runtime_error("external access is off");
+	}
+	Ready ReadyFor(std::string_view) override {
+		return Ready::REFUSED;
+	}
+};
+
+} // namespace
+
+TEST_CASE("Validator: a request that is not allowed is an error each time, no throttle answers instead",
+          "[validator][access]") {
+	const auto &k = GetValidatorKey();
+	const auto unknown = GenerateValidatorKey("kid-unknown");
+	const auto rotated = GenerateValidatorKey(k.jwk.kid);
+	JwksCache cache(30);
+	cache.OnFetchSuccess(k.jwk.kid, {k.jwk}, 1699999900, kTestJwksUri);
+	RefusedHttpClient http;
+	ValidateContext ctx {http, cache, kTestJwksUri};
+	for (int i = 0; i < 2; i++) {
+		CHECK_THROWS_AS(ValidateToken(Sign(unknown, 1700003600, 1700000000), BaseOpts(), ctx), std::runtime_error);
+		CHECK_THROWS_AS(ValidateToken(Sign(rotated, 1700003600, 1700000000), BaseOpts(), ctx), std::runtime_error);
+	}
+	CHECK(cache.GetThrottledRefreshesCount() == 0);
+	CHECK(cache.CanFetchJwks(1700000000));
+	CHECK(ValidateToken(Sign(k, 1700003600, 1700000000), BaseOpts(), ctx) == VerifyResult::Ok);
+}
+
+TEST_CASE("Validator: a key that is only due for its confirmation needs no request that is not allowed",
+          "[validator][access][key-age]") {
+	const auto &k = GetValidatorKey();
+	JwksCache cache(30);
+	cache.OnFetchSuccess(k.jwk.kid, {k.jwk}, 1700000000 - 4000, kTestJwksUri);
+	REQUIRE(cache.RefreshDue(k.jwk.kid, 1700000000, kTestJwksUri));
+	RefusedHttpClient http;
+	ValidateContext ctx {http, cache, kTestJwksUri};
+	CHECK(ValidateToken(Sign(k, 1700003600, 1700000000), BaseOpts(), ctx) == VerifyResult::Ok);
+}
+
+TEST_CASE("Validator: after a failed refresh the keys count that are cached then", "[validator][rotation]") {
+	const auto &old_key = GetValidatorKey();
+	const auto new_key = GenerateValidatorKey(old_key.jwk.kid);
+	const auto old_token = Sign(old_key, 1700003600, 1700000000);
+	const auto new_token = Sign(new_key, 1700003600, 1700000000);
+	for (const auto *token : {&old_token, &new_token}) {
+		JwksCache cache(30);
+		cache.OnFetchSuccess(old_key.jwk.kid, {old_key.jwk}, 1700000000 - 4000, kTestJwksUri);
+		FakeHttpClient http; // no answer, and meanwhile another session has learned that the key was replaced
+		http.on_get = [&] {
+			cache.OnFetchSuccess(old_key.jwk.kid, {new_key.jwk}, 1700000001, kTestJwksUri);
+		};
+		ValidateContext ctx {http, cache, kTestJwksUri};
+		CHECK(ValidateToken(*token, BaseOpts(), ctx) ==
+		      (token == &old_token ? VerifyResult::InvalidSignature : VerifyResult::Ok));
+		CHECK(http.call_count == 1);
+	}
+}
+
+TEST_CASE("Validator: a key that ends during a failed refresh is not used", "[validator][key-age]") {
+	const auto &k = GetValidatorKey();
+	std::int64_t now = 1700000000;
+	JwksCache cache(30);
+	cache.OnFetchSuccess(k.jwk.kid, {k.jwk}, now - quack_oauth::kKeyMaxAgeSeconds + 5, kTestJwksUri);
+	FakeHttpClient http;
+	http.on_get = [&] {
+		now += 10;
+	};
+	ValidateContext ctx {http, cache, kTestJwksUri};
+	auto opts = BaseOpts();
+	opts.clock = [&] {
+		return now;
+	};
+	CHECK(ValidateToken(Sign(k, 1700003600, 1700000000), opts, ctx) == VerifyResult::JwksFetchFailed);
+	CHECK(http.call_count == 1);
+}
+
+TEST_CASE("Validator: a document is as fresh as its answer, not as its request", "[validator][rate-limit]") {
+	const auto &k = GetValidatorKey();
+	std::int64_t now = 1700000000;
+	JwksCache cache(30);
+	FakeHttpClient http;
+	http.next_response = IHttpClient::Response {200, JwksWith(k.jwk)};
+	http.on_get = [&] {
+		now += 10;
+	};
+	ValidateContext ctx {http, cache, kTestJwksUri};
+	auto opts = BaseOpts();
+	opts.clock = [&] {
+		return now;
+	};
+	CHECK(ValidateToken(Sign(k, 1700003600, 1700000000), opts, ctx) == VerifyResult::Ok);
+	CHECK(ValidateToken(Sign(GenerateValidatorKey("kid-unknown"), 1700003600, 1700000000), BaseOpts(now), ctx) ==
+	      VerifyResult::UnknownKid);
+	CHECK(http.call_count == 1);
+}
