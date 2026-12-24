@@ -82,4 +82,7 @@ enum class Renewal {
 // again: whoever still has it gets what it was exchanged for. Throws a LoginError if there are no tokens.
 NewTokens RenewTokens(ClientContext &context, const TokenSecret &opened, const char *function, Renewal renewal);
 
+// Removes the tokens from the secret, and this process forgets the login.
+void RemoveTokens(ClientContext &context, const TokenSecret &opened, const char *function);
+
 } // namespace duckdb

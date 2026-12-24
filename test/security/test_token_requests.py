@@ -647,6 +647,29 @@ class AcquireTests(TokenRequestCase):
         self.assertIn("(HTTP 503); try again later", db.error("client", "SELECT quack_oauth_acquire('c')"))
         self.assertEqual(self.grants(site), ["refresh_token"])
 
+    def test_logout_ends_the_login(self):
+        site, db = self.ready(refresh_token="rt-0")
+        db.value("client", "SELECT quack_oauth_refresh('c')")
+        self.assertEqual(db.value("client", "SELECT quack_oauth_logout('c')"), "true")
+        self.assertIn("has no `refresh_token`", db.error("client", "SELECT quack_oauth_refresh('c')"))
+        # what the old refresh token was exchanged for is forgotten, too
+        self.secret(db, site, client_secret=None, refresh_token="rt-0")
+        self.assertIn("a new login is needed", db.error("client", "SELECT quack_oauth_acquire('c')"))
+        self.assertIn("a new login is needed", db.error("client", "SELECT quack_oauth_refresh('c')"))
+        self.assertEqual(self.grants(site), ["refresh_token"])
+
+    def test_logout_during_a_refresh(self):
+        go, site, db = self.gated(client_secret=None, refresh_token="rt-0")
+        db.sql("client", "!start SELECT quack_oauth_refresh('c')")
+        site.wait_for_request()
+        db.sql("other", "SELECT quack_oauth_logout('c')")
+        go.set()
+        self.assertEqual(db.error("client", "!wait"),
+                         "Invalid Input Error: quack_oauth_refresh: SECRET 'c' was changed during the request and now "
+                         "has another login: the new tokens were not stored")
+        self.assertIn("unconfigured", db.error("client", "SELECT quack_oauth_acquire('c')"))
+        self.assertEqual(len(site.requests), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

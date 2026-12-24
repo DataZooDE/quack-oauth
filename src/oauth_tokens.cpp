@@ -381,4 +381,22 @@ NewTokens RenewTokens(ClientContext &context, const TokenSecret &opened, const c
 	return last.tokens;
 }
 
+void RemoveTokens(ClientContext &context, const TokenSecret &opened, const char *function) {
+	string refresh_token = opened.Get("refresh_token");
+	const auto problem = UpdateTokenSecret(context, opened, [&](KeyValueSecret &now) {
+		refresh_token = FieldOf(now, "refresh_token");
+		// erased, not emptied: an empty field would still show in the secret
+		for (const auto *field : {"access_token", "refresh_token", "expires_at"}) {
+			now.secret_map.erase(field);
+		}
+		return string();
+	});
+	if (!problem.empty()) {
+		throw InvalidInputException("%s: SECRET '%s' %s", function, duckdb_compat::Str(opened.kv->GetName()), problem);
+	}
+	for (const auto &key : Exchanges::Get().Forget(KeyOf(opened, refresh_token))) {
+		Store().Forget(key);
+	}
+}
+
 } // namespace duckdb

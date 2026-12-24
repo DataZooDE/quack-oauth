@@ -3,9 +3,6 @@
 
 #include <string>
 
-#include "duckdb/catalog/catalog_transaction.hpp"
-#include "duckdb/common/enums/on_create_conflict.hpp"
-#include "duckdb/common/helper.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
@@ -13,11 +10,9 @@
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
-#include "duckdb/main/secret/secret.hpp"
-#include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 
-#include "secret_accessor.hpp"
+#include "oauth_tokens.hpp"
 #include "telemetry.hpp"
 #include "quack_oauth_banner.hpp"
 #include "duckdb_compat.hpp"
@@ -25,20 +20,8 @@
 namespace duckdb {
 
 static bool DoLogout(ClientContext &context, const string &secret_name) {
-	auto accessor = OpenSecret(context, secret_name, "quack_oauth", "quack_oauth_logout");
-
-	// Clear the three token fields. We erase rather than set-to-empty
-	// so the SECRET's secret_string serialisation drops them entirely
-	// -- otherwise empty redacted fields linger as `access_token=`.
-	KeyValueSecret updated(*accessor.kv);
-	updated.secret_map.erase("access_token");
-	updated.secret_map.erase("refresh_token");
-	updated.secret_map.erase("expires_at");
-
-	auto &secret_manager = SecretManager::Get(context);
-	auto txn = CatalogTransaction::GetSystemCatalogTransaction(context);
-	secret_manager.RegisterSecret(txn, make_uniq<KeyValueSecret>(updated), OnCreateConflict::REPLACE_ON_CONFLICT,
-	                              accessor.entry->persist_type, accessor.entry->storage_mode);
+	const char *function = "quack_oauth_logout";
+	RemoveTokens(context, OpenTokenSecret(context, secret_name, function), function);
 	return true;
 }
 
