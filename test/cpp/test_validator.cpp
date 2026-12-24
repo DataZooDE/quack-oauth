@@ -2148,3 +2148,18 @@ TEST_CASE("IngestJwksDocument refuses documents without a usable signing key", "
 	}
 	CHECK(cache.Size() == 0);
 }
+
+TEST_CASE("Validator: a token without exp is refused without asking for keys again", "[validator][exp]") {
+	const auto &k = GetValidatorKey();
+	JwksCache cache(30);
+	cache.OnFetchSuccess(k.jwk.kid, {k.jwk}, 1699999000, kTestJwksUri);
+	FakeHttpClient http;
+	ValidateContext ctx {http, cache, kTestJwksUri};
+	const auto token = jwt::create<TraitsT>()
+	                       .set_key_id(k.jwk.kid)
+	                       .set_issuer("https://idp.test")
+	                       .set_audience("api://quack")
+	                       .sign(jwt::algorithm::rs256("", k.priv_pem, "", ""));
+	CHECK(ValidateToken(token, BaseOpts(), ctx) == VerifyResult::NoExpiry);
+	CHECK(http.call_count == 0);
+}

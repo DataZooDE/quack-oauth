@@ -179,7 +179,8 @@ VerifyResult ValidateTokenViaTokeninfo(std::string_view token, const VerifyOptio
 //      `token=<urlencoded token>&token_type_hint=access_token`.
 //   3. `active=false` (or transport error / non-200) → return without
 //      caching. `active=true` → optionally cross-check iss/aud against
-//      `opts` / `ctx`, then cache for `min(default_ttl, exp - now)` and
+//      `opts` / `ctx`, refuse an `exp` in the past (an answer without `exp`
+//      is accepted), then cache for `min(default_ttl, exp - now)` and
 //      return `Ok`.
 VerifyResult ValidateTokenViaIntrospection(std::string_view token, const VerifyOptions &opts, IntrospectContext &ctx,
                                            Principal *out_principal = nullptr);

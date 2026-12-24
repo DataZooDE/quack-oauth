@@ -234,6 +234,8 @@ static const char *VerifyResultReason(quack_oauth::VerifyResult r) {
 		return "invalid_signature";
 	case quack_oauth::VerifyResult::Expired:
 		return "expired";
+	case quack_oauth::VerifyResult::NoExpiry:
+		return "no_expiry";
 	case quack_oauth::VerifyResult::NotYetValid:
 		return "not_yet_valid";
 	case quack_oauth::VerifyResult::WrongIssuer:

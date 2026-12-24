@@ -112,6 +112,7 @@ def b64(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
+class SigningKey:
     def __init__(self, directory, kid):
         self.kid = kid
         self.path = Path(directory) / f"{kid}.pem"
@@ -143,6 +144,11 @@ class HardeningTests(unittest.TestCase):
         provider = Provider(answers)
         self.addCleanup(provider.close)
         return provider
+
+    def key(self, kid="key-1"):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        return SigningKey(directory.name, kid)
 
     def secret(self, db, name, **fields):
         listed = "".join(f", {field} '{value}'" for field, value in fields.items())
@@ -266,6 +272,55 @@ class HardeningTests(unittest.TestCase):
         db._run("client", "SET VARIABLE quack_oauth_policy_default = 'allow'")
         db.sql("admin", "!load")
         self.assertEqual(db.value("client", self.policy_check(db)), "false")
+
+    # --- Claims -------------------------------------------------------------------------------------------------
+
+    def jwt_database(self, key, **fields):
+        idp = self.provider({"/keys": {"keys": [key.jwk]}})
+        db = self.database()
+        self.secret(db, "s", jwks_uri=idp.url + "/keys", **fields)
+        self.use(db, "s", "jwks")
+        return db, idp
+
+    def reason(self, db, token, connection="client"):
+        return db.value(connection, f"SELECT quack_oauth_authorize_sql('{token}', '').reason")
+
+    def test_a_jwt_without_expiry_is_refused(self):
+        key = self.key()
+        db, _ = self.jwt_database(key, issuer="https://a.test", audience="a")
+        now = int(time.time())
+        claims = {"iss": "https://a.test", "aud": "a", "sub": "u"}
+        self.assertEqual(self.reason(db, key.token(exp=now + 600, **claims)), "ok")
+        self.assertEqual(self.reason(db, key.token(**claims)), "authn:no_expiry")
+
+    def test_introspection_refuses_an_expiry_in_the_past(self):
+        now = int(time.time())
+        ends = {"past": now - 600, "text": str(now - 600), "skew": now - 30, "future": now + 600}
+        idp = self.provider({"/check": lambda token: (200, {"active": True, "sub": token, **(
+            {"exp": ends[token]} if token in ends else {})})})
+        db = self.database()
+        self.secret(db, "s", introspection_endpoint=idp.url + "/check")
+        self.use(db, "s", "introspect")
+        self.assertEqual({t: self.reason(db, t) for t in ("past", "text", "skew", "future", "none")},
+                         {"past": "authn:expired", "text": "authn:expired", "skew": "ok", "future": "ok", "none": "ok"})
+
+    def test_diagnose_warns_about_checks_that_are_off(self):
+        idp = self.provider({"/check": {"active": False}})
+        db = self.database()
+        row = "SELECT status, detail FROM quack_oauth_diagnose() WHERE component = 'token_checks'"
+        self.assertEqual(db.sql("client", row)[0][0], "unconfigured")
+        self.secret(db, "open", introspection_endpoint=idp.url + "/check", jwks_uri=idp.url + "/check")
+        self.secret(db, "bound", introspection_endpoint=idp.url + "/check", jwks_uri=idp.url + "/check",
+                    issuer="https://a.test", audience="a")
+        for secret, mode, expected in (
+                ("open", "introspect", ["warning", "issuer=not_checked audience=not_checked"]),
+                ("open", "jwks", ["warning", "issuer=not_checked audience=not_checked"]),
+                ("open", "tokeninfo", ["warning", "audience=not_checked"]),
+                ("bound", "introspect", ["ok", "issuer=checked audience=checked"]),
+                ("bound", "tokeninfo", ["ok", "audience=checked"])):
+            with self.subTest(secret=secret, mode=mode):
+                self.use(db, secret, mode)
+                self.assertEqual(db.sql("client", row)[0], expected)
 
 
 if __name__ == "__main__":

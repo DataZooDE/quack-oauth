@@ -22,6 +22,8 @@
 
 ### Added
 
+- `quack_oauth_diagnose()` has a row `token_checks`: `warning` when the active configuration
+  checks no issuer or no audience.
 - **Stateless one-shot authorization (`quack_oauth_authorize_sql`)**:
   New native scalar function `quack_oauth_authorize_sql(token VARCHAR, query_string VARCHAR) -> STRUCT(allowed BOOLEAN, reason VARCHAR, subject VARCHAR, action VARCHAR)` sharing 100% of token validation (`EnforcePlaintextGuard`, `LoadServerConfig`, `jwks` / `introspect` / `tokeninfo` / `github_check`, `decision_cache`, `clock_skew_s`, audit emission, and `SecureScrub`) and policy loading (`policy_table` + `quack_oauth_policy_default`) with `quack_oauth_check_token` and `quack_oauth_check_authorization` without mutating `session_principals`. Supports AuthN-only mode when `query_string` is `NULL` or `''` and fails closed on token failures (`authn:*`), policy load failures (`authz:policy_load_failed`), and unsafe SQL / parse errors (`authz:parse_error`).
 - **Authorization hooks at Start** (erpl-gateway G4 review F4):
@@ -52,6 +54,9 @@
   and `quack_oauth_server_secret_name`, as they were for `quack_oauth_clock_skew_s` and
   `quack_oauth_jwks_min_refresh_s`. `SET` without a scope and `SET GLOBAL` work as before. Run
   `SET GLOBAL lock_configuration = true` after the configuration to keep it (see README).
+- **A JWT without `exp` is refused** (audit reason `no_expiry`) in `jwks` mode, and an
+  introspection answer whose `exp` lies in the past beyond `quack_oauth_clock_skew_s` is refused
+  (`expired`). An introspection or tokeninfo answer without `exp` is accepted as before.
 - **`roles` claim: a scalar string is one role** (G4 review F1), as flapi reads it, so the
   same token gives the same roles on the SQL and the MCP door. An array keeps its string
   items; absent or any other type means no roles. A `roles: null` claim no longer makes the

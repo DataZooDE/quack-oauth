@@ -35,8 +35,13 @@ static bool AudienceMatches(const std::vector<std::string> &actual, const std::s
 }
 
 static bool SignatureMatchesCandidate(VerifyResult res) noexcept {
-	return res == VerifyResult::Ok || res == VerifyResult::Expired || res == VerifyResult::NotYetValid ||
-	       res == VerifyResult::WrongIssuer || res == VerifyResult::WrongAudience;
+	return res == VerifyResult::Ok || res == VerifyResult::Expired || res == VerifyResult::NoExpiry ||
+	       res == VerifyResult::NotYetValid || res == VerifyResult::WrongIssuer || res == VerifyResult::WrongAudience;
+}
+
+// `exp` as the provider's answer gives it, 0 when it has none: whether the token has ended.
+static bool HasEnded(std::int64_t exp, const VerifyOptions &opts) noexcept {
+	return exp != 0 && opts.now_s - std::clamp<std::int64_t>(opts.clock_skew_s, 0, 3600) > exp;
 }
 
 static bool JwkMatchesTokenHeader(const Jwk &k, const std::string &token_alg) noexcept {
@@ -569,7 +574,7 @@ VerifyResult ValidateTokenViaTokeninfo(std::string_view token, const VerifyOptio
 	}
 
 	// Exp check with clock skew.
-	if (resp->exp > 0 && opts.now_s > resp->exp + opts.clock_skew_s) {
+	if (HasEnded(resp->exp, opts)) {
 		return VerifyResult::Expired;
 	}
 
@@ -635,6 +640,10 @@ VerifyResult ValidateTokenViaIntrospection(std::string_view token, const VerifyO
 	if (!ctx.expected_audience.empty() && !resp->audience.empty() &&
 	    !AudienceMatches(resp->audience, ctx.expected_audience)) {
 		return VerifyResult::WrongAudience;
+	}
+	// `active` should cover this; an answer that names an end in the past is refused all the same.
+	if (HasEnded(resp->exp, opts)) {
+		return VerifyResult::Expired;
 	}
 
 	Principal p;

@@ -332,7 +332,8 @@ static VerifyResult VerifyWithVerifier(const jwt::decoded_jwt<TraitsT> &decoded,
 	std::error_code ec;
 	verifier.verify(decoded, ec);
 	if (!ec) {
-		return VerifyResult::Ok;
+		// jwt-cpp checks `exp` only when the token has one.
+		return decoded.has_expires_at() ? VerifyResult::Ok : VerifyResult::NoExpiry;
 	}
 
 	// jwt-cpp uses two distinct error_categories: signature_verification_error

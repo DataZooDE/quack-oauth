@@ -19,6 +19,7 @@ enum class VerifyResult {
 	DisallowedAlgorithm,
 	InvalidSignature,
 	Expired,
+	NoExpiry, // signature and claims are good, but the token has no `exp`
 	NotYetValid,
 	WrongIssuer,
 	WrongAudience,
@@ -58,7 +59,7 @@ bool IsAlgorithmAllowed(const std::string &alg, const std::vector<std::string> &
 
 // Verify a compact-serialized JWT against a JWK, applying R-S-3 algorithm
 // allowlisting, claim checks (`iss`, `aud`), and time checks (`exp`, `nbf`)
-// with caller-injected `now_s`.
+// with caller-injected `now_s`. A token without `exp` is refused (NoExpiry).
 //
 // Pure logic: no I/O, no globals, no `std::chrono::system_clock::now()`.
 // Supports the algorithms in R-S-3:

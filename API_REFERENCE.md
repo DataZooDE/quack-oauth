@@ -348,7 +348,7 @@ SELECT quack_oauth_device_login('cli');
 
 `quack_oauth_diagnose() → TABLE(component VARCHAR, status VARCHAR, detail VARCHAR)`
 
-No parameters. Returns six rows (in alphabetical order on `component`)
+No parameters. Returns seven rows (in alphabetical order on `component`)
 with a status and a `detail` string of `key=value` pairs:
 
 | `component`           | `status`                  | typical `detail` keys |
@@ -358,6 +358,11 @@ with a status and a `detail` string of `key=value` pairs:
 | `jwks_cache`          | `empty` \| `warm` \| `misses_only` | `entries= unknown_kids= min_refresh_s= min_refresh_floor= throttled= budget_throttled= kid_throttled= last_refresh_reason= last_throttled_at=` |
 | `recent_decisions`    | `empty` \| `active`       | `count=N/CAP accepted= rejected= allowed= denied= refreshed= refresh_noop= refresh_failed=` |
 | `session_principals`  | `empty` \| `active`       | `sessions=` |
+| `token_checks`        | `unconfigured` \| `ok` \| `warning` | `issuer= audience=` (`checked` or `not_checked`; `tokeninfo` has no issuer), `app=checked` for `github_check` |
+
+`token_checks` is `warning` when the active server secret names no `issuer` or no `audience` (and the
+provider preset fills in none): tokens are then accepted whatever that claim says. In `introspect` mode
+both are compared only when the provider's answer contains them.
 
 The `jwks_cache` detail string stably emits all 9 metrics across all states:
 - `entries`: Count of currently cached valid signing keys.
@@ -446,6 +451,7 @@ the first 8 hex characters of its SHA-256.
 | `token_rejected` | `disallowed_algorithm` | Algorithm not in `allowed_algorithms` whitelist or forbidden (`none`, HMAC). |
 | `token_rejected` | `invalid_signature` | Cryptographic signature verification failed. |
 | `token_rejected` | `expired` | Token `exp` timestamp exceeded (accounting for clock skew). |
+| `token_rejected` | `no_expiry` | JWT without an `exp` claim. |
 | `token_rejected` | `not_yet_valid` | Token `nbf`/`iat` timestamp is in the future (accounting for clock skew). |
 | `token_rejected` | `wrong_issuer` | Token `iss` does not match configured server `issuer`. |
 | `token_rejected` | `wrong_audience` | Token `aud` does not match configured server `audience`. |
