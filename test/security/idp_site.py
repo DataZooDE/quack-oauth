@@ -67,7 +67,7 @@ class Reply:
 class Site:
     """`answer(reply, request)` is called for each request, several at a time."""
 
-    def __init__(self, answer, tls=None):
+    def __init__(self, answer, tls=None, port=0):
         self.answer = answer
         self.requests = []
         self.over = threading.Event()
@@ -106,7 +106,7 @@ class Site:
             def handle_error(self, sock, address):
                 pass
 
-        self.server = Server(("127.0.0.1", 0), Handler)
+        self.server = Server(("127.0.0.1", port), Handler)
         self.url = f"{'https://localhost' if tls else 'http://127.0.0.1'}:{self.server.server_port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -120,5 +120,7 @@ class Site:
 
 
 def closed_port():
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        return f"http://127.0.0.1:{listener.getsockname()[1]}"
+    """An address that refuses connections, and the socket that keeps others away from its port until it is closed."""
+    held = socket.socket()
+    held.bind(("127.0.0.1", 0))
+    return f"http://127.0.0.1:{held.getsockname()[1]}", held

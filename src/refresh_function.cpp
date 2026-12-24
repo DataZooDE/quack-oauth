@@ -1,8 +1,6 @@
 #include "refresh_function.hpp"
 #include "gateway_context_guard.hpp"
 
-#include <chrono>
-#include <cstdint>
 #include <string>
 
 #include "duckdb/common/exception.hpp"
@@ -15,57 +13,29 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 
-#include "http_client_duckdb.hpp"
-#include "platform_time.hpp"
-#include "retry_http_client.hpp"
-#include "secret_accessor.hpp"
+#include "oauth_tokens.hpp"
 #include "telemetry.hpp"
-#include "token_endpoint.hpp"
 #include "quack_oauth_banner.hpp"
 #include "duckdb_compat.hpp"
 
 namespace duckdb {
 
-using quack_oauth::FormatUtcIso8601;
-
-string DoRefresh(ClientContext &context, const string &secret_name) {
-	auto accessor = OpenSecret(context, secret_name, "quack_oauth", "quack_oauth_refresh");
-
-	const auto token_endpoint = accessor.Get("token_endpoint");
-	const auto client_id = accessor.Get("client_id");
-	const auto client_secret = accessor.Get("client_secret");
-	const auto refresh_token = accessor.Get("refresh_token");
-	const auto scope = accessor.Get("scope");
-
-	if (token_endpoint.empty()) {
+NewTokens DoRefresh(ClientContext &context, const string &secret_name) {
+	const char *function = "quack_oauth_refresh";
+	const auto secret = OpenTokenSecret(context, secret_name, function);
+	if (secret.Get("token_endpoint").empty()) {
 		throw InvalidInputException("quack_oauth_refresh: SECRET '%s' is missing `token_endpoint`", secret_name);
 	}
-	if (refresh_token.empty()) {
+	if (secret.Get("refresh_token").empty()) {
 		throw InvalidInputException("quack_oauth_refresh: SECRET '%s' has no `refresh_token` -- run "
 		                            "quack_oauth_login first or set one explicitly",
 		                            secret_name);
 	}
-
-	DuckdbHttpClient base_http;
-	quack_oauth::RetryingHttpClient http(base_http);
-	const auto tok =
-	    quack_oauth::AcquireTokenRefreshToken(http, token_endpoint, client_id, client_secret, refresh_token, scope);
-	if (!tok.has_value()) {
-		throw IOException("quack_oauth_refresh: token endpoint '%s' did not return a valid "
-		                  "response (refresh_token may be expired or revoked)",
-		                  token_endpoint);
+	try {
+		return RenewTokens(context, secret, function, Renewal::BY_USER);
+	} catch (const datazoo::oauth2::LoginError &error) {
+		ThrowLoginError(context, function, secret, error);
 	}
-
-	const auto now =
-	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-	const auto expires_at = now + tok->expires_in;
-
-	// Persist on the SECRET. R-C-5: refresh_tokens are persisted via the
-	// SecretManager, never to a separate file. Empty refresh_token means
-	// the IdP didn't rotate -- PersistTokenFields keeps the existing one.
-	const auto expires_at_iso = FormatUtcIso8601(expires_at);
-	PersistTokenFields(context, accessor, tok->access_token, expires_at_iso, tok->refresh_token);
-	return expires_at_iso;
 }
 
 static void RefreshScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -73,8 +43,7 @@ static void RefreshScalarFun(DataChunk &args, ExpressionState &state, Vector &re
 	PostHogTelemetry::Instance().RecordFunctionCall("quack_oauth_refresh");
 	auto &context = state.GetContext();
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t secret_name_str) {
-		const auto iso = DoRefresh(context, secret_name_str.GetString());
-		return StringVector::AddString(result, iso);
+		return StringVector::AddString(result, DoRefresh(context, secret_name_str.GetString()).expires_at);
 	});
 }
 

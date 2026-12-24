@@ -26,11 +26,15 @@ DRIVER = Path(os.environ.get(
 
 
 class Statements:
-    """One database. `sql` returns the rows as lists of strings, `error` the text of the expected error."""
+    """One database. `sql` returns the rows as lists of strings, `error` the text of the expected error.
 
-    def __init__(self, load=True, env=None):
+    Without `home` it gets an empty one: DuckDB reads and writes the user's persistent secrets there."""
+
+    def __init__(self, load=True, env=None, home=None, stderr=None):
+        self.home = None if home else tempfile.TemporaryDirectory()
         self.process = subprocess.Popen([str(DRIVER), "statements"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        text=True, env={**os.environ, **(env or {})})
+                                        stderr=stderr, text=True,
+                                        env={**os.environ, "HOME": home or self.home.name, **(env or {})})
         if load:
             self.sql("admin", "!load")
 
@@ -38,6 +42,8 @@ class Statements:
         self.process.stdin.close()
         self.process.stdout.close()
         code = self.process.wait(timeout=30)
+        if self.home:
+            self.home.cleanup()
         if code != 0:
             raise AssertionError(f"driver ended with {code}")
 

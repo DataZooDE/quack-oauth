@@ -1,18 +1,14 @@
 #pragma once
 
-#include <string>
-
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
+#include "oauth_tokens.hpp"
+
 namespace duckdb {
 
-// In-process implementation of the client_credentials flow. Returns the
-// `expires_at` ISO timestamp. Exposed so `quack_oauth_acquire` can invoke
-// it inline (same ClientContext, same SecretManager state) -- routing
-// through a sub-Connection causes the persisted access_token to not be
-// visible on re-read.
-string DoLogin(ClientContext &context, const string &secret_name);
+// The function without its SQL side, also for `quack_oauth_acquire`. Stores the tokens in the secret and returns them.
+NewTokens DoLogin(ClientContext &context, const string &secret_name);
 
 // Registers `quack_oauth_login(secret_name VARCHAR) -> VARCHAR` per R-C-7.
 //
@@ -22,8 +18,8 @@ string DoLogin(ClientContext &context, const string &secret_name);
 // persists the resulting access_token and expires_at back onto the SECRET
 // via DuckDB's SecretManager.
 //
-// Returns the ISO-8601-ish `expires_at` string. Errors are raised as
-// `InvalidInputException` so the operator sees them immediately.
+// Returns the ISO-8601 `expires_at` string. Configuration errors raise
+// InvalidInputException; IdP failures raise IOException.
 void RegisterQuackOauthLogin(ExtensionLoader &loader);
 
 } // namespace duckdb

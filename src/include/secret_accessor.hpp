@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <string>
 
 #include "duckdb/main/client_context.hpp"
@@ -48,12 +49,23 @@ SecretAccessor OpenSecret(ClientContext &context, const string &secret_name, con
 // caller wants to default-deny / skip silently rather than error).
 SecretAccessor TryOpenSecret(ClientContext &context, const string &secret_name, const char *expected_type);
 
-// Persist `access_token` + `expires_at_iso8601` (and `refresh_token` if
-// non-empty) back onto the SECRET that `accessor` opened. Uses
-// REPLACE_ON_CONFLICT and preserves the SECRET's existing persist_type
-// and storage_mode. The "write tokens back on the SECRET" path is the
-// same for login / refresh / device_login -- centralised here.
-void PersistTokenFields(ClientContext &context, const SecretAccessor &accessor, const string &access_token,
-                        const string &expires_at_iso8601, const string &refresh_token);
+// A client secret whose tokens are about to be renewed.
+struct TokenSecret : SecretAccessor {
+	// Read and written with the transaction of the query: a transaction the user began, or a secret that only this
+	// query can see. Otherwise it is the newest version, and a change counts at once for all sessions, whatever
+	// becomes of the statement: the site does not take its tokens back either.
+	bool in_query = false;
+	string
+	    committed; // with in_query: what the other sessions had when it was opened, all fields; empty: no such secret
+};
+
+// Like OpenSecret, for a TYPE quack_oauth SECRET.
+TokenSecret OpenTokenSecret(ClientContext &context, const string &secret_name, const char *function);
+
+// Changes the secret as it is now, which may be another version than the opened one; storage, persistence and scope
+// stay. `change` gets it and returns why it is not the same secret any more, or nothing. Returns that, or that the
+// secret was dropped; then nothing was written. Throws if it cannot be written.
+string UpdateTokenSecret(ClientContext &context, const TokenSecret &opened,
+                         const std::function<string(KeyValueSecret &)> &change);
 
 } // namespace duckdb

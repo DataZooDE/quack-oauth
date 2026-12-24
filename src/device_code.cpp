@@ -1,5 +1,6 @@
 #include "device_code.hpp"
 
+#include <algorithm>
 #include <sstream>
 #include <string>
 
@@ -74,84 +75,60 @@ std::optional<DeviceAuthorizationResponse> ParseDeviceAuthorizationResponse(std:
 	return out;
 }
 
-DevicePollResult ParseDevicePollResponse(int http_status, std::string_view body) {
-	if (http_status == 200) {
-		DevicePollResult r;
-		r.outcome = DevicePollOutcome::Success;
-		r.tokens = ParseTokenResponse(body);
-		if (!r.tokens.has_value()) {
-			// 200 but unparseable -- treat as terminal error.
-			r.outcome = DevicePollOutcome::Error;
-		}
-		return r;
-	}
-	// Non-200: look for the OAuth error code.
-	picojson::value root;
-	std::string err;
-	picojson::parse(root, body.begin(), body.end(), &err);
-	if (!err.empty() || !root.is<picojson::object>()) {
-		return {DevicePollOutcome::Error, std::nullopt};
-	}
-	const auto *code = AsString(root.get<picojson::object>(), "error");
-	if (!code) {
-		return {DevicePollOutcome::Error, std::nullopt};
-	}
-	if (*code == "authorization_pending")
-		return {DevicePollOutcome::Pending, std::nullopt};
-	if (*code == "slow_down")
-		return {DevicePollOutcome::SlowDown, std::nullopt};
-	if (*code == "access_denied")
-		return {DevicePollOutcome::Denied, std::nullopt};
-	if (*code == "expired_token")
-		return {DevicePollOutcome::Expired, std::nullopt};
-	return {DevicePollOutcome::Error, std::nullopt};
-}
-
-std::optional<DeviceAuthorizationResponse>
-RequestDeviceAuthorization(IHttpClient &http, const std::string &device_authorization_endpoint,
-                           const std::string &client_id, const std::string &client_secret, const std::string &scope) {
-	if (device_authorization_endpoint.empty() || client_id.empty()) {
-		return std::nullopt;
-	}
-	IHttpClient::PostRequest req;
-	req.url = device_authorization_endpoint;
-	req.content_type = "application/x-www-form-urlencoded";
-	req.body = "client_id=" + UrlEncode(client_id);
+IHttpClient::PostRequest DeviceAuthorizationRequest(const std::string &endpoint, const std::string &client_id,
+                                                    const std::string &client_secret, const std::string &scope) {
+	IHttpClient::PostRequest request;
+	request.url = endpoint;
+	request.content_type = "application/x-www-form-urlencoded";
+	request.body = "client_id=" + UrlEncode(client_id);
 	if (!scope.empty()) {
-		req.body += "&scope=" + UrlEncode(scope);
+		request.body += "&scope=" + UrlEncode(scope);
 	}
 	if (!client_secret.empty()) {
-		req.basic_user = client_id;
-		req.basic_pass = client_secret;
+		request.basic_user = client_id;
+		request.basic_pass = client_secret;
 	}
-	const auto resp = http.Post(req);
-	if (!resp.has_value() || resp->status_code != 200) {
-		return std::nullopt;
-	}
-	return ParseDeviceAuthorizationResponse(resp->body);
+	return request;
 }
 
-DevicePollResult PollDeviceTokenEndpoint(IHttpClient &http, const std::string &token_endpoint,
-                                         const std::string &client_id, const std::string &client_secret,
-                                         const std::string &device_code) {
-	if (token_endpoint.empty() || client_id.empty() || device_code.empty()) {
-		return {DevicePollOutcome::Error, std::nullopt};
+static constexpr std::int64_t MAX_PAUSE = 60;
+
+PollPauses::PollPauses(std::int64_t interval_p) : interval(interval_p > 0 ? std::min(interval_p, MAX_PAUSE) : 5) {
+}
+
+std::int64_t PollPauses::Next() const {
+	return std::min(interval * extra, MAX_PAUSE);
+}
+
+void PollPauses::SlowDown() {
+	Answered();
+	interval = std::min(interval + 5, MAX_PAUSE);
+}
+
+void PollPauses::NoAnswer() {
+	extra = std::min(extra * 2, MAX_PAUSE);
+}
+
+void PollPauses::Answered() {
+	extra = 1;
+}
+
+std::int64_t PollingTime(std::int64_t expires_in) {
+	return expires_in > 0 ? std::min<std::int64_t>(expires_in, 86400) : 600;
+}
+
+std::string TerminalText(const std::string &text) {
+	std::string out;
+	for (std::size_t i = 0; i < text.size(); i++) {
+		const auto c = static_cast<unsigned char>(text[i]);
+		const auto next = i + 1 < text.size() ? static_cast<unsigned char>(text[i + 1]) : 0;
+		if (c == 0xC2 && next >= 0x80 && next < 0xA0) { // C1 controls in UTF-8
+			i++;
+		} else if (c >= 0x20 && c != 0x7F) {
+			out += text[i];
+		}
 	}
-	IHttpClient::PostRequest req;
-	req.url = token_endpoint;
-	req.content_type = "application/x-www-form-urlencoded";
-	req.body = "grant_type=urn:ietf:params:oauth:grant-type:device_code";
-	req.body += "&device_code=" + UrlEncode(device_code);
-	req.body += "&client_id=" + UrlEncode(client_id);
-	if (!client_secret.empty()) {
-		req.basic_user = client_id;
-		req.basic_pass = client_secret;
-	}
-	const auto resp = http.Post(req);
-	if (!resp.has_value()) {
-		return {DevicePollOutcome::Error, std::nullopt};
-	}
-	return ParseDevicePollResponse(resp->status_code, resp->body);
+	return out;
 }
 
 } // namespace quack_oauth

@@ -7,8 +7,12 @@
 #include "check_token_function.hpp"
 #include "quack_oauth_state.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_set.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/main/secret/secret_storage.hpp"
 
 #include <iostream>
 #include <map>
@@ -48,7 +52,8 @@ static bool Boolean(Connection &conn, const string &sql, Args... args) {
 
 static idx_t PrincipalCount(Connection &conn, const string &sid) {
 	return Query(conn, "SELECT count(*) FROM quack_oauth_current_principal() WHERE session_id = ?", sid)
-	    .at(0).at(0)
+	    .at(0)
+	    .at(0)
 	    .GetValue<int64_t>();
 }
 
@@ -62,7 +67,8 @@ static void RequirePrincipal(Connection &conn, const string &sid, const string &
 
 static idx_t AuditCount(Connection &conn, const string &subject) {
 	return Query(conn, "SELECT count(*) FROM quack_oauth_audit_log() WHERE subject = ?", subject)
-	    .at(0).at(0)
+	    .at(0)
+	    .at(0)
 	    .GetValue<int64_t>();
 }
 
@@ -89,10 +95,9 @@ struct AuthzSqlResult {
 };
 
 static AuthzSqlResult CallAuthorizeSql(Connection &conn, const Value &token, const Value &sql) {
-	unique_ptr<QueryResult> result =
-	    conn.Query("SELECT r.allowed, r.reason, r.subject, r.action "
-	               "FROM (SELECT quack_oauth_authorize_sql(?, ?) AS r)",
-	               token, sql);
+	unique_ptr<QueryResult> result = conn.Query("SELECT r.allowed, r.reason, r.subject, r.action "
+	                                            "FROM (SELECT quack_oauth_authorize_sql(?, ?) AS r)",
+	                                            token, sql);
 	if (result->HasError()) {
 		throw std::runtime_error(result->GetError());
 	}
@@ -113,21 +118,21 @@ static AuthzSqlResult CallAuthorizeSql(Connection &conn, const Value &token, con
 }
 
 static idx_t TotalPrincipalCount(Connection &conn) {
-	return Query(conn, "SELECT count(*) FROM quack_oauth_current_principal()")
-	    .at(0).at(0)
-	    .GetValue<int64_t>();
+	return Query(conn, "SELECT count(*) FROM quack_oauth_current_principal()").at(0).at(0).GetValue<int64_t>();
 }
 
 static idx_t AuditEventCount(Connection &conn, const string &event_type) {
 	return Query(conn, "SELECT count(*) FROM quack_oauth_audit_log() WHERE event_type = ?", event_type)
-	    .at(0).at(0)
+	    .at(0)
+	    .at(0)
 	    .GetValue<int64_t>();
 }
 
 static idx_t AuditEventCountFor(Connection &conn, const string &event_type, const string &subject) {
 	return Query(conn, "SELECT count(*) FROM quack_oauth_audit_log() WHERE event_type = ? AND subject = ?", event_type,
 	             subject)
-	    .at(0).at(0)
+	    .at(0)
+	    .at(0)
 	    .GetValue<int64_t>();
 }
 
@@ -427,6 +432,15 @@ static void FakeListenerScan(ClientContext &, TableFunctionInput &input, DataChu
 	}
 }
 
+// Stands for the secret storage of another extension.
+class OtherStorage : public CatalogSetSecretStorage {
+public:
+	OtherStorage(DatabaseInstance &db, const string &name) : CatalogSetSecretStorage(db, name, 50) {
+		persistent = true;
+		secrets = make_uniq<CatalogSet>(Catalog::GetSystemCatalog(db));
+	}
+};
+
 static string OneLine(string text) {
 	for (auto &c : text) {
 		if (c == '\n' || c == '\r') {
@@ -445,7 +459,8 @@ static string RunLine(DuckDB &db, Connection &conn, const string &text) {
 		return "ok";
 	}
 	if (text.rfind("!listener ", 0) == 0) { // "!listener fails" or "!listener <uri>"
-		const bool registered = !Query(conn, "SELECT 1 FROM duckdb_functions() WHERE function_name = 'quack_server_list'").empty();
+		const bool registered =
+		    !Query(conn, "SELECT 1 FROM duckdb_functions() WHERE function_name = 'quack_server_list'").empty();
 		fake_listener = after("!listener ") == "fails" ? "" : after("!listener ");
 		if (!registered) {
 			ExtensionLoader loader(*db.instance, "fake_quack");
@@ -459,6 +474,10 @@ static string RunLine(DuckDB &db, Connection &conn, const string &text) {
 		const auto space = rest.find(' ');
 		const bool ok = AuthenticateQuackOauthSession(*conn.context, rest.substr(0, space), rest.substr(space + 1));
 		return ok ? "ok\ttrue" : "ok\tfalse";
+	}
+	if (text.rfind("!storage ", 0) == 0) { // "!storage <name>": one more place for persistent secrets
+		SecretManager::Get(*db.instance).LoadSecretStorage(make_uniq<OtherStorage>(*db.instance, after("!storage ")));
+		return "ok";
 	}
 	if (text.rfind("!host ", 0) == 0) { // "!host setting|allowed <milliseconds> <url>": a GET without a query
 		std::istringstream words(after("!host "));

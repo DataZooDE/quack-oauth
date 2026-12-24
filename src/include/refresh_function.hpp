@@ -1,17 +1,14 @@
 #pragma once
 
-#include <string>
-
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
+#include "oauth_tokens.hpp"
+
 namespace duckdb {
 
-// In-process implementation of the refresh_token grant. Returns
-// `expires_at` ISO. Exposed for in-process invocation from
-// `quack_oauth_acquire` (avoids the sub-Connection re-read bug; see
-// login_function.hpp).
-string DoRefresh(ClientContext &context, const string &secret_name);
+// The function without its SQL side, also for `quack_oauth_acquire`. Stores the tokens in the secret and returns them.
+NewTokens DoRefresh(ClientContext &context, const string &secret_name);
 
 // Registers `quack_oauth_refresh(secret_name VARCHAR) -> VARCHAR` per R-C-2 /
 // R-C-5. Reads the named TYPE=quack_oauth client SECRET (must carry

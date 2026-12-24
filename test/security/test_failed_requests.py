@@ -138,7 +138,9 @@ class FailedRequestTests(unittest.TestCase):
             with self.subTest(mode):
                 db = Statements()
                 self.addCleanup(db.close)
-                configure(db, mode, closed_port())
+                url, held = closed_port()
+                self.addCleanup(held.close)
+                configure(db, mode, url)
                 self.assertEqual(decide(db, self.token(mode)), ("false", "authn:jwks_fetch_failed"))
 
     def test_an_answer_with_the_wrong_types(self):
