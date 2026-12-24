@@ -18,7 +18,7 @@
 #include "login_function.hpp"
 #include "logout_function.hpp"
 #include "refresh_function.hpp"
-#include "telemetry.hpp"
+#include "telemetry_duckdb.hpp"
 #endif
 #if defined(QUACK_OAUTH_SERVER_CALLBACK) && !defined(__EMSCRIPTEN__)
 #include "server_callback.hpp"
@@ -51,6 +51,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// as ../erpl and ../erpl-web. SetAPIKey must precede CaptureExtensionLoad;
 	// settings registration follows so that user-supplied
 	// `quack_oauth_telemetry_key` overrides the default via OnTelemetryKey.
+	// Before any event: none is sent while enable_external_access is false.
+	FollowExternalAccess(loader.GetDatabaseInstance());
 	PostHogTelemetry::Instance().SetAPIKey("phc_t3wwRLtpyEmLHYaZCSszG0MqVr74J6wnCrj9D41zk2t");
 	PostHogTelemetry::Instance().SetProduct("quack_oauth", "2026.05.28", "oss");
 	PostHogTelemetry::Instance().AssociateGroup("deployment", PostHogTelemetry::GetDistinctId());
