@@ -62,9 +62,10 @@ struct TokenSecret : SecretAccessor {
 // Like OpenSecret, for a TYPE quack_oauth SECRET.
 TokenSecret OpenTokenSecret(ClientContext &context, const string &secret_name, const char *function);
 
-// Changes the secret as it is now, which may be another version than the opened one: `change` gets it and may throw.
-// Storage, persistence and scope stay. Throws if the secret was dropped.
-void UpdateTokenSecret(ClientContext &context, const TokenSecret &opened, const char *function,
-                       const std::function<void(KeyValueSecret &)> &change);
+// Changes the secret as it is now, which may be another version than the opened one; storage, persistence and scope
+// stay. `change` gets it and returns why it is not the same secret any more, or nothing. Returns that, or that the
+// secret was dropped; then nothing was written. Throws if it cannot be written.
+string UpdateTokenSecret(ClientContext &context, const TokenSecret &opened,
+                         const std::function<string(KeyValueSecret &)> &change);
 
 } // namespace duckdb

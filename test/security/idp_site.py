@@ -120,5 +120,7 @@ class Site:
 
 
 def closed_port():
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        return f"http://127.0.0.1:{listener.getsockname()[1]}"
+    """An address that refuses connections, and the socket that keeps others away from its port until it is closed."""
+    held = socket.socket()
+    held.bind(("127.0.0.1", 0))
+    return f"http://127.0.0.1:{held.getsockname()[1]}", held

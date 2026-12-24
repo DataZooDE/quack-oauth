@@ -88,27 +88,6 @@ static int64_t ReadRenewSkew(ClientContext &context) {
 	return static_cast<int64_t>(v.GetValue<int32_t>());
 }
 
-// Invoke a flow implementation in-process (same ClientContext, same
-// SecretManager state), then re-read the SECRET to fetch the persisted
-// access_token. Earlier versions ran the flow scalar via a sub-Connection,
-// but the persisted SECRET writes from that Connection's transaction were
-// not visible to the outer context's GetSecretByName re-read -- the
-// re-read saw an empty access_token even though the on-disk SECRET was
-// already updated. Calling the impl directly keeps everything in one
-// transaction scope.
-using FlowFn = string (*)(ClientContext &, const string &);
-static string RunFlowAndReadToken(ClientContext &context, FlowFn flow, const char *flow_name,
-                                  const string &secret_name) {
-	flow(context, secret_name);
-	auto v = LoadClientSecretView(context, secret_name);
-	if (v.access_token.empty()) {
-		throw IOException("quack_oauth_acquire: %s completed but no access_token was "
-		                  "persisted on SECRET '%s'",
-		                  flow_name, secret_name);
-	}
-	return v.access_token;
-}
-
 static string DoAcquire(ClientContext &context, const string &secret_name) {
 	if (secret_name.empty()) {
 		throw InvalidInputException("quack_oauth_acquire: secret name must be non-empty");
@@ -120,11 +99,11 @@ static string DoAcquire(ClientContext &context, const string &secret_name) {
 	case quack_oauth::AcquireFlow::UseCached:
 		return view.access_token;
 	case quack_oauth::AcquireFlow::RefreshToken:
-		return RunFlowAndReadToken(context, &DoRefresh, "quack_oauth_refresh", secret_name);
+		return DoRefresh(context, secret_name).access_token;
 	case quack_oauth::AcquireFlow::ClientCredentials:
-		return RunFlowAndReadToken(context, &DoLogin, "quack_oauth_login", secret_name);
+		return DoLogin(context, secret_name).access_token;
 	case quack_oauth::AcquireFlow::DeviceCode:
-		return RunFlowAndReadToken(context, &DoDeviceLoginImpl, "quack_oauth_device_login", secret_name);
+		return DoDeviceLoginImpl(context, secret_name).access_token;
 	case quack_oauth::AcquireFlow::Unconfigured:
 	default:
 		throw InvalidInputException("quack_oauth_acquire: SECRET '%s' is %s. %s", secret_name,

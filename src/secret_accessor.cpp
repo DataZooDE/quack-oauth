@@ -101,41 +101,41 @@ TokenSecret OpenTokenSecret(ClientContext &context, const string &secret_name, c
 	return opened;
 }
 
-void UpdateTokenSecret(ClientContext &context, const TokenSecret &opened, const char *function,
-                       const std::function<void(KeyValueSecret &)> &change) {
-	const auto dropped = [&]() {
-		return InvalidInputException("%s: SECRET '%s' was dropped during the request: the new tokens were not stored",
-		                             function, duckdb_compat::Str(opened.kv->GetName()));
-	};
+string UpdateTokenSecret(ClientContext &context, const TokenSecret &opened,
+                         const std::function<string(KeyValueSecret &)> &change) {
+	static const string DROPPED = "was dropped during the request";
 	static std::mutex one_update; // two at the same time would be a conflict of their transactions
 	std::lock_guard<std::mutex> guard(one_update);
+	string problem;
 	const auto update = [&](CatalogTransaction transaction) {
 		const auto now = FindVersion(transaction, opened);
 		if (!now.kv) {
-			throw dropped();
+			problem = DROPPED;
+			return;
 		}
 		auto updated = make_uniq<KeyValueSecret>(*now.kv);
-		change(*updated);
-		SecretManager::Get(context).RegisterSecret(transaction, std::move(updated),
-		                                           OnCreateConflict::REPLACE_ON_CONFLICT, now.entry->persist_type,
-		                                           now.entry->storage_mode);
+		problem = change(*updated);
+		if (problem.empty()) {
+			SecretManager::Get(context).RegisterSecret(transaction, std::move(updated),
+			                                           OnCreateConflict::REPLACE_ON_CONFLICT, now.entry->persist_type,
+			                                           now.entry->storage_mode);
+		}
 	};
 	if (!opened.in_query) {
 		WithNewTransaction(context, update);
-		return;
+		return problem;
 	}
 	const auto committed = FindCommitted(context, opened);
-	if (AllFields(committed) != opened.committed) { // before the conflict, which comes after a file was written
+	if (AllFields(committed) != opened.committed) { // before the conflict, which may come after a file was written
 		if (!committed.kv) {
-			throw dropped();
+			return DROPPED;
 		}
 		auto changed = *committed.kv;
-		change(changed); // knows a better reason, perhaps
-		throw InvalidInputException("%s: SECRET '%s' was changed by another session during the request: the new tokens "
-		                            "were not stored",
-		                            function, duckdb_compat::Str(opened.kv->GetName()));
+		problem = change(changed);
+		return problem.empty() ? "was changed by another session during the request" : problem;
 	}
 	update(CatalogTransaction::GetSystemCatalogTransaction(context));
+	return problem;
 }
 
 } // namespace duckdb

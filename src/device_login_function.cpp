@@ -40,7 +40,7 @@ static void EmitUserNotice(const quack_oauth::DeviceAuthorizationResponse &auth)
 	          << " and enter code: " << auth.user_code << std::endl;
 }
 
-string DoDeviceLoginImpl(ClientContext &context, const string &secret_name) {
+NewTokens DoDeviceLoginImpl(ClientContext &context, const string &secret_name) {
 	auto accessor = OpenTokenSecret(context, secret_name, "quack_oauth_device_login");
 
 	const auto device_endpoint = accessor.Get("device_authorization_endpoint");
@@ -95,9 +95,9 @@ string DoDeviceLoginImpl(ClientContext &context, const string &secret_name) {
 			    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
 			        .count();
 			const auto expires_at_iso = FormatUtcIso8601(now + poll.tokens->expires_in);
-			StoreTokens(context, accessor, "quack_oauth_device_login",
-			            {poll.tokens->access_token, expires_at_iso, poll.tokens->refresh_token}, TokenOwner::USER);
-			return expires_at_iso;
+			const NewTokens tokens {poll.tokens->access_token, expires_at_iso, poll.tokens->refresh_token};
+			StoreTokens(context, accessor, "quack_oauth_device_login", tokens, TokenOwner::USER);
+			return tokens;
 		}
 		case quack_oauth::DevicePollOutcome::Denied:
 			throw IOException("quack_oauth_device_login: user denied the authorization request");
@@ -118,8 +118,7 @@ static void DeviceLoginScalarFun(DataChunk &args, ExpressionState &state, Vector
 	PostHogTelemetry::Instance().RecordFunctionCall("quack_oauth_device_login");
 	auto &context = state.GetContext();
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t secret_name_str) {
-		const auto iso = DoDeviceLoginImpl(context, secret_name_str.GetString());
-		return StringVector::AddString(result, iso);
+		return StringVector::AddString(result, DoDeviceLoginImpl(context, secret_name_str.GetString()).expires_at);
 	});
 }
 

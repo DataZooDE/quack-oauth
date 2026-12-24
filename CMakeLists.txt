@@ -164,6 +164,7 @@ set(DUCKDB_NATIVE_ONLY_SOURCES
     src/logout_function.cpp
     src/oauth_tokens.cpp
     src/refresh_function.cpp
+    src/token_site.cpp
 )
 
 # Server-callback mode (erpl-gateway IDENTITY-CONTRACT v3) targets quack 3bc63c0, which ships with
@@ -248,6 +249,7 @@ if(Catch2_FOUND AND NOT EMSCRIPTEN)
     add_executable(quack_oauth_unit_tests
       ${PURE_SOURCES}
       src/key_fetches.cpp
+      src/token_site.cpp
       ${QUACK_OAUTH_UNIT_TEST_SOURCES}
     )
     target_include_directories(quack_oauth_unit_tests PRIVATE src/include)

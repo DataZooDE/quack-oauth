@@ -1,8 +1,6 @@
 #include "login_function.hpp"
 #include "gateway_context_guard.hpp"
 
-#include <chrono>
-#include <cstdint>
 #include <string>
 
 #include "duckdb/common/exception.hpp"
@@ -15,54 +13,38 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 
-#include "http_client_duckdb.hpp"
-#include "oauth_tokens.hpp"
-#include "platform_time.hpp"
-#include "retry_http_client.hpp"
 #include "telemetry.hpp"
-#include "token_endpoint.hpp"
 #include "quack_oauth_banner.hpp"
 #include "duckdb_compat.hpp"
 
 namespace duckdb {
 
-using quack_oauth::FormatUtcIso8601;
-
-string DoLogin(ClientContext &context, const string &secret_name) {
-	auto accessor = OpenTokenSecret(context, secret_name, "quack_oauth_login");
-
-	const auto token_endpoint = accessor.Get("token_endpoint");
-	const auto client_id = accessor.Get("client_id");
-	const auto client_secret = accessor.Get("client_secret");
-	const auto scope = accessor.Get("scope");
-
-	if (token_endpoint.empty()) {
+NewTokens DoLogin(ClientContext &context, const string &secret_name) {
+	const char *function = "quack_oauth_login";
+	const auto secret = OpenTokenSecret(context, secret_name, function);
+	if (secret.Get("token_endpoint").empty()) {
 		throw InvalidInputException("quack_oauth_login: SECRET '%s' is missing `token_endpoint`", secret_name);
 	}
-	if (client_id.empty() || client_secret.empty()) {
+	if (secret.Get("client_id").empty() || secret.Get("client_secret").empty()) {
 		throw InvalidInputException("quack_oauth_login: SECRET '%s' is missing client_id or "
 		                            "client_secret (S-12 supports client_credentials only)",
 		                            secret_name);
 	}
-
-	DuckdbHttpClient base_http;
-	quack_oauth::RetryingHttpClient http(base_http);
-	const auto tok = quack_oauth::AcquireTokenClientCredentials(http, token_endpoint, client_id, client_secret, scope);
-	if (!tok.has_value()) {
-		throw IOException("quack_oauth_login: token endpoint '%s' did not return a "
-		                  "valid response",
-		                  token_endpoint);
+	NewTokens tokens;
+	try {
+		TokenRequest request(context, TokenSiteOf(secret));
+		tokens =
+		    MakeNewTokens(request.Run([](const datazoo::oauth2::TokenAccess &access, const quack_oauth::TokenSite &site,
+			                             const datazoo::http::Canceller &canceller) {
+			    return datazoo::oauth2::ClientCredentialsGrant(access, site.provider, site.client)
+				    .Fetch("", canceller)
+				    .tokens;
+		    }));
+	} catch (const datazoo::oauth2::LoginError &error) {
+		ThrowLoginError(context, function, secret, error);
 	}
-
-	const auto now =
-	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-	const auto expires_at = now + tok->expires_in;
-
-	// Persist on the SECRET so subsequent queries see the fresh token.
-	// client_credentials doesn't return a refresh_token; pass "" to skip.
-	const auto expires_at_iso = FormatUtcIso8601(expires_at);
-	StoreTokens(context, accessor, "quack_oauth_login", {tok->access_token, expires_at_iso, ""}, TokenOwner::CLIENT);
-	return expires_at_iso;
+	StoreTokens(context, secret, function, tokens, TokenOwner::CLIENT);
+	return tokens;
 }
 
 static void LoginScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -70,8 +52,7 @@ static void LoginScalarFun(DataChunk &args, ExpressionState &state, Vector &resu
 	PostHogTelemetry::Instance().RecordFunctionCall("quack_oauth_login");
 	auto &context = state.GetContext();
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t secret_name_str) {
-		const auto iso = DoLogin(context, secret_name_str.GetString());
-		return StringVector::AddString(result, iso);
+		return StringVector::AddString(result, DoLogin(context, secret_name_str.GetString()).expires_at);
 	});
 }
 

@@ -28,7 +28,7 @@ namespace duckdb {
 
 using quack_oauth::FormatUtcIso8601;
 
-string DoRefresh(ClientContext &context, const string &secret_name) {
+NewTokens DoRefresh(ClientContext &context, const string &secret_name) {
 	auto accessor = OpenTokenSecret(context, secret_name, "quack_oauth_refresh");
 
 	const auto token_endpoint = accessor.Get("token_endpoint");
@@ -64,9 +64,9 @@ string DoRefresh(ClientContext &context, const string &secret_name) {
 	// SecretManager, never to a separate file. Empty refresh_token means
 	// the IdP didn't rotate -- StoreTokens keeps the existing one.
 	const auto expires_at_iso = FormatUtcIso8601(expires_at);
-	StoreTokens(context, accessor, "quack_oauth_refresh", {tok->access_token, expires_at_iso, tok->refresh_token},
-	            TokenOwner::USER);
-	return expires_at_iso;
+	const NewTokens tokens {tok->access_token, expires_at_iso, tok->refresh_token};
+	StoreTokens(context, accessor, "quack_oauth_refresh", tokens, TokenOwner::USER);
+	return tokens;
 }
 
 static void RefreshScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -74,8 +74,7 @@ static void RefreshScalarFun(DataChunk &args, ExpressionState &state, Vector &re
 	PostHogTelemetry::Instance().RecordFunctionCall("quack_oauth_refresh");
 	auto &context = state.GetContext();
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t secret_name_str) {
-		const auto iso = DoRefresh(context, secret_name_str.GetString());
-		return StringVector::AddString(result, iso);
+		return StringVector::AddString(result, DoRefresh(context, secret_name_str.GetString()).expires_at);
 	});
 }
 

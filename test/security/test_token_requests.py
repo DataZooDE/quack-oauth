@@ -5,13 +5,16 @@ Run: python3 -m unittest discover -s test/security -v
 
 import base64
 from datetime import datetime, timezone
+from pathlib import Path
+import re
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from urllib.parse import parse_qsl
 
-from idp_site import Site
+from idp_site import certificate, closed_port, Site
 import test_check_hardening
 from test_check_hardening import Statements
 
@@ -296,6 +299,118 @@ class StoredTests(TokenRequestCase):
         site, db = self.ready(refresh_token="rt-0")
         db.sql("client", "SELECT quack_oauth_refresh(name) FROM (VALUES ('c'), ('c'), ('c')) t(name)")
         self.assertEqual([fields(request)["refresh_token"] for request in site.requests], ["rt-0", "rt-1", "rt-2"])
+
+
+class LoginTests(TokenRequestCase):
+    def failed(self, url, reason):
+        return (f"IO Error: quack_oauth_login: token endpoint '{url}/token' did not return a valid response: {reason}")
+
+    def test_a_failure_names_its_reason(self):
+        gave_none = "the site gave no usable answer to the token request "
+        cases = {
+            "OAuth error": (lambda reply, request: reply.send(401, {"error": "invalid_client", "error_description":
+                                                                    "who\x1b[2J is s3cret-of-app\r\nX"}),
+                            "the site refused the token request (invalid_client: who [2J is *** X)", 1),
+            "404": (lambda reply, request: reply.send(404, body=b"<html>at-secret</html>"),
+                    "the site refused the token request (HTTP 404)", 1),
+            "302": (lambda reply, request: reply.send(302, {"access_token": "at"}, [("Location", "/elsewhere")]),
+                    gave_none + "(HTTP 302); try again later", 1),
+            "500": (lambda reply, request: reply.send(500, {"access_token": "at"}),
+                    gave_none + "(HTTP 500); try again later", 2),
+            "HTML": (lambda reply, request: reply.send(200, body=b"<html></html>"),
+                     gave_none + "(it is not a JSON object); try again later", 1),
+            "no token": (lambda reply, request: reply.send(200, {}),
+                         gave_none + "(it has no access_token); try again later", 1),
+            "another type": (lambda reply, request: reply.send(200, {"access_token": "at", "token_type": "mac"}),
+                             gave_none + "(its token_type is not Bearer); try again later", 1),
+            "a field twice": (lambda reply, request: reply.send(200, body=b'{"access_token":"a","access_token":"b"}'),
+                              gave_none + "(it is not a JSON object); try again later", 1),
+        }
+        for name, (answer, reason, sent) in cases.items():
+            with self.subTest(name):
+                site, db = self.ready(answer, client_secret="s3cret-of-app", access_token="at-old",
+                                      expires_at="2099-01-01T00:00:00Z")
+                self.assertEqual(db.error("client", "SELECT quack_oauth_login('c')"), self.failed(site.url, reason))
+                self.assertEqual(len(site.requests), sent)
+                self.assertEqual(db.value("client", "SELECT quack_oauth_acquire('c')"), "at-old")
+
+    def test_a_site_that_is_not_there(self):
+        db, (url, held) = self.database(), closed_port()
+        self.addCleanup(held.close)
+        self.secret(db, url)
+        self.assertRegex(db.error("client", "SELECT quack_oauth_login('c')"),
+                         "^" + re.escape(self.failed(url, "the site gave no usable answer to the token request (")) +
+                         r"[^()]+\); try again later$")
+
+    def test_the_values_of_a_query_are_not_in_the_text(self):
+        site, db = self.site(lambda reply, request: reply.send(404, {})), self.database()
+        self.secret(db, site, token_endpoint=f"{site.url}/token?key=hidden")
+        self.assertIn("/token?key=redacted' did not", db.error("client", "SELECT quack_oauth_login('c')"))
+
+    def test_an_address_that_cannot_be_used(self):
+        db = self.database()
+        self.secret(db, "https://localhost:443abc")
+        self.assertRegex(db.error("client", "SELECT quack_oauth_login('c')"),
+                         "^Invalid Input Error: quack_oauth: a configured address cannot be used: ")
+
+    def test_Ctrl_C_ends_it_at_once(self):
+        for name, answer in {"silent": lambda reply, request: reply.silence(),
+                             "pause": lambda reply, request: reply.send(500, {})}.items():
+            with self.subTest(name):
+                site, db = self.ready(answer)
+                db.sql("client", "!start SELECT quack_oauth_login('c')")
+                site.wait_for_request()
+                time.sleep(0.2)
+                started = time.monotonic()
+                db.sql("client", "!interrupt")
+                self.assertEqual(db.error("client", "!wait"), "INTERRUPT Error: Interrupted!")
+                self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_one_byte_at_a_time_ends_after_20_s(self):
+        site, db = self.ready(lambda reply, request: reply.trickle({"access_token": "at"}))
+        started = time.monotonic()
+        self.assertEqual(db.error("client", "SELECT quack_oauth_login('c')"),
+                         self.failed(site.url, "no time left for the token request at the site (no answer in time)"))
+        self.assertLess(time.monotonic() - started, 22)
+
+    def test_Retry_After(self):
+        site, db = self.site(), self.database()
+        good = Tokens()
+        site.answer = lambda reply, request: (good(reply, request) if len(site.requests) > 1 else
+                                              reply.send(429, {}, [("Retry-After", "2")]))
+        self.secret(db, site)
+        db.value("client", "SELECT quack_oauth_login('c')")
+        first, second = site.requests
+        self.assertAlmostEqual(second.at - first.at, 2, delta=0.4)
+
+        site, db = self.ready(lambda reply, request: reply.send(429, {}, [("Retry-After", "60")]))
+        started = time.monotonic()
+        self.assertEqual(db.error("client", "SELECT quack_oauth_login('c')"),
+                         self.failed(site.url, "the site gave no usable answer to the token request (HTTP 429); try "
+                                               "again later (it asked to wait 60 s)"))
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(len(site.requests), 1)
+
+    def test_a_token_without_an_end_counts_for_30_minutes(self):
+        site, db = self.ready(Tokens(expires_in=None))
+        self.assert_in_seconds(db.value("client", "SELECT quack_oauth_login('c')"), 1800)
+        self.assertEqual(db.value("client", "SELECT quack_oauth_acquire('c')"), "at-1")
+        self.assertEqual(len(site.requests), 1)
+
+    def test_certificates(self):
+        tls = certificate(self.directory())
+        site = self.site(tls=tls)
+        for env, reason in (({"SSL_CERT_FILE": tls[0]}, None),
+                            ({"SSL_CERT_FILE": "/nowhere"}, "the file that SSL_CERT_FILE names cannot be read"),
+                            ({"SSL_CERT_FILE": ""}, "the site gave no usable answer")):
+            with self.subTest(env):
+                db = self.database(env=env)
+                self.secret(db, site)
+                if reason:
+                    self.assertIn(self.failed(site.url, reason), db.error("client", "SELECT quack_oauth_login('c')"))
+                else:
+                    db.value("client", "SELECT quack_oauth_login('c')")
+        self.assertEqual(len(site.requests), 1)
 
 
 if __name__ == "__main__":
