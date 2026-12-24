@@ -132,6 +132,31 @@ SET quack_oauth_clock_skew_s = 7200;
 ----
 quack_oauth_clock_skew_s must be at most 3600 (got 7200)
 
+# quack_oauth_introspect_cache_s: 0 to 300 seconds
+statement error
+SET quack_oauth_introspect_cache_s = -1;
+----
+quack_oauth_introspect_cache_s must be non-negative (got -1)
+
+statement error
+SET quack_oauth_introspect_cache_s = 301;
+----
+quack_oauth_introspect_cache_s must be at most 300 (got 301)
+
+statement error
+SET quack_oauth_introspect_cache_s = NULL;
+----
+quack_oauth_introspect_cache_s cannot be NULL
+
+statement ok
+SET quack_oauth_introspect_cache_s = 0;
+
+statement ok
+SET quack_oauth_introspect_cache_s = 300;
+
+statement ok
+RESET quack_oauth_introspect_cache_s;
+
 # The settings of a check hold for the database: no session scope, with SET or RESET.
 
 statement error

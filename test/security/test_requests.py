@@ -135,6 +135,24 @@ class RequestTests(unittest.TestCase):
                 self.assertIn("Invalid Input Error: quack_oauth: a configured address cannot be used: ", error)
                 self.assertNotIn("443abc", error)
 
+    def test_how_long_a_decision_counts(self):
+        for mode in MODES[1:]:
+            with self.subTest(mode):
+                site, db = self.ready(mode, env={"QUACK_OAUTH_INTROSPECT_CACHE_S": "4000"})
+                self.assertEqual(db.value("admin", "SELECT current_setting('quack_oauth_introspect_cache_s')"), "300")
+
+                def sent(token):
+                    before = len(site.requests)
+                    self.assertEqual(decide(db, token), ("true", "ok"))
+                    return len(site.requests) - before
+                self.assertEqual([sent("t-1"), sent("t-1")], [1, 0])
+                db.sql("admin", "SET quack_oauth_introspect_cache_s = 0")
+                self.assertEqual([sent("t-1"), sent("t-1")], [1, 1])
+                db.sql("admin", "SET quack_oauth_introspect_cache_s = 2")
+                self.assertEqual([sent("t-1"), sent("t-1")], [1, 0])
+                time.sleep(2.1)
+                self.assertEqual(sent("t-1"), 1)
+
     # --- When they stop -----------------------------------------------------------------------------------------
 
     def statements(self, mode):
