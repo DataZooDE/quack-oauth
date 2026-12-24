@@ -18,9 +18,7 @@
 #include "acquire_flow.hpp"
 #include "device_login_function.hpp"
 #include "login_function.hpp"
-#include "platform_time.hpp"
-#include "refresh_function.hpp"
-#include "secret_accessor.hpp"
+#include "oauth_tokens.hpp"
 #include "telemetry.hpp"
 #include "quack_oauth_banner.hpp"
 #include "duckdb_compat.hpp"
@@ -61,17 +59,16 @@ static int64_t ParseIso8601ToUnixSeconds(const string &iso) {
 	return days * 86400 + tm_buf.tm_hour * 3600 + tm_buf.tm_min * 60 + tm_buf.tm_sec;
 }
 
-static quack_oauth::ClientSecretView LoadClientSecretView(ClientContext &context, const string &secret_name) {
-	auto accessor = OpenTokenSecret(context, secret_name, "quack_oauth_acquire");
+static quack_oauth::ClientSecretView ViewOf(const SecretAccessor &secret) {
 	quack_oauth::ClientSecretView v;
-	v.access_token = accessor.Get("access_token");
-	v.expires_at_unix_s = ParseIso8601ToUnixSeconds(accessor.Get("expires_at"));
-	v.refresh_token = accessor.Get("refresh_token");
-	v.client_id = accessor.Get("client_id");
-	v.client_secret = accessor.Get("client_secret");
-	v.token_endpoint = accessor.Get("token_endpoint");
-	v.device_authorization_endpoint = accessor.Get("device_authorization_endpoint");
-	v.scope = accessor.Get("scope");
+	v.access_token = secret.Get("access_token");
+	v.expires_at_unix_s = ParseIso8601ToUnixSeconds(secret.Get("expires_at"));
+	v.refresh_token = secret.Get("refresh_token");
+	v.client_id = secret.Get("client_id");
+	v.client_secret = secret.Get("client_secret");
+	v.token_endpoint = secret.Get("token_endpoint");
+	v.device_authorization_endpoint = secret.Get("device_authorization_endpoint");
+	v.scope = secret.Get("scope");
 	return v;
 }
 
@@ -80,31 +77,36 @@ static int64_t NowUnixSeconds() {
 	    .count();
 }
 
-static int64_t ReadRenewSkew(ClientContext &context) {
-	Value v;
-	if (!context.TryGetCurrentSetting("quack_oauth_renew_skew_s", v) || v.IsNull()) {
-		return 60; // R-C-2 default
-	}
-	return static_cast<int64_t>(v.GetValue<int32_t>());
-}
-
 static string DoAcquire(ClientContext &context, const string &secret_name) {
-	if (secret_name.empty()) {
-		throw InvalidInputException("quack_oauth_acquire: secret name must be non-empty");
+	const char *function = "quack_oauth_acquire";
+	const auto secret = OpenTokenSecret(context, secret_name, function);
+	auto view = ViewOf(secret);
+	const auto decide = [&] {
+		return quack_oauth::DecideAcquireFlow(view, NowUnixSeconds(), RenewSkewSeconds(context));
+	};
+	auto decision = decide();
+	if (decision.flow == quack_oauth::AcquireFlow::RefreshToken) {
+		try {
+			return RenewTokens(context, secret, function, Renewal::BY_NEED).access_token;
+		} catch (const datazoo::oauth2::LoginError &error) {
+			if (error.NeedsLogin() || error.problem == datazoo::oauth2::LoginProblem::REFUSED) {
+				view.refresh_token.clear(); // this one does not help; perhaps there is another way
+				decision = decide();
+			}
+			if (decision.flow != quack_oauth::AcquireFlow::ClientCredentials &&
+			    decision.flow != quack_oauth::AcquireFlow::DeviceCode) {
+				ThrowLoginError(context, function, secret, error);
+			}
+		}
 	}
-	auto view = LoadClientSecretView(context, secret_name);
-	const auto decision = quack_oauth::DecideAcquireFlow(view, NowUnixSeconds(), ReadRenewSkew(context));
 
 	switch (decision.flow) {
 	case quack_oauth::AcquireFlow::UseCached:
 		return view.access_token;
-	case quack_oauth::AcquireFlow::RefreshToken:
-		return DoRefresh(context, secret_name).access_token;
 	case quack_oauth::AcquireFlow::ClientCredentials:
 		return DoLogin(context, secret_name).access_token;
 	case quack_oauth::AcquireFlow::DeviceCode:
 		return DoDeviceLoginImpl(context, secret_name).access_token;
-	case quack_oauth::AcquireFlow::Unconfigured:
 	default:
 		throw InvalidInputException("quack_oauth_acquire: SECRET '%s' is %s. %s", secret_name,
 		                            quack_oauth::AcquireFlowName(decision.flow), decision.reason);

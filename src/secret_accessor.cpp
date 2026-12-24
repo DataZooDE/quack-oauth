@@ -115,14 +115,21 @@ string UpdateTokenSecret(ClientContext &context, const TokenSecret &opened,
 		}
 		auto updated = make_uniq<KeyValueSecret>(*now.kv);
 		problem = change(*updated);
-		if (problem.empty()) {
+		if (problem.empty() && AllFields({nullptr, updated.get()}) != AllFields(now)) {
 			SecretManager::Get(context).RegisterSecret(transaction, std::move(updated),
 			                                           OnCreateConflict::REPLACE_ON_CONFLICT, now.entry->persist_type,
 			                                           now.entry->storage_mode);
 		}
 	};
 	if (!opened.in_query) {
-		WithNewTransaction(context, update);
+		try {
+			WithNewTransaction(context, update);
+		} catch (const std::exception &e) {
+			if (ErrorData(e).Type() != ExceptionType::TRANSACTION) {
+				throw;
+			}
+			WithNewTransaction(context, update); // somebody else changed it in the same moment
+		}
 		return problem;
 	}
 	const auto committed = FindCommitted(context, opened);
@@ -132,7 +139,8 @@ string UpdateTokenSecret(ClientContext &context, const TokenSecret &opened,
 		}
 		auto changed = *committed.kv;
 		problem = change(changed);
-		return problem.empty() ? "was changed by another session during the request" : problem;
+		const bool done = AllFields({nullptr, &changed}) == AllFields(committed);
+		return !problem.empty() || done ? problem : "was changed by another session during the request";
 	}
 	update(CatalogTransaction::GetSystemCatalogTransaction(context));
 	return problem;

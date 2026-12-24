@@ -61,12 +61,25 @@ private:
 // Which fields of the secret say whose tokens these are, besides the client.
 enum class TokenOwner {
 	CLIENT, // the client itself
-	USER    // who logged in: the refresh token has to be the one it was
+	USER    // who logged in: the refresh token has to be the one it was, or one that it was exchanged for
 };
 
 // Changes only the token fields of the secret as it is now. Throws, and writes nothing, if it has another client,
 // endpoint, scope or user than `opened`.
 void StoreTokens(ClientContext &context, const TokenSecret &opened, const char *function, const NewTokens &tokens,
                  TokenOwner owner);
+
+// quack_oauth_renew_skew_s: a token that ends sooner is not used any more.
+int64_t RenewSkewSeconds(ClientContext &context);
+
+enum class Renewal {
+	BY_USER, // a refresh token that was refused, or whose answer was lost, gets another chance: the user asked for it
+	BY_NEED  // it is not sent again
+};
+
+// Exchanges the refresh token of the secret for new tokens and stores them. One request at a time for each refresh
+// token in this process; the others who need it get the same tokens. A refresh token that was replaced is not sent
+// again: whoever still has it gets what it was exchanged for. Throws a LoginError if there are no tokens.
+NewTokens RenewTokens(ClientContext &context, const TokenSecret &opened, const char *function, Renewal renewal);
 
 } // namespace duckdb

@@ -413,5 +413,240 @@ class LoginTests(TokenRequestCase):
         self.assertEqual(len(site.requests), 1)
 
 
+class RefreshTests(TokenRequestCase):
+    LOST = "the answer of the site to the refresh was lost (%s), so the refresh token may be used up: a new login is needed"
+
+    def failed(self, site, reason, function="quack_oauth_refresh"):
+        return f"IO Error: {function}: token endpoint '{site.url}/token' did not return a valid response: {reason}"
+
+    def sent(self, site):
+        return [fields(request).get("refresh_token") for request in site.requests]
+
+    def test_a_lost_answer_is_not_asked_for_again(self):
+        good = Tokens()
+        for name, spoil in {"dropped": lambda reply, request: reply.drop(),
+                            "cut off": lambda reply, request: reply.cut(good.document(request)),
+                            "502": lambda reply, request: reply.send(502, {}),
+                            "504": lambda reply, request: reply.send(504, {}),
+                            "500 with tokens": lambda reply, request: reply.send(500, good.document(request)),
+                            }.items():
+            with self.subTest(name):
+                site, db = self.ready(spoil, client_secret=None, refresh_token="rt-0")
+                error = db.error("client", "SELECT quack_oauth_refresh('c')")
+                self.assertRegex(error, "^" + re.escape(self.failed(site, self.LOST)).replace("%s", ".+") + "$")
+                self.assertEqual(self.sent(site), ["rt-0"])
+                # nor by a function that only needs a token
+                self.assertEqual(db.error("client", "SELECT quack_oauth_acquire('c')"), self.failed(
+                    site, "the last refresh token for the site has been used up or refused: a new login is needed",
+                    "quack_oauth_acquire"))
+                self.assertEqual(self.sent(site), ["rt-0"])
+                # but if the user asks for just that
+                site.answer = good
+                db.value("client", "SELECT quack_oauth_refresh('c')")
+                self.assertEqual(self.sent(site), ["rt-0", "rt-0"])
+
+    def test_a_site_that_did_not_act_is_asked_again_by_the_next_call(self):
+        for why, answer in {"HTTP 503": lambda reply, request: reply.send(503, {}),
+                            "it is not a JSON object": lambda reply, request: reply.send(200, body=b"<html>"),
+                            }.items():
+            with self.subTest(why):
+                site, db = self.ready(answer, client_secret=None, refresh_token="rt-0")
+                self.assertEqual(db.error("client", "SELECT quack_oauth_acquire('c')"), self.failed(
+                    site, f"the site gave no usable answer to the refresh ({why}); try again later",
+                    "quack_oauth_acquire"))
+                self.assertEqual(self.sent(site), ["rt-0"])
+                site.answer = Tokens()
+                self.assertEqual(db.value("client", "SELECT quack_oauth_acquire('c')"), "at-1")
+                self.assertEqual(self.sent(site), ["rt-0", "rt-0"])
+
+    def test_a_request_that_did_not_arrive_is_sent_again(self):
+        db, (url, held) = self.database(), closed_port()
+        self.secret(db, url, refresh_token="rt-0")
+        db.sql("client", "!start SELECT quack_oauth_refresh('c')")
+        time.sleep(0.4)
+        held.close()
+        site = self.site(port=int(url.rsplit(":", 1)[1]))
+        db.sql("client", "!wait")
+        self.assertEqual(self.sent(site), ["rt-0"])
+
+    def test_Retry_After(self):
+        good, seen = Tokens(), []
+
+        def busy_once(reply, request):
+            seen.append(request)
+            good(reply, request) if len(seen) > 1 else reply.send(429, {}, [("Retry-After", "2")])
+        site, db = self.ready(busy_once, refresh_token="rt-0")
+        db.value("client", "SELECT quack_oauth_refresh('c')")
+        self.assertAlmostEqual(site.requests[1].at - site.requests[0].at, 2, delta=0.4)
+
+        site, db = self.ready(lambda reply, request: reply.send(429, {}, [("Retry-After", "60")]), refresh_token="rt-0")
+        started = time.monotonic()
+        self.assertEqual(db.error("client", "SELECT quack_oauth_refresh('c')"), self.failed(
+            site, "no time left for the refresh at the site (the site asked for a pause that is longer than the "
+                  "time left) (it asked to wait 60 s)"))
+        self.assertLess(time.monotonic() - started, 1)
+
+    def test_Ctrl_C_waits_for_the_answer_and_keeps_it(self):
+        go, site, db = self.gated(refresh_token="rt-0")
+        db.sql("client", "!start SELECT quack_oauth_refresh('c')")
+        site.wait_for_request()
+        db.sql("client", "!interrupt")
+        time.sleep(0.5)
+        go.set()
+        db._run("client", "!wait")  # whether DuckDB still reports the interrupt does not matter
+        self.assertEqual(db.value("other", "SELECT quack_oauth_acquire('c')"), "at-1")
+        db.value("other", "SELECT quack_oauth_refresh('c')")
+        self.assertEqual(self.sent(site), ["rt-0", "rt-1"])
+
+    def test_sessions_share_one_request(self):
+        for rotate in (True, False):
+            for functions in (("refresh",) * 4, ("acquire",) * 4, ("refresh", "acquire", "refresh", "acquire")):
+                with self.subTest(rotate=rotate, functions=functions):
+                    go, site, db = self.gated(Tokens(rotate=rotate), refresh_token="rt-0")
+                    for number, function in enumerate(functions):
+                        db.sql(f"s{number}", f"!start SELECT quack_oauth_{function}('c')")
+                    site.wait_for_request()
+                    time.sleep(0.3)
+                    go.set()
+                    results = {(function, db.value(f"s{number}", "!wait"))
+                               for number, function in enumerate(functions)}
+                    self.assertEqual(len(results), len(set(functions)))
+                    self.assertEqual(self.sent(site), ["rt-0"])
+                    self.assertEqual(db.value("other", "SELECT quack_oauth_acquire('c')"), "at-1")
+
+    def test_sessions_share_a_failure(self):
+        go, site, db = self.gated(lambda reply, request: reply.send(400, {"error": "invalid_grant"}),
+                                  refresh_token="rt-0")
+        for number in range(3):
+            db.sql(f"s{number}", "!start SELECT quack_oauth_refresh('c')")
+        site.wait_for_request()
+        time.sleep(0.3)
+        go.set()
+        errors = {db.error(f"s{number}", "!wait") for number in range(3)}
+        self.assertEqual(errors, {self.failed(
+            site, "the site refused the refresh (invalid_grant): a new login is needed")})
+        self.assertEqual(self.sent(site), ["rt-0"])
+
+    def test_a_waiting_session_can_be_stopped(self):
+        go, site, db = self.gated(refresh_token="rt-0")
+        db.sql("first", "!start SELECT quack_oauth_refresh('c')")
+        site.wait_for_request()
+        db.sql("second", "!start SELECT quack_oauth_refresh('c')")
+        time.sleep(0.3)
+        db.sql("second", "!interrupt")
+        started = time.monotonic()
+        self.assertEqual(db.error("second", "!wait"), "INTERRUPT Error: Interrupted!")
+        self.assertLess(time.monotonic() - started, 0.5)
+        go.set()
+        db.sql("first", "!wait")
+        self.assertEqual(self.sent(site), ["rt-0"])
+
+    def test_two_secrets_with_the_same_login(self):
+        site, db = self.ready(refresh_token="rt-0")
+        self.secret(db, site, name="d", refresh_token="rt-0")
+        db.value("a", "SELECT quack_oauth_refresh('c')")
+        self.assertEqual(db.value("b", "SELECT quack_oauth_acquire('d')"), "at-1")
+        self.assertEqual(self.sent(site), ["rt-0"])
+        db.value("b", "SELECT quack_oauth_refresh('d')")
+        self.assertEqual(self.sent(site), ["rt-0", "rt-1"])
+
+    def test_after_a_rollback_the_old_refresh_token_is_not_sent(self):
+        site, db = self.ready(refresh_token="rt-0")
+        db.sql("client", "BEGIN")
+        db.value("client", "SELECT quack_oauth_refresh('c')")
+        db.sql("client", "ROLLBACK")
+        self.assertEqual(db.value("client", "SELECT quack_oauth_acquire('c')"), "at-1")
+        db.value("client", "SELECT quack_oauth_refresh('c')")
+        self.assertEqual(self.sent(site), ["rt-0", "rt-1"])
+
+    def test_a_secret_created_again_with_the_old_refresh_token(self):
+        site, db = self.ready(refresh_token="rt-0")
+        db.value("client", "SELECT quack_oauth_refresh('c')")
+        self.secret(db, site, refresh_token="rt-0")
+        self.assertEqual(db.value("client", "SELECT quack_oauth_acquire('c')"), "at-1")
+        self.assertEqual(self.sent(site), ["rt-0"])
+
+    def test_tokens_that_cannot_be_stored_are_kept_until_they_can(self):
+        site, db = self.ready(kind="PERSISTENT", refresh_token="rt-0")
+        files = next(Path(db.home.name).rglob("stored_secrets"))
+        self.addCleanup(files.chmod, 0o700)
+        files.chmod(0o500)
+        self.assertRegex(db.error("client", "SELECT quack_oauth_refresh('c')"),
+                         r"^IO Error: quack_oauth_refresh: the site replaced the refresh token, but SECRET 'c' could "
+                         r"not be updated \(.+\)\. Run the function again when the cause is gone, before DuckDB is "
+                         r"closed; otherwise the login must be repeated$")
+        files.chmod(0o700)
+        db.value("client", "SELECT quack_oauth_refresh('c')")
+        self.assertEqual(self.sent(site), ["rt-0"])
+        again = self.database(home=db.home.name)
+        self.assertEqual(again.value("client", "SELECT quack_oauth_acquire('c')"), "at-1")
+
+    def test_a_login_that_cannot_be_stored(self):
+        site, db = self.ready(kind="PERSISTENT")
+        files = next(Path(db.home.name).rglob("stored_secrets"))
+        self.addCleanup(files.chmod, 0o700)
+        files.chmod(0o500)
+        self.assertRegex(db.error("client", "SELECT quack_oauth_login('c')"),
+                         r"^IO Error: quack_oauth_login: SECRET 'c' could not be updated with the new tokens \(.+\)$")
+
+    def test_a_token_without_an_end_counts_for_30_minutes(self):
+        site, db = self.ready(Tokens(expires_in=None), refresh_token="rt-0")
+        self.assert_in_seconds(db.value("client", "SELECT quack_oauth_refresh('c')"), 1800)
+
+    def test_a_failure_leaves_the_old_tokens(self):
+        site, db = self.ready(lambda reply, request: reply.drop(), refresh_token="rt-0", access_token="at-old",
+                              expires_at="2099-01-01T00:00:00Z")
+        db.error("client", "SELECT quack_oauth_refresh('c')")
+        self.assertEqual(db.value("client", "SELECT quack_oauth_acquire('c')"), "at-old")
+
+
+class AcquireTests(TokenRequestCase):
+    INVALID = staticmethod(lambda reply, request: reply.send(400, {"error": "invalid_grant"}))
+
+    def by_grant(self, **answers):
+        """Answers by grant type: refresh_token, client_credentials; Tokens() for the rest."""
+        good = Tokens()
+        return lambda reply, request: answers.get(fields(request).get("grant_type"), good)(reply, request)
+
+    def grants(self, site):
+        return [fields(request).get("grant_type", request.path) for request in site.requests]
+
+    def test_a_refused_refresh_token_does_not_end_it(self):
+        for name, refuse in {"invalid_grant": self.INVALID, "lost": lambda reply, request: reply.drop(),
+                             "HTTP 404": lambda reply, request: reply.send(404, {})}.items():
+            with self.subTest(name):
+                site, db = self.ready(self.by_grant(refresh_token=refuse), refresh_token="rt-0")
+                self.assertEqual(db.value("client", "SELECT quack_oauth_acquire('c')"), "at-1")
+                self.assertEqual(db.value("client", "SELECT quack_oauth_acquire('c')"), "at-1")
+                self.assertEqual(self.grants(site), ["refresh_token", "client_credentials"])
+
+    def test_a_refused_refresh_token_is_not_sent_each_time(self):
+        site, db = self.site(self.by_grant(refresh_token=self.INVALID)), self.database()
+        site.answer = self.by_grant(refresh_token=self.INVALID, client_credentials=Tokens(expires_in=5))
+        self.secret(db, site, refresh_token="rt-0")
+        for _ in range(3):
+            db.value("client", "SELECT quack_oauth_acquire('c')")
+        self.assertEqual(self.grants(site), ["refresh_token"] + ["client_credentials"] * 3)
+
+    def test_the_device_login_is_the_last_way(self):
+        site, db = self.site(self.by_grant(refresh_token=self.INVALID)), self.database(stderr=subprocess.DEVNULL)
+        self.secret(db, site, client_secret=None, refresh_token="rt-0",
+                    device_authorization_endpoint=f"{site.url}/device")
+        self.assertEqual(db.value("client", "SELECT quack_oauth_acquire('c')"), "at-1")
+        self.assertEqual(self.grants(site), ["refresh_token", "/device", DEVICE_GRANT])
+
+    def test_without_another_way_it_says_what_to_do(self):
+        site, db = self.ready(self.INVALID, client_secret=None, refresh_token="rt-0")
+        self.assertEqual(db.error("client", "SELECT quack_oauth_acquire('c')"),
+                         f"IO Error: quack_oauth_acquire: token endpoint '{site.url}/token' did not return a valid "
+                         "response: the site refused the refresh (invalid_grant): a new login is needed")
+
+    def test_a_site_in_trouble_is_not_a_reason_for_another_way(self):
+        site, db = self.ready(self.by_grant(refresh_token=lambda reply, request: reply.send(503, {})),
+                              refresh_token="rt-0")
+        self.assertIn("(HTTP 503); try again later", db.error("client", "SELECT quack_oauth_acquire('c')"))
+        self.assertEqual(self.grants(site), ["refresh_token"])
+
+
 if __name__ == "__main__":
     unittest.main()
