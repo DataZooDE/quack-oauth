@@ -752,21 +752,24 @@ static void CheckTokenScalarFun3(DataChunk &args, ExpressionState &state, Vector
 }
 
 bool AuthenticateQuackOauthSession(ClientContext &context, const string &session_id, const string &token) {
+	auto &session = GetQuackOauthSessionState(context);
+	auto forget = [&session]() {
+		std::lock_guard<std::mutex> guard(session.mu);
+		session.session_principals.clear();
+	};
+	{
+		std::lock_guard<std::mutex> guard(session.mu);
+		if (session_id.empty() || (!session.session_id.empty() && session.session_id != session_id)) {
+			throw InvalidInputException("quack_oauth: a connection must belong to exactly one host session");
+		}
+		session.session_id = session_id;
+	}
+	// Failed reauthentication must not leave the previous identity active. Before the transaction, because one that was
+	// aborted refuses to run anything.
+	forget();
 	bool accepted = false;
-	bool attempted = false;
 	try {
 		context.RunFunctionInTransaction([&]() {
-			auto &session = GetQuackOauthSessionState(context);
-			{
-				std::lock_guard<std::mutex> guard(session.mu);
-				if (session_id.empty() || (!session.session_id.empty() && session.session_id != session_id)) {
-					throw InvalidInputException("quack_oauth: a connection must belong to exactly one host session");
-				}
-				session.session_id = session_id;
-				attempted = true;
-				// Failed reauthentication must not leave the previous identity active.
-				session.session_principals.clear();
-			}
 			EnforcePlaintextGuard(context);
 			Vector tokens(LogicalType::VARCHAR);
 			tokens.SetValue(0, Value(token));
@@ -777,11 +780,7 @@ bool AuthenticateQuackOauthSession(ClientContext &context, const string &session
 			accepted = result.GetValue(0).GetValue<bool>();
 		});
 	} catch (...) {
-		if (attempted) {
-			auto &session = GetQuackOauthSessionState(context);
-			std::lock_guard<std::mutex> guard(session.mu);
-			session.session_principals.clear();
-		}
+		forget();
 		throw;
 	}
 	return accepted;

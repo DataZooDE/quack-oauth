@@ -198,6 +198,25 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(db.error("client", "!wait"), "INTERRUPT Error: Interrupted!")
         self.assertEqual(db.value("client", "SELECT count(*) FROM quack_oauth_current_principal()"), "0")
 
+    def test_a_login_in_an_aborted_transaction_removes_the_old_principal(self):
+        site, db = self.ready("introspect")
+        self.assertEqual(db.value("client", "!authenticate session-1 opaque-1"), "true")
+        db.sql("client", "CREATE TABLE one (id INTEGER PRIMARY KEY)")
+        db.sql("client", "BEGIN")
+        db.sql("client", "INSERT INTO one VALUES (1)")
+        db.error("client", "INSERT INTO one VALUES (1)")
+        # the transaction refuses before the check begins
+        self.assertIn("Current transaction is aborted", db.error("client", "!authenticate session-1 opaque-2"))
+        self.assertEqual(len(site.requests), 1)
+        db.sql("client", "ROLLBACK")
+        self.assertEqual(db.value("client", "SELECT count(*) FROM quack_oauth_current_principal()"), "0")
+
+    def test_another_session_id_changes_nothing(self):
+        _, db = self.ready("introspect")
+        self.assertEqual(db.value("client", "!authenticate session-1 opaque-1"), "true")
+        self.assertIn("exactly one host session", db.error("client", "!authenticate session-2 opaque-2"))
+        self.assertEqual(db.value("client", "SELECT count(*) FROM quack_oauth_current_principal()"), "1")
+
     def test_an_interrupted_diagnose(self):
         site, db = self.ready("jwks", lambda reply, request: reply.silence())
         db.sql("client", "!start SELECT count(*) FROM quack_oauth_diagnose()")
