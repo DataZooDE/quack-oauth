@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- A program that ends right after a broken request no longer crashes in rare cases (OpenSSL cleaned up at process exit
+  while a request still used it).
 - Telemetry obeys `enable_external_access = false`, and a telemetry server that hangs up no
   longer ends the process (SIGPIPE on Linux and macOS).
 - An identity provider that dropped a TLS connection ended the whole process without a
