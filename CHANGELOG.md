@@ -1,6 +1,33 @@
 # Changelog
 
-## Unreleased
+## v2026.12.25
+
+### Breaking
+
+- **`SET enable_external_access = false` blocks the requests of token checks.** With cached
+  signing keys and stored decisions `quack_oauth_check_token`, `quack_oauth_authorize_sql` and
+  the native `AuthenticateQuackOauthSession` go on; if a request is needed they end with
+  `Permission Error: quack_oauth: <host> cannot be reached: enable_external_access is false in
+  this session`. `quack_oauth_diagnose()` shows the status `blocked`. Login, refresh,
+  device login, and `quack_oauth_acquire` without a valid token end with the same error before
+  anything is sent.
+- **Server-callback mode: a host that sets `enable_external_access = false` must set
+  `QuackOauthServerConfig::allow_key_fetch_without_external_access = true` before
+  `QuackOauthHost::Start`.** Otherwise a login that needs signing keys gets GW-A015; the audit
+  detail, `VerifyBearerToken` and `PrefetchJwks` name the option. It allows GET requests to the
+  configured `jwks_uri` addresses and nothing else, and cannot be set from SQL.
+- Answers of a token endpoint are read more strictly: `token_type`, if there is one, must be
+  `Bearer`, no field may occur twice, and the endpoint must be `https`, or `http` on this computer.
+- The errors of login, refresh and device login end with the reason, for example
+  `quack_oauth_refresh: token endpoint 'https://...' did not return a valid response: the site
+  refused the refresh (invalid_grant): a new login is needed`. An address that cannot be used is an
+  `Invalid Input Error`. `quack_oauth_acquire` names itself in the error of its refresh.
+- A device login without a new refresh token removes the old one from the secret: it belongs to the
+  login before.
+- An interrupted token check and one with an address that cannot be used are errors of the
+  statement, no longer `false`.
+- `SSL_CERT_FILE` names all certificates that the extension trusts, in every kind of request; the
+  system's directory of certificates and `SSL_CERT_DIR` are not read in addition.
 
 ### Fixed
 
@@ -54,32 +81,21 @@
 - A token without `expires_in` counts for 30 minutes. It counted as expired.
 - `quack_oauth_logout` during a refresh stays a logout.
 
-### Breaking
+### Added
 
-- **`SET enable_external_access = false` blocks the requests of token checks.** With cached
-  signing keys and stored decisions `quack_oauth_check_token`, `quack_oauth_authorize_sql` and
-  the native `AuthenticateQuackOauthSession` go on; if a request is needed they end with
-  `Permission Error: quack_oauth: <host> cannot be reached: enable_external_access is false in
-  this session`. `quack_oauth_diagnose()` shows the status `blocked`. Login, refresh,
-  device login, and `quack_oauth_acquire` without a valid token end with the same error before
-  anything is sent.
-- **Server-callback mode: a host that sets `enable_external_access = false` must set
-  `QuackOauthServerConfig::allow_key_fetch_without_external_access = true` before
-  `QuackOauthHost::Start`.** Otherwise a login that needs signing keys gets GW-A015; the audit
-  detail, `VerifyBearerToken` and `PrefetchJwks` name the option. It allows GET requests to the
-  configured `jwks_uri` addresses and nothing else, and cannot be set from SQL.
-- Answers of a token endpoint are read more strictly: `token_type`, if there is one, must be
-  `Bearer`, no field may occur twice, and the endpoint must be `https`, or `http` on this computer.
-- The errors of login, refresh and device login end with the reason, for example
-  `quack_oauth_refresh: token endpoint 'https://...' did not return a valid response: the site
-  refused the refresh (invalid_grant): a new login is needed`. An address that cannot be used is an
-  `Invalid Input Error`. `quack_oauth_acquire` names itself in the error of its refresh.
-- A device login without a new refresh token removes the old one from the secret: it belongs to the
-  login before.
-- An interrupted token check and one with an address that cannot be used are errors of the
-  statement, no longer `false`.
-- `SSL_CERT_FILE` names all certificates that the extension trusts, in every kind of request; the
-  system's directory of certificates and `SSL_CERT_DIR` are not read in addition.
+- Requests of token checks and token requests appear in DuckDB's HTTP log (`CALL enable_logging('HTTP')`), one entry
+  for each try, without headers and without the values of the query string. They obey a
+  `Retry-After` that fits into the 20 s, use a connection again, and name themselves
+  `quack-oauth/<version>`.
+- Server-callback mode: the requests for signing keys and the host's messages to its own quack
+  are in DuckDB's HTTP log, without session ids and tokens. `Retry-After` is obeyed if it fits
+  into `jwks_wait_ms` or the time of the prefetch. A login refused for want of keys has the
+  reason in its audit detail and in `QuackOauthVerifyOutcome::detail`.
+- `quack_oauth_diagnose()` says why the identity provider was not reached (`reason=`).
+
+## v2026.12.24 and earlier
+
+### Breaking
 
 - **Roles are kept apart from scopes.** The principal used to merge the token's scopes
   into its roles (server-callback mode: `scp` into `QuackOauthPrincipal::roles`) and its
@@ -99,15 +115,6 @@
 
 ### Added
 
-- Requests of token checks and token requests appear in DuckDB's HTTP log (`CALL enable_logging('HTTP')`), one entry
-  for each try, without headers and without the values of the query string. They obey a
-  `Retry-After` that fits into the 20 s, use a connection again, and name themselves
-  `quack-oauth/<version>`.
-- Server-callback mode: the requests for signing keys and the host's messages to its own quack
-  are in DuckDB's HTTP log, without session ids and tokens. `Retry-After` is obeyed if it fits
-  into `jwks_wait_ms` or the time of the prefetch. A login refused for want of keys has the
-  reason in its audit detail and in `QuackOauthVerifyOutcome::detail`.
-- `quack_oauth_diagnose()` says why the identity provider was not reached (`reason=`).
 - `quack_oauth_diagnose()` has a row `token_checks`: `warning` when the active configuration
   checks no issuer or no audience.
 - **Stateless one-shot authorization (`quack_oauth_authorize_sql`)**:
