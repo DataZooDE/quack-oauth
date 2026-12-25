@@ -31,7 +31,7 @@ Authorization runs **after** authentication. The verified principal (`subject`, 
 
 The inspector uses a parse-only trust boundary:
 
-- The inspector does not look into views and macros. A view is an object of its own and a table macro is `fn:<name>`; the tables they read are not reported. A call of a scalar macro or an extension's scalar function is not reported at all, so everyone with any read grant can call it. Create a view or macro over a restricted table only if everyone who can read or call it may see the result.
+- The inspector does not look into views and macros. A view is an object of its own and a table macro is `fn:<name>`; the tables they read are not reported. A call of a scalar macro or an extension's scalar function is not reported at all, so everyone with any read grant can call it; only the scalar functions `quack_*` (they return the server's own tokens), `getenv`, `getvariable`, `current_setting` and those that use a sequence are always unsafe. Create a view or macro over a restricted table only if everyone who can read or call it may see the result.
 - A schema with the same name as a database cannot be used: `name.table` is denied, because DuckDB may read it as the table of the database.
 - Column names are compared as they are written; nothing is bound to a table. A name in one table counts for every table of the statement, and a table alias that is equal to the name of a `STRUCT` column hides that column (`SELECT info.k FROM users info`). To keep a column from someone for certain, grant a view without it (Level 6).
 - Identifier folding in inspection and policy matching is ASCII-only; policies using non-ASCII identifiers need separate controls.

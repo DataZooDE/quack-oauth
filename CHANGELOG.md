@@ -12,6 +12,8 @@
 - Policies: SQL in a string and tables that a string names are refused: `json_execute_serialized_sql`,
   `json_serialize_plan` (also in server-callback mode), `histogram('t', col)`, `histogram_values`,
   `pragma_storage_info`, `duckdb_table_sample`, `create_external_resource` and `destroy_external_resource`.
+- Policies: scalar functions named `quack_*`, `getenv` and `setval` are refused. With any read grant,
+  `SELECT quack_oauth_acquire('…')` returned the access token of the server's own client secret.
 - Policies: the tables of a subquery in the `NEAREST … BY` expression of a join are checked.
 - Policies: of rules with the same priority deny comes first. The order of the rows decided.
 - A program that ends right after a broken request no longer crashes in rare cases (OpenSSL cleaned up at process exit

@@ -1027,3 +1027,30 @@ query I
 SELECT list_contains(objects, 'main.secret') AND NOT list_contains(objects, 'main.z') FROM quack_oauth_inspect_sql('WITH z AS (SELECT * FROM secret), secret AS (SELECT 1) SELECT * FROM z');
 ----
 true
+
+# The server's own functions return its tokens; getenv returns its environment.
+foreach call quack_oauth_acquire('cli') 'cli'.quack_oauth_refresh() main.quack_oauth_login('cli') quack_oauth_device_login('cli') quack_oauth_logout('cli') Quack_Check_Token('t','') getenv('HOME') setval('s',5)
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$SELECT ${call}$$);
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$SELECT id FROM t WHERE x = (SELECT ${call})$$);
+----
+true
+
+endloop
+
+# A quack table function stays a matter for the rules.
+query II
+SELECT unsafe, objects FROM quack_oauth_inspect_sql('FROM quack_oauth_current_principal()');
+----
+false	['fn:quack_oauth_current_principal']
+
+# Its arguments are checked.
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$FROM quack_oauth_inspect_sql(quack_oauth_acquire('cli'))$$);
+----
+true

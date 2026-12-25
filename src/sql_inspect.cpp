@@ -325,8 +325,12 @@ void WalkExpression(const duckdb::ParsedExpression &expr, WalkCtx &ctx) {
 	} else if (expr.GetExpressionClass() == duckdb::ExpressionClass::FUNCTION) {
 		const auto &fn = expr.Cast<duckdb::FunctionExpression>();
 		const auto name = LowerAscii(duckdb_compat::FunctionName(fn));
-		if (name == "current_setting" || name == "getvariable" || name == "nextval" || name == "currval")
+		if (name == "current_setting" || name == "getvariable" || name == "nextval" || name == "currval" ||
+		    name == "setval" || name == "getenv")
 			Unsafe(ctx, "state-reading or mutating scalar function");
+		// quack_oauth_acquire() and others return the tokens of the server itself.
+		if (name.rfind("quack_", 0) == 0)
+			Unsafe(ctx, "quack scalar function");
 		if (name == "json_serialize_plan")
 			Unsafe(ctx, "dynamic SQL scalar function");
 		// `u.ssn.lower()` has the column where the function's schema is.
@@ -618,7 +622,10 @@ void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx) {
 			if (IsDynamicSqlFunction(lowered))
 				Unsafe(ctx, "dynamic SQL table function");
 		}
-		if (tf.function) WalkExpression(*tf.function, ctx);
+		// Only the arguments: the function itself is the `fn:` object.
+		if (tf.function)
+			duckdb::ParsedExpressionIterator::EnumerateChildren(
+			    *tf.function, [&](const duckdb::ParsedExpression &arg) { WalkExpression(arg, ctx); });
 		if (tf.subquery) {
 			if (tf.subquery->node) WalkQueryNode(*tf.subquery->node, ctx);
 			else Unsafe(ctx, "null table-function subquery");
