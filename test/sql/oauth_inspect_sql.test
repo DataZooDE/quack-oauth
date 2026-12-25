@@ -1054,3 +1054,50 @@ query I
 SELECT unsafe FROM quack_oauth_inspect_sql($$FROM quack_oauth_inspect_sql(quack_oauth_acquire('cli'))$$);
 ----
 true
+
+# SHOW <name> returns the value of a setting.
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$SHOW http_proxy_password$$);
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$FROM (SHOW memory_limit)$$);
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$SELECT write_log('x')$$);
+----
+true
+
+query II
+SELECT unsafe, objects FROM quack_oauth_inspect_sql('DESCRIBE t');
+----
+false	[main.t]
+
+# ATTACH opens or creates the file of any other path.
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$ATTACH '/tmp/x.db' AS y$$);
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$ATTACH ':memory:' AS y$$);
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$ATTACH ('quack:' || 'x') AS y$$);
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$ATTACH getenv('HOME') AS y$$);
+----
+true
+
+query II
+SELECT unsafe, action FROM quack_oauth_inspect_sql('ATTACH ''quack:host:9494'' AS y');
+----
+false	Attach

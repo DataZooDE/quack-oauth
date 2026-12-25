@@ -326,7 +326,7 @@ void WalkExpression(const duckdb::ParsedExpression &expr, WalkCtx &ctx) {
 		const auto &fn = expr.Cast<duckdb::FunctionExpression>();
 		const auto name = LowerAscii(duckdb_compat::FunctionName(fn));
 		if (name == "current_setting" || name == "getvariable" || name == "nextval" || name == "currval" ||
-		    name == "setval" || name == "getenv")
+		    name == "setval" || name == "getenv" || name == "write_log")
 			Unsafe(ctx, "state-reading or mutating scalar function");
 		// quack_oauth_acquire() and others return the tokens of the server itself.
 		if (name.rfind("quack_", 0) == 0)
@@ -666,6 +666,10 @@ void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx) {
 				Unsafe(ctx, "path-like SHOW target");
 			else if (!(target[0].empty() && target[1].empty() && ctx.IsCte(LowerAscii(target[2]))))
 				AddObject(ctx, target[0], target[1], target[2]);
+#ifdef DUCKDB_COMPAT_DML_QUERY_NODES
+			if (show.show_type == duckdb::ShowType::SHOW)
+				Unsafe(ctx, "SHOW <name> reads a setting"); // DESCRIBE <table> is the other meaning
+#endif
 		}
 		break;
 	}
@@ -941,8 +945,18 @@ void WalkStatement(const duckdb::SQLStatement &s, WalkCtx &ctx) {
 	}
 	case duckdb::StatementType::ATTACH_STATEMENT: {
 		const auto &as = s.Cast<duckdb::AttachStatement>();
-		if (!as.info) Unsafe(ctx, "null ATTACH info");
-		else WalkNamedExpressions(as.info->parsed_options, ctx);
+		if (!as.info) {
+			Unsafe(ctx, "null ATTACH info");
+			break;
+		}
+		WalkNamedExpressions(as.info->parsed_options, ctx);
+#ifdef DUCKDB_COMPAT_DML_QUERY_NODES
+		const auto path = as.info->parsed_path ? as.info->parsed_path->ToString() : "";
+#else
+		const auto path = "'" + as.info->path;
+#endif
+		if (path.rfind("'quack:", 0) != 0)
+			Unsafe(ctx, "ATTACH of anything but 'quack:' opens or creates a file");
 		break;
 	}
 	case duckdb::StatementType::DETACH_STATEMENT: {

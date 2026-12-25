@@ -14,6 +14,8 @@
   `pragma_storage_info`, `duckdb_table_sample`, `create_external_resource` and `destroy_external_resource`.
 - Policies: scalar functions named `quack_*`, `getenv` and `setval` are refused. With any read grant,
   `SELECT quack_oauth_acquire('…')` returned the access token of the server's own client secret.
+- Policies: `SHOW <name>` is refused, because it returns the value of a setting (`SHOW http_proxy_password`), and so
+  are `write_log` and `ATTACH` of anything but `'quack:…'`. With `quack:read`, `ATTACH '/any/path'` created a file.
 - Policies: the tables of a subquery in the `NEAREST … BY` expression of a join are checked.
 - Policies: of rules with the same priority deny comes first. The order of the rows decided.
 - A program that ends right after a broken request no longer crashes in rare cases (OpenSSL cleaned up at process exit
