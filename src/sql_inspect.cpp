@@ -155,8 +155,9 @@ void AddObject(WalkCtx &ctx, const std::string &catalog, const std::string &sche
 	AddNamedObject(req, sch + "." + tbl);
 }
 
-// Only functions that mirror ordinary catalog views are exempt. A prefix
-// exemption also admits variables, logs and prepared SQL text.
+// BI clients list tables and columns with these. They show every table: its
+// name, comment, CREATE TABLE text with checks and defaults, and estimated row
+// count. A prefix exemption also admits variables, logs and prepared SQL text.
 bool IsExemptFunction(const std::string &name) {
 	static const std::string allowed[] = {
 	    "duckdb_tables", "duckdb_columns"};

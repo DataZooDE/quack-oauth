@@ -40,9 +40,9 @@ namespace quack_oauth {
 //
 // A table function whose name can't be resolved sets `unsafe` rather
 // than going unsurfaced.
-// Scalar macros and extension scalar functions already in the serving
-// catalog are operator-created and trusted. Identifier folding here is
-// ASCII-only.
+// Views and macros are not looked into: a scalar macro over a restricted
+// table is readable by everyone with any read grant, a view by everyone with
+// a grant for the view. Identifier folding here is ASCII-only.
 //
 // `columns` is the set of *unqualified* names of the columns the statement
 // reads (lowercased, deduped). The special sentinel `"*"` signals "every

@@ -21,20 +21,21 @@ Authorization runs **after** authentication. The verified principal (`subject`, 
 
 ## What the SQL AST Inspector Collects
 
-- **`objects`** — schema-qualified tables/views touched by the statement (`main.audit`, `main.trips_enriched`). Only `information_schema.tables` is exempt; other system views are marked unsafe (settings, variables, prepared statements, logs). Subqueries, CTEs, and JOINs are walked recursively.
+- **`objects`** — schema-qualified tables/views touched by the statement (`main.audit`, `main.trips_enriched`). A name with a database (`db.schema.table`, or `db.table` if there is a database `db`, also `memory` and `temp`) is unsafe. Only `information_schema.tables` is exempt; other system views are marked unsafe (settings, variables, prepared statements, logs). Subqueries, CTEs, and JOINs are walked recursively.
 - **`objects`, `schema:` / `catalog:` entries** — `CREATE SCHEMA` reports `schema:<name>` and `DETACH` reports `catalog:<name>`. User tables named like DuckDB system views (`tables`, `columns`, `views`, `duckdb_*`, `sqlite_*`, …) are reserved and treated as unsafe.
-- **`objects`, `fn:` entries** — table functions (`read_csv`, `read_parquet`, `glob`, `postgres_query`, …) surface under the reserved `fn:<name>` namespace so default-deny covers them. Only `duckdb_tables()` and `duckdb_columns()` are exempt; unnamed table functions deny the whole request.
+- **`objects`, `fn:` entries** — table functions (`read_csv`, `read_parquet`, `glob`, `postgres_query`, …) surface under the reserved `fn:<name>` namespace so default-deny covers them. Only `duckdb_tables()` and `duckdb_columns()` are exempt; unnamed table functions deny the whole request. Functions that run SQL text or read a table that a string names (`query`, `query_table`, `json_execute_serialized_sql`, `json_serialize_plan`, `histogram('t', col)`, `histogram_values`, `pragma_storage_info`, `duckdb_table_sample`, `create_external_resource`, `destroy_external_resource`) are always unsafe.
 - **`objects`, CTE aliases** — CTE bodies are walked, but bare CTE aliases are not emitted as objects (`WITH c AS (SELECT * FROM t) SELECT * FROM c` gates `main.t` alone). An explicit `main.c` still gates.
-- **`columns`** — unqualified column names projected by a `SELECT`. `SELECT *` produces the literal sentinel `*`.
+- **`columns`** — unqualified names of the columns that the statement reads. `*` stands for all columns: `SELECT *`, `COLUMNS(…)`, `SUMMARIZE`, `COPY t TO`, `#2`, a whole row (`SELECT u FROM users u`), `users AS t(a, b)`, `NATURAL JOIN`, and `MERGE … THEN UPDATE` without `SET`. Columns that `INSERT` or `UPDATE … SET` writes are not reported.
 
 ### Parse-Only Trust Boundary
 
 The inspector uses a parse-only trust boundary:
 
-- Operators must create and review scalar macros or extension scalar functions in the serving catalog: those functions are trusted and scalar calls are not surfaced as policy objects.
-- Attached catalog names must not collide with schema names granted by policy, because a two-part `name.table` reference may resolve as either `schema.table` or `catalog.main.table`.
+- The inspector does not look into views and macros. A view is an object of its own and a table macro is `fn:<name>`; the tables they read are not reported. A call of a scalar macro or an extension's scalar function is not reported at all, so everyone with any read grant can call it. Create a view or macro over a restricted table only if everyone who can read or call it may see the result.
+- A schema with the same name as a database cannot be used: `name.table` is denied, because DuckDB may read it as the table of the database.
+- Column names are compared as they are written; nothing is bound to a table. A name in one table counts for every table of the statement, and a table alias that is equal to the name of a `STRUCT` column hides that column (`SELECT info.k FROM users info`). To keep a column from someone for certain, grant a view without it (Level 6).
 - Identifier folding in inspection and policy matching is ASCII-only; policies using non-ASCII identifiers need separate controls.
-- Catalog metadata allowed by `information_schema.tables`, `duckdb_tables()`, and `duckdb_columns()` includes table names, comments, `CREATE TABLE` SQL, and column defaults across tenants. Deny catalog access if tenants must not share DDL metadata.
+- Catalog metadata allowed by `information_schema.tables`, `duckdb_tables()`, and `duckdb_columns()` includes table names, comments, `CREATE TABLE` SQL with its checks, column defaults, and estimated row counts of all tables. No rule can deny it: a statement that reads a granted table can read this metadata too. Tenants that must not share it need DuckDB processes of their own.
 - The only approved `SET` control is `SET threads=4`; DuckDB can apply it globally when no scope is written, so reserve this `Pragma` grant for trusted principals.
 - Names that DuckDB would bind as a replacement-scan file read (`main.csv`, `"s3://bucket/key".parquet`, or any part containing `/`, `\`, or `:`) are denied by the inspector, but its suffix list is best-effort. As a backstop, disable replacement scans on the serving connection (`ClientConfig::use_replacement_scans = false`) when tenants must never read files through table names.
 
@@ -87,9 +88,9 @@ A rule matches a `(principal, action, object, column)` cell when every non-empty
 - `any_scope` — principal holds at least one listed value in `scopes` (`scope`, `scp`) or `roles` (`roles` claim).
 - `actions` — request action is in the list (`Attach`, `Scan`, `Insert`, `Update`, `Delete`, `Ddl`, `Pragma`, `CopyTo`, `CopyFrom`, `ServeAdmin`). Unknown names fail closed.
 - `object_pattern` — case-insensitive glob (`*` wildcard only).
-- `column_pattern` — case-insensitive glob (`*` wildcard only). Literal `*` (`SELECT *`) requires `column_pattern = '*'`.
+- `column_pattern` — case-insensitive glob (`*` wildcard only). The column `*` (all columns) matches an allow rule only with `column_pattern = '*'` or NULL, and it matches every deny rule with a column pattern.
 
-Rules evaluate in ascending `priority` order; **first match wins per cell**. Every `(object × column)` cell touched by the request must evaluate to allow.
+Rules evaluate in ascending `priority` order; **first match wins per cell**. Of rules with the same priority, deny comes first. Every `(object × column)` cell touched by the request must evaluate to allow.
 
 ---
 
@@ -146,7 +147,7 @@ INSERT INTO auth.policies VALUES
     (30, NULL, ['analyst'],  ['Scan'], 'main.users', NULL,    true);
 ```
 
-`SELECT id, name FROM main.users` succeeds for analysts. `SELECT id, email FROM main.users` requires `pii:read`. `SELECT * FROM main.users` denies unless a rule grants `column_pattern = '*'`.
+`SELECT id, name FROM main.users` succeeds for analysts. `SELECT id, email FROM main.users` requires `pii:read`. `SELECT * FROM main.users` denies, also with `pii:read`, unless an earlier rule grants `column_pattern = '*'`.
 
 ### Level 6 — row-level filtering via operator-defined views
 
