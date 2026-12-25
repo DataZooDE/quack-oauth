@@ -4,6 +4,26 @@
 
 namespace quack_oauth {
 
+bool ParseJson(picojson::value &out, std::string_view json) {
+	int depth = 0;
+	bool in_string = false;
+	for (std::size_t i = 0; i < json.size(); ++i) {
+		const char c = json[i];
+		if (in_string && c == '\\') {
+			++i;
+		} else if (c == '"') {
+			in_string = !in_string;
+		} else if (!in_string && (c == '[' || c == '{') && ++depth > 64) {
+			return false;
+		} else if (!in_string && (c == ']' || c == '}')) {
+			--depth;
+		}
+	}
+	std::string err;
+	picojson::parse(out, json.begin(), json.end(), &err);
+	return err.empty();
+}
+
 std::string UrlEncode(std::string_view in) {
 	std::ostringstream out;
 	for (unsigned char c : in) {

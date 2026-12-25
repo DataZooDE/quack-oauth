@@ -2,11 +2,6 @@
 
 #include <string>
 
-#ifndef PICOJSON_USE_INT64
-#define PICOJSON_USE_INT64
-#endif
-#include <picojson/picojson.h>
-
 #include "picojson_helpers.hpp"
 
 namespace quack_oauth {
@@ -46,9 +41,7 @@ std::optional<IntrospectionResponse> ParseIntrospectionResponse(std::string_view
 		return std::nullopt;
 	}
 	picojson::value root;
-	std::string err;
-	picojson::parse(root, json.begin(), json.end(), &err);
-	if (!err.empty() || !root.is<picojson::object>()) {
+	if (!ParseJson(root, json) || !root.is<picojson::object>()) {
 		return std::nullopt;
 	}
 	const auto &obj = root.get<picojson::object>();

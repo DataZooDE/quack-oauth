@@ -267,6 +267,29 @@ TEST_CASE("F1: a `roles` claim of any other type gives no roles", "[jwt][parse][
 	CHECK(RolesOf(R"({"role":"sap-analyst"})").empty());
 }
 
+TEST_CASE("ParseJwt refuses a token whose JSON is nested deeper than 64", "[jwt][parse][error]") {
+	const auto nested = [](size_t depth) {
+		return std::string(depth, '[') + std::string(depth, ']');
+	};
+	CHECK(ParseJwt(TokenWithRoles(nested(63))).has_value()); // the payload object is one level
+	CHECK_FALSE(ParseJwt(TokenWithRoles(nested(64))).has_value());
+	CHECK_FALSE(ParseJwt(TokenWithRoles(std::string(65000, '['))).has_value());
+	CHECK_FALSE(ParseJwt(B64Url(R"({"alg":"RS256","x":)" + nested(65000) + "}") + "." + B64Url("{}") + ".sig"));
+	// a bracket in a string is text, also after an escaped quote
+	const std::string brackets(100, '[');
+	CHECK(RolesOf(R"(["\")" + brackets + R"("])") == std::vector<std::string> {"\"" + brackets});
+	CHECK_FALSE(ParseJwt(TokenWithRoles(R"(["\\",)" + nested(63) + "]")).has_value());
+}
+
+TEST_CASE("ParseJwt refuses percent-encoded padding", "[jwt][parse][error]") {
+	// jwt-cpp reads "%3d" as "=" and copies the rest of the token once per mark
+	const auto token = TokenWithRoles("");
+	const auto dot = token.find('.', token.find('.') + 1);
+	CHECK(ParseJwt(token).has_value());
+	CHECK_FALSE(ParseJwt(token.substr(0, dot) + "%3d" + token.substr(dot)).has_value());
+	CHECK_FALSE(ParseJwt(token.substr(0, dot) + "%3D%3D" + token.substr(dot)).has_value());
+}
+
 TEST_CASE("F1: PrincipalFromJwt carries a scalar `roles` claim as one role", "[jwt][parse][roles][F1]") {
 	const auto p = ParseJwt(TokenWithRoles(R"("gw-admin")"));
 	REQUIRE(p.has_value());

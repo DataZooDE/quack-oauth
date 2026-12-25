@@ -32,6 +32,10 @@ TEST_CASE("ParseDeviceAuthorizationResponse: missing required fields → nullopt
 	CHECK_FALSE(ParseDeviceAuthorizationResponse(R"({"device_code": "x", "user_code": "y"})").has_value());
 	CHECK_FALSE(ParseDeviceAuthorizationResponse(R"({"user_code": "y", "verification_uri": "z"})").has_value());
 	CHECK_FALSE(ParseDeviceAuthorizationResponse("not json").has_value());
+	const auto deep = std::string(100, '[') + std::string(100, ']');
+	CHECK_FALSE(ParseDeviceAuthorizationResponse(
+	                R"({"device_code": "x", "user_code": "y", "verification_uri": "z", "x": )" + deep + "}")
+	                .has_value());
 }
 
 TEST_CASE("ParseDeviceAuthorizationResponse: defaults interval to 5s", "[device-code][parse]") {

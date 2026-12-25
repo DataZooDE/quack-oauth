@@ -306,6 +306,13 @@ TEST_CASE("EvaluatePolicy: column_pattern requires a specific scope for sensitiv
 	CHECK(EvaluatePolicy(d, analyst, ReqObj(Action::Scan, "main.users", {"id", "ssn"})).decision == Decision::Deny);
 	// PII reader hitting ssn: allowed (override matches first).
 	CHECK(EvaluatePolicy(d, pii_reader, ReqObj(Action::Scan, "main.users", {"id", "ssn"})).decision == Decision::Allow);
+	// Every column includes ssn. Only a rule for "*" allows it before the deny rule.
+	CHECK(EvaluatePolicy(d, analyst, ReqObj(Action::Scan, "main.users", {"*"})).decision == Decision::Deny);
+	CHECK(EvaluatePolicy(d, pii_reader, ReqObj(Action::Scan, "main.users", {"*"})).decision == Decision::Deny);
+	d.rules.front().column_pattern = "*";
+	CHECK(EvaluatePolicy(d, pii_reader, ReqObj(Action::Scan, "main.users", {"*"})).decision == Decision::Allow);
+	CHECK(EvaluatePolicy(d, analyst, ReqObj(Action::Scan, "main.other", {"*"})).reason ==
+	      "default deny on main.other.*");
 }
 
 TEST_CASE("EvaluatePolicy: multi-object request fails on any denied object", "[policy][object]") {

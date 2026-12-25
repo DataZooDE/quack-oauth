@@ -106,7 +106,7 @@ static void CheckAuthorizationScalarFun(DataChunk &args, ExpressionState &state,
 	    [&](string_t session_id_str, string_t query_string_str) -> bool {
 		    const auto sid = session_id_str.GetString();
 		    const auto query = query_string_str.GetString();
-		    const auto request = quack_oauth::InspectSql(query);
+		    const auto request = quack_oauth::InspectSql(context, query);
 
 		    quack_oauth::AuditEvent e;
 		    e.timestamp_unix_s = now_s;

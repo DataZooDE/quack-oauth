@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Breaking
+
+- **Policies with a `column_pattern`: every way to read all columns counts as `*`**, and `*` also matches a deny rule
+  for one column: `SELECT *` of a table, `SUMMARIZE`, `COPY t TO`, `#2`, a whole row (`SELECT u FROM users u`), `users AS t(a, b)`,
+  `NATURAL JOIN` and `MERGE … THEN UPDATE`. `ssn.lower()`, `info.k` and `USING (ssn)` count as reads of `ssn` and
+  `info`. Before, these forms got around a rule. Principals without column rules are not affected.
+
+### Fixed
+
+- A token whose JSON is nested deeper than 64 levels is refused, and so is such an answer of a provider. A token of
+  87 KB overflowed the stack and ended the process, before any signature was checked. Padding written as `%3d` is
+  refused too: a token of 150 KB with it took more than 3 GB of memory.
+- Policies: `memory.t`, `temp.t` and `t` of an attached database `db.t` were checked as schema and table, so a rule
+  for `main.t` did not count for them. They are refused like `db.main.t`.
+- Policies: SQL in a string and tables that a string names are refused: `json_execute_serialized_sql`,
+  `json_serialize_plan` (also in server-callback mode), `histogram('t', col)`, `histogram_values`,
+  `pragma_storage_info`, `duckdb_table_sample`, `create_external_resource` and `destroy_external_resource`.
+- Policies: scalar functions named `quack_*`, `getenv` and `setval` are refused. With any read grant,
+  `SELECT quack_oauth_acquire('…')` returned the access token of the server's own client secret.
+- Policies: `SHOW <name>` is refused, because it returns the value of a setting (`SHOW http_proxy_password`), and so
+  are `write_log` and `ATTACH` of anything but `'quack:…'`. With `quack:read`, `ATTACH '/any/path'` created a file.
+- A statement with more than 1000 nested levels is refused. A `SELECT` from 50,000 joined tables, 200 KB that a client
+  without any grant could send, overflowed the stack and ended the process.
+- Policies: the new name of a renamed table and the target of a foreign key are checked as objects.
+- Policies: the tables of a subquery in the `NEAREST … BY` expression of a join are checked.
+- Policies: of rules with the same priority deny comes first. The order of the rows decided.
+
 ## v2026.12.25
 
 ### Breaking

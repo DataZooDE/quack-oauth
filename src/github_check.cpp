@@ -4,8 +4,7 @@
 #include <sstream>
 #include <string>
 
-#define PICOJSON_USE_INT64
-#include <picojson/picojson.h>
+#include "picojson_helpers.hpp"
 
 namespace quack_oauth {
 
@@ -52,8 +51,7 @@ std::optional<Principal> ParseGithubCheckResponse(std::string_view json) {
 	if (json.empty())
 		return std::nullopt;
 	picojson::value v;
-	const std::string err = picojson::parse(v, std::string(json));
-	if (!err.empty() || !v.is<picojson::object>())
+	if (!ParseJson(v, json) || !v.is<picojson::object>())
 		return std::nullopt;
 	const auto &obj = v.get<picojson::object>();
 

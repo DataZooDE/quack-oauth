@@ -1,4 +1,5 @@
 #include "server_sql_guard.hpp"
+#include "nesting.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -117,6 +118,7 @@ struct Walk {
 	std::vector<std::string> tables;    // lower-cased local names read in FROM (BASE_TABLE, SHOW/SUMMARIZE)
 	std::vector<std::string> table_functions; // lower-cased local names called in FROM or by CALL
 	std::string unchecked;              // non-empty: something this walker does not understand
+	int depth = 0;
 };
 
 void Unchecked(Walk &walk, const std::string &what) {
@@ -129,6 +131,7 @@ void WalkNode(QueryNode &node, Walk &walk);
 void WalkTableRef(TableRef &ref, Walk &walk);
 
 void WalkExpr(ParsedExpression &expr, Walk &walk) {
+	Nesting nesting(walk.depth);
 	switch (expr.GetExpressionClass()) {
 	case duckdb::ExpressionClass::FUNCTION: {
 		auto &fn = expr.Cast<duckdb::FunctionExpression>();
@@ -228,6 +231,7 @@ void WalkCtes(QueryNode &node, Walk &walk) {
 }
 
 void WalkNode(QueryNode &node, Walk &walk) {
+	Nesting nesting(walk.depth);
 	switch (node.type) {
 	case duckdb::QueryNodeType::SELECT_NODE: {
 		auto &select = node.Cast<duckdb::SelectNode>();
@@ -337,6 +341,7 @@ void WalkNode(QueryNode &node, Walk &walk) {
 }
 
 void WalkTableRef(TableRef &ref, Walk &walk) {
+	Nesting nesting(walk.depth);
 	switch (ref.type) {
 	case duckdb::TableReferenceType::BASE_TABLE: {
 		auto &base = ref.Cast<duckdb::BaseTableRef>();
@@ -637,7 +642,7 @@ void WalkStatement(SQLStatement &stmt, Walk &walk) {
 const std::set<std::string> &DeniedFunctions() {
 	static const std::set<std::string> names = {
 	    // run SQL, or call a function named by a string
-	    "query", "query_table", "json_execute_serialized_sql",
+	    "query", "query_table", "json_execute_serialized_sql", "json_serialize_plan",
 	    // external resources (destroy_external_resource runs `SELECT * FROM <name>(<payload>)`)
 	    "create_external_resource", "destroy_external_resource", "register_external_resource",
 	    "register_external_resource_type", "deregister_external_resource", "duckdb_external_resources",

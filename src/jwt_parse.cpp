@@ -6,9 +6,16 @@
 
 #include <jwt-cpp/traits/kazuho-picojson/defaults.h>
 
+#include "picojson_helpers.hpp"
+
 namespace quack_oauth {
 
-using TraitsT = jwt::traits::kazuho_picojson;
+// jwt-cpp decodes base64url itself: the hook sees the same string as its parser.
+struct TraitsT : jwt::traits::kazuho_picojson {
+	static bool parse(picojson::value &val, const std::string &str) {
+		return ParseJson(val, str);
+	}
+};
 
 static std::int64_t ToUnixSeconds(const std::chrono::system_clock::time_point &tp) {
 	return std::chrono::duration_cast<std::chrono::seconds>(tp.time_since_epoch()).count();
@@ -102,7 +109,8 @@ static void ExtractScopes(const jwt::decoded_jwt<TraitsT> &decoded, JwtParsed &o
 }
 
 std::optional<JwtParsed> ParseJwt(std::string_view token) {
-	if (token.empty()) {
+	// jwt-cpp reads "%3d" as padding and copies the rest of the token once per mark.
+	if (token.empty() || token.find('%') != std::string_view::npos) {
 		return std::nullopt;
 	}
 	try {

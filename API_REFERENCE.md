@@ -570,7 +570,7 @@ The **resource-server** side. One per IdP / realm / tenant.
 | `issuer`                    | VARCHAR | no        | for `jwks` mode | OAuth issuer URL (the `iss` claim). |
 | `audience`                  | VARCHAR | no        | recommended | Expected `aud` claim. |
 | `jwks_uri`                  | VARCHAR | no        | for `jwks` mode | JWKS endpoint URL. |
-| `policy_table`              | VARCHAR | no        | no       | Fully-qualified name of a SQL table holding authorization rules (see [Authorization policy](#authorization-policy)). E.g. `main.quack_oauth_policies`. |
+| `policy_table`              | VARCHAR | no        | no       | Fully-qualified name of a SQL table holding authorization rules (see [Authorization policy](#authorization-policy)). E.g. `auth.policies`; use a schema that no write rule covers. |
 | `audit_table`               | VARCHAR | no        | no       | Fully-qualified name of a SQL table the extension will INSERT one row into per auth decision. Schema: `(timestamp_unix_s BIGINT, event_type VARCHAR, subject VARCHAR, issuer VARCHAR, kid VARCHAR, token_hash VARCHAR, action VARCHAR, reason VARCHAR)`. The in-memory `quack_oauth_audit_log()` ring is always populated regardless of this field. |
 | `introspection_endpoint`    | VARCHAR | no        | for `introspect` mode | RFC 7662 token introspection endpoint. |
 | `introspect_client_id`      | VARCHAR | no        | for `introspect` mode | Client id for Basic auth on the introspection endpoint. |
@@ -604,23 +604,26 @@ CREATE SECRET rs_kc (
 SET quack_oauth_provider = 'keycloak';
 
 -- With SQL-table policy. The table lives in this DuckDB database and
--- is managed with normal INSERT / UPDATE / DELETE.
-CREATE TABLE main.quack_oauth_policies (
-    priority  INTEGER NOT NULL,
-    subject   VARCHAR,
-    any_scope VARCHAR[],
-    actions   VARCHAR[],
-    allow     BOOLEAN NOT NULL
+-- is managed with normal INSERT / UPDATE / DELETE. The rules must not
+-- cover it, so it has a schema of its own.
+CREATE SCHEMA auth;
+CREATE TABLE auth.policies (
+    priority       INTEGER NOT NULL,
+    subject        VARCHAR,
+    any_scope      VARCHAR[],
+    actions        VARCHAR[],
+    object_pattern VARCHAR,
+    allow          BOOLEAN NOT NULL
 );
-INSERT INTO main.quack_oauth_policies VALUES
-    (10, NULL, ['quack:read'],  ['Attach', 'Scan'],                       true),
-    (20, NULL, ['quack:write'], ['Attach', 'Scan', 'CopyTo', 'CopyFrom'], true);
+INSERT INTO auth.policies VALUES
+    (10, NULL, ['quack:read'],  ['Attach', 'Scan'],                       'main.*', true),
+    (20, NULL, ['quack:write'], ['Attach', 'Scan', 'CopyTo', 'CopyFrom'], 'main.*', true);
 
 CREATE SECRET rs_pol (
     TYPE quack_oauth_server,
     issuer       'https://keycloak.example.com/realms/prod',
     jwks_uri     'https://keycloak.example.com/realms/prod/protocol/openid-connect/certs',
-    policy_table 'main.quack_oauth_policies'
+    policy_table 'auth.policies'
 );
 ```
 
@@ -744,7 +747,7 @@ evaluates the rules first-match-wins.
 **Expected schema** (operator creates the table; column names matter):
 
 ```sql
-CREATE TABLE main.quack_oauth_policies (
+CREATE TABLE auth.policies (
     priority  INTEGER NOT NULL,        -- ASC, first match wins
     subject   VARCHAR,                  -- NULL = match any subject
     any_scope VARCHAR[],                -- NULL or [] = no scope filter
@@ -760,7 +763,7 @@ CREATE TABLE main.quack_oauth_policies (
 -- Allow alice@example.com to also CopyTo.
 -- Block bob@example.com entirely.
 -- Everything else: deny (default).
-INSERT INTO main.quack_oauth_policies VALUES
+INSERT INTO auth.policies VALUES
     (10, 'bob@example.com',   NULL,           NULL,                       false),
     (20, 'alice@example.com', NULL,           ['Attach', 'Scan', 'CopyTo'], true),
     (30, NULL,                ['quack:read'], ['Attach', 'Scan'],          true);
@@ -770,11 +773,15 @@ INSERT INTO main.quack_oauth_policies VALUES
 
 | Column      | Type      | NULL / empty means | Matching |
 |-------------|-----------|--------------------|----------|
-| `priority`  | INTEGER   | NOT NULL — required | Rules sorted by ASC priority; first match wins. |
+| `priority`  | INTEGER   | NOT NULL — required | Rules sorted by ASC priority, deny before allow at the same priority; first match wins. |
 | `subject`   | VARCHAR   | match any subject | Equality on `principal.subject`. |
 | `any_scope` | VARCHAR[] | no scope filter | Match if **any** element is in `principal.scopes` (`scope`, `scp`) or `principal.roles` (`roles` claim). |
 | `actions`   | VARCHAR[] | match any action | Match if `current_action` is in the list. Values must be one of `Attach` \| `Scan` \| `CopyTo` \| `CopyFrom` \| `ServeAdmin`. |
 | `allow`     | BOOLEAN   | NOT NULL — required | Decision when this rule matches. |
+
+`object_pattern` and `column_pattern` are optional, see the
+[policy guide](docs/guides/authorization-policies.md#sql-policy-table-schema). A rule
+without an `object_pattern` also covers the policy table itself: do not give it write actions.
 
 **No-match fallback**: the `quack_oauth_policy_default` setting
 (`'allow'` or `'deny'`, default `'deny'`) decides when no rule matched.

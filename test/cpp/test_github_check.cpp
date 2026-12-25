@@ -70,6 +70,8 @@ TEST_CASE("ParseGithubCheckResponse: missing user.id returns nullopt", "[github]
 TEST_CASE("ParseGithubCheckResponse: malformed JSON returns nullopt", "[github][error]") {
 	CHECK_FALSE(ParseGithubCheckResponse("not json").has_value());
 	CHECK_FALSE(ParseGithubCheckResponse("").has_value());
+	const auto deep = std::string(100, '[') + std::string(100, ']');
+	CHECK_FALSE(ParseGithubCheckResponse(R"({"user": {"id": 1, "x": )" + deep + "}}").has_value());
 }
 
 TEST_CASE("ValidateTokenViaGithubCheck: 200 OK populates Principal", "[github]") {

@@ -1,39 +1,11 @@
 #include "device_code.hpp"
 
 #include <algorithm>
-#include <sstream>
 #include <string>
 
-#ifndef PICOJSON_USE_INT64
-#define PICOJSON_USE_INT64
-#endif
-#include <picojson/picojson.h>
+#include "picojson_helpers.hpp"
 
 namespace quack_oauth {
-
-static std::string UrlEncode(std::string_view in) {
-	std::ostringstream out;
-	for (unsigned char c : in) {
-		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
-		    c == '.' || c == '~') {
-			out << static_cast<char>(c);
-		} else {
-			out << '%';
-			static constexpr char kHex[] = "0123456789ABCDEF";
-			out << kHex[(c >> 4) & 0x0F];
-			out << kHex[c & 0x0F];
-		}
-	}
-	return out.str();
-}
-
-static const std::string *AsString(const picojson::object &obj, const std::string &key) {
-	const auto it = obj.find(key);
-	if (it == obj.end() || !it->second.is<std::string>()) {
-		return nullptr;
-	}
-	return &it->second.get<std::string>();
-}
 
 static std::int64_t AsInt(const picojson::object &obj, const std::string &key, std::int64_t fallback) {
 	const auto it = obj.find(key);
@@ -50,9 +22,7 @@ std::optional<DeviceAuthorizationResponse> ParseDeviceAuthorizationResponse(std:
 	if (json.empty())
 		return std::nullopt;
 	picojson::value root;
-	std::string err;
-	picojson::parse(root, json.begin(), json.end(), &err);
-	if (!err.empty() || !root.is<picojson::object>())
+	if (!ParseJson(root, json) || !root.is<picojson::object>())
 		return std::nullopt;
 	const auto &obj = root.get<picojson::object>();
 

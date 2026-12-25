@@ -141,7 +141,7 @@ std::optional<quack_oauth::PolicyDocument> LoadPolicyFromTable(ClientContext &co
 		sql << ", object_pattern";
 	if (layout->column_pattern_idx >= 0)
 		sql << ", column_pattern";
-	sql << " FROM " << QuoteQualifiedIdentifier(qualified_table) << " ORDER BY priority";
+	sql << " FROM " << QuoteQualifiedIdentifier(qualified_table) << " ORDER BY priority, allow"; // deny first
 
 	auto result = conn.Query(sql.str());
 	if (result->HasError())

@@ -1,5 +1,7 @@
 #include "sql_inspect.hpp"
 
+#include "nesting.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <exception>
@@ -35,6 +37,7 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/constraints/check_constraint.hpp"
+#include "duckdb/parser/constraints/foreign_key_constraint.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
 #include "duckdb/parser/parsed_data/create_type_info.hpp"
@@ -50,6 +53,9 @@
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckdb/parser/parsed_data/pragma_info.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb_compat.hpp"
 #include "duckdb_compat/sql_ast.hpp"
 
 namespace quack_oauth {
@@ -91,16 +97,52 @@ void AddNamedObject(AuthzRequest &req, std::string object) {
 		req.objects.push_back(std::move(object));
 }
 
-void AddObject(AuthzRequest &req, const std::string &catalog, const std::string &schema, const std::string &table) {
+// Walk state. `req` is the result being built; `cte_names` holds the CTE
+// aliases in scope for the CURRENT statement.
+//
+// A CTE reference parses as a plain `BaseTableRef` -- binding is what would
+// resolve it to the CTE body, and we only parse. Left alone, `WITH c AS (…)
+// SELECT * FROM c` surfaces `main.c`, an object that does not exist, so an
+// object_pattern policy denies a legitimate query. We skip a base table whose
+// bare (unqualified) name matches a CTE in scope; an explicitly qualified
+// `main.c` is still gated, and the set is reset per statement so a later
+// statement's real table of the same name is not waved through.
+//
+// `table_names` holds every table, alias and CTE name seen so far: they can
+// qualify a column, and alone they are the whole row.
+struct WalkCtx {
+	duckdb::ClientContext &context;
+	AuthzRequest &req;
+	std::vector<std::string> cte_names;
+	std::vector<std::string> table_names;
+	int depth = 0;
+
+	// `target` is catalog, schema, table.
+	bool IsCte(const std::array<std::string, 3> &target) const {
+		return target[0].empty() && target[1].empty() &&
+		       std::find(cte_names.begin(), cte_names.end(), LowerAscii(target[2])) != cte_names.end();
+	}
+	bool IsTable(const std::string &name) const {
+		return std::find(table_names.begin(), table_names.end(), LowerAscii(name)) != table_names.end();
+	}
+	bool IsDatabase(const std::string &name) const {
+		return duckdb::DatabaseManager::Get(context).GetDatabase(context, duckdb_compat::Ident(name)) != nullptr;
+	}
+};
+
+void AddObject(WalkCtx &ctx, const std::string &catalog, const std::string &schema, const std::string &table) {
+	AuthzRequest &req = ctx.req;
 	if (table.empty()) {
 		return;
 	}
 	// schema defaults to "main" if unset (DuckDB default).
 	const auto sch = schema.empty() ? "main" : LowerAscii(schema);
 	const auto tbl = LowerAscii(table);
-	if (!catalog.empty()) {
+	ctx.table_names.push_back(tbl);
+	if (!catalog.empty() || (!schema.empty() && ctx.IsDatabase(schema))) {
 		// Policy patterns currently use schema.table, so do not allow an
-		// attached catalog to inherit the local table's grant.
+		// attached catalog to inherit the local table's grant. DuckDB reads
+		// `a.b` as catalog.table if there is a database `a`.
 		req.unsafe = true;
 		if (req.error.empty()) req.error = "catalog-qualified object";
 	}
@@ -119,12 +161,21 @@ void AddObject(AuthzRequest &req, const std::string &catalog, const std::string 
 	AddNamedObject(req, sch + "." + tbl);
 }
 
-// Only functions that mirror ordinary catalog views are exempt. A prefix
-// exemption also admits variables, logs and prepared SQL text.
+// BI clients list tables and columns with these. They show every table: its
+// name, comment, CREATE TABLE text with checks and defaults, and estimated row
+// count. A prefix exemption also admits variables, logs and prepared SQL text.
 bool IsExemptFunction(const std::string &name) {
 	static const std::string allowed[] = {
 	    "duckdb_tables", "duckdb_columns"};
 	return std::find(std::begin(allowed), std::end(allowed), name) != std::end(allowed);
+}
+
+// These run SQL text or read a table that a string names: the objects are not in the statement.
+bool IsDynamicSqlFunction(const std::string &name) {
+	static const std::string dynamic[] = {
+	    "query", "query_table", "json_execute_serialized_sql", "histogram", "histogram_values",
+	    "pragma_storage_info", "duckdb_table_sample", "create_external_resource", "destroy_external_resource"};
+	return std::find(std::begin(dynamic), std::end(dynamic), name) != std::end(dynamic);
 }
 
 bool AllowedPragma(const std::string &name) {
@@ -167,24 +218,25 @@ void AddColumn(AuthzRequest &req, const std::string &col) {
 	}
 }
 
-// Walk state. `req` is the result being built; `cte_names` holds the CTE
-// aliases in scope for the CURRENT statement.
-//
-// A CTE reference parses as a plain `BaseTableRef` -- binding is what would
-// resolve it to the CTE body, and we only parse. Left alone, `WITH c AS (…)
-// SELECT * FROM c` surfaces `main.c`, an object that does not exist, so an
-// object_pattern policy denies a legitimate query. We skip a base table whose
-// bare (unqualified) name matches a CTE in scope; an explicitly qualified
-// `main.c` is still gated, and the set is reset per statement so a later
-// statement's real table of the same name is not waved through.
-struct WalkCtx {
-	AuthzRequest &req;
-	std::vector<std::string> cte_names;
+template <class T>
+void AddColumns(AuthzRequest &req, const T &names) {
+	for (const auto &name : names)
+		AddColumn(req, duckdb_compat::Str(name));
+}
 
-	bool IsCte(const std::string &name) const {
-		return std::find(cte_names.begin(), cte_names.end(), name) != cte_names.end();
+// Records what a dotted name reads: `id`, `u.id`, `main.users.info.k`, or the part of
+// `u.ssn.lower()` before the function. Without binding, the column is the part after the
+// table, or the first part if no table is named; the rest are fields of a struct.
+void AddColumnName(WalkCtx &ctx, const std::vector<std::string> &parts) {
+	size_t column = 0;
+	for (size_t i = 0; i < parts.size() && i < 3 && column == 0; ++i) {
+		if (ctx.IsTable(parts[i]))
+			column = i + 1;
 	}
-};
+	// A table without a column is its whole row.
+	AddColumn(ctx.req, column < parts.size() ? parts[column] : "*");
+	AddColumn(ctx.req, parts.back());
+}
 
 void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx);
 
@@ -254,14 +306,17 @@ struct CteScope {
 };
 
 void WalkExpression(const duckdb::ParsedExpression &expr, WalkCtx &ctx) {
+	Nesting nesting(ctx.depth);
 	AuthzRequest &req = ctx.req;
 	if (expr.GetExpressionClass() == duckdb::ExpressionClass::COLUMN_REF) {
 		const auto &cr = expr.Cast<duckdb::ColumnRefExpression>();
-		const auto &names = duckdb_compat::ColumnNames(cr);
-		if (!names.empty()) {
-			AddColumn(req, duckdb_compat::Str(names.back()));
-		}
-	} else if (expr.GetExpressionClass() == duckdb::ExpressionClass::STAR) {
+		std::vector<std::string> parts;
+		for (const auto &name : duckdb_compat::ColumnNames(cr))
+			parts.push_back(duckdb_compat::Str(name));
+		if (!parts.empty())
+			AddColumnName(ctx, parts);
+	} else if (expr.GetExpressionClass() == duckdb::ExpressionClass::STAR ||
+	           expr.GetExpressionClass() == duckdb::ExpressionClass::POSITIONAL_REFERENCE) {
 		AddColumn(req, "*");
 	} else if (expr.GetExpressionClass() == duckdb::ExpressionClass::SUBQUERY) {
 		// A subquery in an expression position (scalar in SELECT, EXISTS/IN in
@@ -277,8 +332,21 @@ void WalkExpression(const duckdb::ParsedExpression &expr, WalkCtx &ctx) {
 	} else if (expr.GetExpressionClass() == duckdb::ExpressionClass::FUNCTION) {
 		const auto &fn = expr.Cast<duckdb::FunctionExpression>();
 		const auto name = LowerAscii(duckdb_compat::FunctionName(fn));
-		if (name == "current_setting" || name == "getvariable" || name == "nextval" || name == "currval")
+		if (name == "current_setting" || name == "getvariable" || name == "nextval" || name == "currval" ||
+		    name == "setval" || name == "getenv" || name == "write_log")
 			Unsafe(ctx, "state-reading or mutating scalar function");
+		// quack_oauth_acquire() and others return the tokens of the server itself.
+		if (name.rfind("quack_", 0) == 0)
+			Unsafe(ctx, "quack scalar function");
+		if (name == "json_serialize_plan")
+			Unsafe(ctx, "dynamic SQL scalar function");
+		// `u.ssn.lower()` has the column where the function's schema is.
+		std::vector<std::string> parts;
+		for (const auto &part : duckdb_compat::SchemaTarget(fn))
+			if (!part.empty())
+				parts.push_back(part);
+		if (!parts.empty())
+			AddColumnName(ctx, parts);
 	}
 	duckdb::ParsedExpressionIterator::EnumerateChildren(
 	    expr, [&](const duckdb::ParsedExpression &child) { WalkExpression(child, ctx); });
@@ -297,8 +365,10 @@ template <class T> void WalkNamedExpressions(const T &expressions, WalkCtx &ctx)
 
 void WalkCopyInfo(const duckdb::CopyInfo &info, WalkCtx &ctx) {
 	const auto target = duckdb_compat::AstTarget(info);
-	AddObject(ctx.req, target[0], target[1], target[2]);
+	AddObject(ctx, target[0], target[1], target[2]);
 	if (info.select_statement) WalkQueryNode(*info.select_statement, ctx);
+	else if (!info.is_from && info.select_list.empty()) AddColumn(ctx.req, "*");
+	else if (!info.is_from) AddColumns(ctx.req, info.select_list);
 	if (info.file_path_expression) WalkExpression(*info.file_path_expression, ctx);
 	WalkNamedExpressions(info.parsed_options, ctx);
 }
@@ -354,11 +424,12 @@ void WalkSetInfo(const duckdb::UpdateSetInfo *info, WalkCtx &ctx) {
 
 template <class T> void WalkInsert(const T &node, WalkCtx &ctx) {
 	const auto target = duckdb_compat::AstTarget(node);
-	AddObject(ctx.req, target[0], target[1], target[2]);
+	AddObject(ctx, target[0], target[1], target[2]);
 	if (node.select_statement && node.select_statement->node) WalkQueryNode(*node.select_statement->node, ctx);
 	if (node.table_ref) WalkTableRef(*node.table_ref, ctx);
 	WalkExpressions(node.returning_list, ctx);
 	if (node.on_conflict_info) {
+		ctx.table_names.push_back("excluded");
 		WalkSetInfo(node.on_conflict_info->set_info.get(), ctx);
 		if (node.on_conflict_info->condition) WalkExpression(*node.on_conflict_info->condition, ctx);
 	}
@@ -382,27 +453,50 @@ template <class T> void WalkMerge(const T &node, WalkCtx &ctx) {
 	if (node.target) WalkTableRef(*node.target, ctx);
 	if (node.source) WalkTableRef(*node.source, ctx);
 	if (node.join_condition) WalkExpression(*node.join_condition, ctx);
+	AddColumns(ctx.req, node.using_columns);
 	for (const auto &group : node.actions) for (const auto &action : group.second) {
 		if (!action) { Unsafe(ctx, "null MERGE action"); continue; }
 		if (action->condition) WalkExpression(*action->condition, ctx);
+		if (!action->update_info)
+			AddColumn(ctx.req, "*"); // UPDATE without SET copies every column
 		WalkSetInfo(action->update_info.get(), ctx);
 		WalkExpressions(action->expressions, ctx);
 	}
 	WalkExpressions(node.returning_list, ctx);
 }
 
+// A `*` over subqueries, VALUES and CTEs reads only columns that are reported where they are read.
+bool ReadsTable(const duckdb::TableRef &ref, const WalkCtx &ctx) {
+	switch (ref.type) {
+	case duckdb::TableReferenceType::SUBQUERY:
+	case duckdb::TableReferenceType::EXPRESSION_LIST:
+		return false;
+	case duckdb::TableReferenceType::BASE_TABLE:
+		return !ctx.IsCte(duckdb_compat::AstTarget(ref.Cast<duckdb::BaseTableRef>()));
+	case duckdb::TableReferenceType::JOIN: {
+		const auto &join = ref.Cast<duckdb::JoinRef>();
+		return !join.left || !join.right || ReadsTable(*join.left, ctx) || ReadsTable(*join.right, ctx);
+	}
+	default:
+		return true;
+	}
+}
+
 void WalkQueryNode(const duckdb::QueryNode &qn, WalkCtx &ctx) {
+	Nesting nesting(ctx.depth);
 	AuthzRequest &req = ctx.req;
 	CteScope scope(ctx, qn.cte_map);
-	WalkModifiers(qn, ctx);
 	switch (qn.type) {
 	case duckdb::QueryNodeType::SELECT_NODE: {
 		const auto &sn = qn.Cast<duckdb::SelectNode>();
 		if (sn.from_table) {
 			WalkTableRef(*sn.from_table, ctx);
 		}
+		const bool reads_table = !sn.from_table || ReadsTable(*sn.from_table, ctx);
 		for (const auto &expr : sn.select_list) {
-			if (expr) {
+			// Not `u.*`: in a scalar subquery `u` can be a table of the outer query.
+			if (expr && (reads_table || expr->GetExpressionClass() != duckdb::ExpressionClass::STAR ||
+			             expr->ToString() != "*")) {
 				WalkExpression(*expr, ctx);
 			}
 		}
@@ -475,10 +569,19 @@ void WalkQueryNode(const duckdb::QueryNode &qn, WalkCtx &ctx) {
 		Unsafe(ctx, "unsupported query node");
 		break;
 	}
+	WalkModifiers(qn, ctx); // after FROM, which names the tables
 }
 
 void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx) {
+	Nesting nesting(ctx.depth);
 	AuthzRequest &req = ctx.req;
+	// The alias of a table function is also the name of its column: `unnest([1]) AS i`.
+	if (ref.type != duckdb::TableReferenceType::TABLE_FUNCTION)
+		ctx.table_names.push_back(LowerAscii(duckdb_compat::Str(ref.alias)));
+	// `users AS t(a, b)` renames the columns by position.
+	if (!ref.column_name_alias.empty() &&
+	    (ref.type == duckdb::TableReferenceType::BASE_TABLE || ref.type == duckdb::TableReferenceType::PIVOT))
+		AddColumn(req, "*");
 	switch (ref.type) {
 	case duckdb::TableReferenceType::BASE_TABLE: {
 		const auto &bt = ref.Cast<duckdb::BaseTableRef>();
@@ -491,14 +594,15 @@ void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx) {
 		// CTE, not to a table. Only bare names qualify -- an explicit
 		// `main.c` still gates.
 		const auto target = duckdb_compat::AstTarget(bt);
-		if (target[0].empty() && target[1].empty() && ctx.IsCte(LowerAscii(target[2]))) {
+		if (ctx.IsCte(target)) {
+			ctx.table_names.push_back(LowerAscii(target[2]));
 			break;
 		}
 		if (IsReplacementScanName(target[0], target[1], target[2])) {
 			Unsafe(ctx, "path-like replacement scan");
 			break;
 		}
-		AddObject(req, target[0], target[1], target[2]);
+		AddObject(ctx, target[0], target[1], target[2]);
 		break;
 	}
 	case duckdb::TableReferenceType::JOIN: {
@@ -510,6 +614,13 @@ void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx) {
 			WalkTableRef(*jr.right, ctx);
 		}
 		if (jr.condition) WalkExpression(*jr.condition, ctx);
+		AddColumns(req, jr.using_columns);
+		if (jr.ref_type == duckdb::JoinRefType::NATURAL)
+			AddColumn(req, "*"); // compares all columns with one name
+#ifdef DUCKDB_COMPAT_DML_QUERY_NODES
+		if (jr.ranking_expression)
+			WalkExpression(*jr.ranking_expression, ctx); // NEAREST
+#endif
 		break;
 	}
 	case duckdb::TableReferenceType::SUBQUERY: {
@@ -537,9 +648,13 @@ void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx) {
 		} else {
 			AddFunctionObject(req, fn_name);
 			const auto lowered = LowerAscii(fn_name);
-			if (lowered == "query" || lowered == "query_table") Unsafe(ctx, "dynamic SQL table function");
+			if (IsDynamicSqlFunction(lowered))
+				Unsafe(ctx, "dynamic SQL table function");
 		}
-		if (tf.function) WalkExpression(*tf.function, ctx);
+		// Only the arguments: the function itself is the `fn:` object.
+		if (tf.function)
+			duckdb::ParsedExpressionIterator::EnumerateChildren(
+			    *tf.function, [&](const duckdb::ParsedExpression &arg) { WalkExpression(arg, ctx); });
 		if (tf.subquery) {
 			if (tf.subquery->node) WalkQueryNode(*tf.subquery->node, ctx);
 			else Unsafe(ctx, "null table-function subquery");
@@ -578,8 +693,12 @@ void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx) {
 			else if (name.empty()) Unsafe(ctx, "SHOW without inspectable target");
 			else if (IsReplacementScanName(target[0], target[1], target[2]))
 				Unsafe(ctx, "path-like SHOW target");
-			else if (!(target[0].empty() && target[1].empty() && ctx.IsCte(LowerAscii(target[2]))))
-				AddObject(req, target[0], target[1], target[2]);
+			else if (!ctx.IsCte(target))
+				AddObject(ctx, target[0], target[1], target[2]);
+#ifdef DUCKDB_COMPAT_DML_QUERY_NODES
+			if (show.show_type == duckdb::ShowType::SHOW)
+				Unsafe(ctx, "SHOW <name> reads a setting"); // DESCRIBE <table> is the other meaning
+#endif
 		}
 		break;
 	}
@@ -606,7 +725,7 @@ void WalkCreate(const duckdb::CreateStatement &stmt, WalkCtx &ctx) {
 	case duckdb::CatalogType::TABLE_ENTRY: {
 		const auto &table = static_cast<const duckdb::CreateTableInfo &>(info);
 		const auto target = duckdb_compat::CreateTarget(table);
-		AddObject(ctx.req, target[0], target[1], target[2]);
+		AddObject(ctx, target[0], target[1], target[2]);
 		if (table.query) {
 			if (table.query->node) WalkQueryNode(*table.query->node, ctx);
 			else Unsafe(ctx, "null CREATE TABLE query");
@@ -621,9 +740,12 @@ void WalkCreate(const duckdb::CreateStatement &stmt, WalkCtx &ctx) {
 				const auto &check = constraint->Cast<duckdb::CheckConstraint>();
 				if (check.expression) WalkExpression(*check.expression, ctx);
 				else Unsafe(ctx, "null CHECK expression");
+			} else if (constraint->type == duckdb::ConstraintType::FOREIGN_KEY) {
+				const auto &key = constraint->Cast<duckdb::ForeignKeyConstraint>().info;
+				AddObject(ctx, "", duckdb_compat::Str(key.schema), duckdb_compat::Str(key.table));
 			} else if (constraint->type != duckdb::ConstraintType::NOT_NULL &&
-			           constraint->type != duckdb::ConstraintType::UNIQUE &&
-			           constraint->type != duckdb::ConstraintType::FOREIGN_KEY) Unsafe(ctx, "unknown CREATE TABLE constraint");
+			           constraint->type != duckdb::ConstraintType::UNIQUE)
+				Unsafe(ctx, "unknown CREATE TABLE constraint");
 		}
 		duckdb_compat::VisitCreateTableExtras(table, [&](const auto &partition_keys, const auto &sort_keys,
 		                                               const auto &options) {
@@ -636,7 +758,7 @@ void WalkCreate(const duckdb::CreateStatement &stmt, WalkCtx &ctx) {
 	case duckdb::CatalogType::VIEW_ENTRY: {
 		const auto &view = static_cast<const duckdb::CreateViewInfo &>(info);
 		const auto target = duckdb_compat::CreateTarget(view);
-		AddObject(ctx.req, target[0], target[1], target[2]);
+		AddObject(ctx, target[0], target[1], target[2]);
 		if (view.query && view.query->node) WalkQueryNode(*view.query->node, ctx);
 		else Unsafe(ctx, "null CREATE VIEW query");
 		break;
@@ -644,7 +766,7 @@ void WalkCreate(const duckdb::CreateStatement &stmt, WalkCtx &ctx) {
 	case duckdb::CatalogType::TYPE_ENTRY: {
 		const auto &type_info = static_cast<const duckdb::CreateTypeInfo &>(info);
 		const auto target = duckdb_compat::CreateTarget(type_info);
-		AddObject(ctx.req, target[0], target[1], target[2]);
+		AddObject(ctx, target[0], target[1], target[2]);
 		if (type_info.query) WalkStatement(*type_info.query, ctx);
 		break;
 	}
@@ -652,7 +774,7 @@ void WalkCreate(const duckdb::CreateStatement &stmt, WalkCtx &ctx) {
 	case duckdb::CatalogType::TABLE_MACRO_ENTRY: {
 		const auto &macro = static_cast<const duckdb::CreateMacroInfo &>(info);
 		const auto target = duckdb_compat::CreateTarget(macro);
-		AddObject(ctx.req, target[0], target[1], target[2]);
+		AddObject(ctx, target[0], target[1], target[2]);
 		// A macro can execute later against a different catalog. Parse-only
 		// inspection cannot safely bind its body here.
 		Unsafe(ctx, "CREATE MACRO body requires catalog binding");
@@ -682,7 +804,7 @@ void WalkDrop(const duckdb::DropStatement &stmt, WalkCtx &ctx) {
 		Unsafe(ctx, "unsupported DROP entry type");
 	const auto target = duckdb_compat::CreateTarget(info);
 	if (target[2].empty()) Unsafe(ctx, "unnamed DROP target");
-	else AddObject(ctx.req, target[0], target[1], target[2]);
+	else AddObject(ctx, target[0], target[1], target[2]);
 }
 
 void WalkAlter(const duckdb::AlterStatement &stmt, WalkCtx &ctx) {
@@ -690,12 +812,15 @@ void WalkAlter(const duckdb::AlterStatement &stmt, WalkCtx &ctx) {
 	const auto &info = *stmt.info;
 	const auto target = duckdb_compat::CreateTarget(info);
 	if (target[2].empty()) Unsafe(ctx, "unnamed ALTER target");
-	else AddObject(ctx.req, target[0], target[1], target[2]);
+	else AddObject(ctx, target[0], target[1], target[2]);
 	if (info.type != duckdb::AlterType::ALTER_TABLE) { Unsafe(ctx, "unsupported ALTER kind"); return; }
 	const auto &table = static_cast<const duckdb::AlterTableInfo &>(info);
 	switch (table.alter_table_type) {
-	case duckdb::AlterTableType::RENAME_COLUMN:
 	case duckdb::AlterTableType::RENAME_TABLE:
+		AddObject(ctx, target[0], target[1],
+		          duckdb_compat::Str(static_cast<const duckdb::RenameTableInfo &>(table).new_table_name));
+		break;
+	case duckdb::AlterTableType::RENAME_COLUMN:
 	case duckdb::AlterTableType::REMOVE_COLUMN:
 	case duckdb::AlterTableType::SET_NOT_NULL:
 	case duckdb::AlterTableType::DROP_NOT_NULL:
@@ -855,8 +980,18 @@ void WalkStatement(const duckdb::SQLStatement &s, WalkCtx &ctx) {
 	}
 	case duckdb::StatementType::ATTACH_STATEMENT: {
 		const auto &as = s.Cast<duckdb::AttachStatement>();
-		if (!as.info) Unsafe(ctx, "null ATTACH info");
-		else WalkNamedExpressions(as.info->parsed_options, ctx);
+		if (!as.info) {
+			Unsafe(ctx, "null ATTACH info");
+			break;
+		}
+		WalkNamedExpressions(as.info->parsed_options, ctx);
+#ifdef DUCKDB_COMPAT_DML_QUERY_NODES
+		const auto path = as.info->parsed_path ? as.info->parsed_path->ToString() : "";
+#else
+		const auto path = "'" + as.info->path;
+#endif
+		if (path.rfind("'quack:", 0) != 0)
+			Unsafe(ctx, "ATTACH of anything but 'quack:' opens or creates a file");
 		break;
 	}
 	case duckdb::StatementType::DETACH_STATEMENT: {
@@ -898,7 +1033,7 @@ void WalkStatement(const duckdb::SQLStatement &s, WalkCtx &ctx) {
 
 } // namespace
 
-AuthzRequest InspectSql(const std::string &query) {
+AuthzRequest InspectSql(duckdb::ClientContext &context, const std::string &query) {
 	AuthzRequest req;
 	if (query.empty()) {
 		req.action = Action::Scan;
@@ -931,7 +1066,7 @@ AuthzRequest InspectSql(const std::string &query) {
 		for (const auto &stmt : statements) {
 			if (stmt) {
 				// A CTE from one statement cannot shadow a later table.
-				WalkCtx ctx {req, {}};
+				WalkCtx ctx {context, req, {}, {}};
 				const auto action = ClassifyStatement(*stmt, ctx);
 				if (first) { req.action = action; first = false; }
 				else if (action != req.action) Unsafe(ctx, "mixed statement actions");

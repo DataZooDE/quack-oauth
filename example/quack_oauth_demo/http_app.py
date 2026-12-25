@@ -187,7 +187,7 @@ async def quack_options(request: web.Request) -> web.Response:
 
 # -- /ext-repo reverse proxy: CORS-injected mirror of get.erpl.io --------------
 
-EXT_UPSTREAM = "http://get.erpl.io"
+EXT_UPSTREAM = "https://get.erpl.io"
 
 
 async def ext_repo_proxy(request: web.Request) -> web.StreamResponse:
@@ -196,14 +196,14 @@ async def ext_repo_proxy(request: web.Request) -> web.StreamResponse:
     DuckDB-Wasm fetches extension binaries via XHR. The bucket at
     get.erpl.io (the same one we publish quack_oauth artefacts to)
     does NOT emit `Access-Control-Allow-Origin`, so a direct
-    `INSTALL quack_oauth FROM 'http://get.erpl.io'` from the browser
+    `INSTALL quack_oauth FROM 'https://get.erpl.io'` from the browser
     fails. The bucket-side fix is an `aws s3api put-bucket-cors`
     config -- out of scope for the demo. Instead we serve a
     same-origin pass-through that injects ACAO + ACAM headers.
 
     Path shape DuckDB-Wasm builds: `<from>/<duckdb_ver>/<arch>/<ext>.duckdb_extension.wasm`.
     Client does `INSTALL quack_oauth FROM 'http://localhost:<p>/ext-repo';`
-    and we forward to `http://get.erpl.io/<rest>`.
+    and we forward to `https://get.erpl.io/<rest>`.
     """
     tail = request.match_info["tail"]
     upstream_url = f"{EXT_UPSTREAM}/{tail}"

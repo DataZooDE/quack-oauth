@@ -11,11 +11,11 @@ For copy-pasteable setup and full parameter signatures, see [README.md](../../RE
 A common mistake in data-server security is collapsing *"Who are you?"* and *"What SQL may you run?"* into a single check.
 
 - **Authentication (AuthN)** answers: *Can this caller prove possession of a valid identity assertion issued by a trusted Identity Provider (IdP)?* In `quack-oauth`, that happens in `quack_oauth_check_token(...)` and yields a normalized `Principal` (`subject`, `issuer`, `scopes`, `exp`).
-- **Authorization (AuthZ)** answers: *Given that verified `Principal` and the parsed SQL statement, is every referenced action, object, and column permitted?* In `quack-oauth`, that happens in `quack_oauth_check_authorization(session_id, query_string)` against a policy (`main.quack_oauth_policies` or the built-in default policy).
+- **Authorization (AuthZ)** answers: *Given that verified `Principal` and the parsed SQL statement, is every referenced action, object, and column permitted?* In `quack-oauth`, that happens in `quack_oauth_check_authorization(session_id, query_string)` against a policy (`auth.policies` or the built-in default policy).
 
 Why keep them strictly separate?
 
-1. **Different lifetimes and rates of change.** IdP signing keys rotate over days or weeks; access-control rules change immediately when a team member moves or a table is classified. Keeping rules as SQL rows in your server's own DuckDB means `INSERT INTO main.policies` takes effect on the very next query — no IdP token minting, no restart, no YAML reload.
+1. **Different lifetimes and rates of change.** IdP signing keys rotate over days or weeks; access-control rules change immediately when a team member moves or a table is classified. Keeping rules as SQL rows in your server's own DuckDB means `INSERT INTO auth.policies` takes effect on the very next query — no IdP token minting, no restart, no YAML reload.
 2. **Different failure modes.** If AuthN fails, the server cannot know *who* asked (`false` returned; reason logged in `quack_oauth_audit_log()`). If AuthZ fails, the server *knows* who asked and records an explicit `authz_deny` event with the matched rule or `default deny`.
 3. **Different enforcement points.** AuthN validates a credential once per connect/token presentation; AuthZ inspects **every** SQL statement (`Attach`, `Scan`, `CopyTo`, `CopyFrom`, `ServeAdmin`, `Insert`, `Update`, `Delete`, `Ddl`, `Pragma`).
 
@@ -155,7 +155,7 @@ flowchart LR
     U["Analyst<br/>(Keycloak JWT: alice)"] -->|"SET mesh_principal_token = JWT"| H["hub<br/>(coordinator)"]
     H -->|"Ed25519-signed envelope<br/>carrying alice's JWT intact"| R["region<br/>(relay)"]
     R -->|"Forwards envelope untouched<br/>(cannot forge alice's sig)"| P["plant_17<br/>(table owner)"]
-    P -->|"1. Verify Ed25519 link/origin<br/>2. quack-oauth verifies JWT<br/>3. Evaluate main.quack_oauth_policies"| DB[("mes.orders: ALLOW<br/>hr.salaries: DENY")]
+    P -->|"1. Verify Ed25519 link/origin<br/>2. quack-oauth verifies JWT<br/>3. Evaluate auth.policies"| DB[("mes.orders: ALLOW<br/>hr.salaries: DENY")]
 ```
 
 1. **Relays never mint or upgrade user identity.** They only forward the signed envelope carrying the caller's original JWT untouched.
@@ -172,5 +172,5 @@ No security layer is magic. Keep these boundaries in mind:
 
 - **No encryption inside the JWT itself:** Standard JWS tokens are *signed*, not encrypted. Anyone who can inspect the token string can read its claims (`sub`, `scope`, `email`). Protect tokens in transit (TLS / WireGuard / SSH) and never put secrets in claims.
 - **Revocation window under `jwks`:** Between a user being disabled in your IdP and their JWT expiring, a cached-key `jwks` server will still accept the token. Keep access-token TTLs short (minutes, not days), or switch to `introspect` mode if immediate revocation is mandatory.
-- **Policy table ownership:** Anyone with local write access to `main.quack_oauth_policies` on the server controls authorization. Restrict `ServeAdmin` / `Ddl` / `Insert` / `Update` / `Delete` on the policy table itself.
+- **Policy table ownership:** Anyone with local write access to `auth.policies` on the server controls authorization. Keep it, and the audit table, in a schema that no write rule covers.
 - **Session vs. global settings:** Treat `quack_oauth_server_secret_name` and policy tables as server-operator configuration; never allow untrusted client SQL to alter them.

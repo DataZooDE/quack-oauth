@@ -43,7 +43,7 @@ static unique_ptr<FunctionData> InspectSqlBind(ClientContext &context, TableFunc
 	if (input.inputs.empty() || input.inputs[0].IsNull()) {
 		throw BinderException("quack_oauth_inspect_sql: SQL argument must not be NULL");
 	}
-	data->request = quack_oauth::InspectSql(input.inputs[0].GetValue<string>());
+	data->request = quack_oauth::InspectSql(context, input.inputs[0].GetValue<string>());
 	return std::move(data);
 }
 
@@ -92,11 +92,10 @@ void RegisterQuackOauthInspectSql(ExtensionLoader &loader) {
 	desc.description = "Parses a SQL string and returns what the authorization layer would gate on: "
 	                   "action VARCHAR, objects VARCHAR[], columns VARCHAR[], unsafe BOOLEAN, error VARCHAR. "
 	                   "Objects are `schema.table` for base tables and views, or `fn:<name>` for table "
-	                   "functions (`fn:read_csv`). Catalog metadata -- information_schema.*, pg_catalog.*, "
-	                   "and the duckdb_* family -- is not gated, except duckdb_secrets / duckdb_settings, "
-	                   "which carry credentials. `unsafe` marks SQL that fails closed. The statement is "
-	                   "only parsed, never executed, and no policy is consulted -- use it to see why a "
-	                   "query was denied, or which object_pattern a rule needs.";
+	                   "functions (`fn:read_csv`). Of the catalog metadata only information_schema.tables, "
+	                   "duckdb_tables() and duckdb_columns() are not gated. `unsafe` marks SQL that fails "
+	                   "closed. The statement is only parsed, never executed, and no policy is consulted -- "
+	                   "use it to see why a query was denied, or which object_pattern a rule needs.";
 	desc.parameter_names = {"sql"};
 	desc.parameter_types = {LogicalTypeId::VARCHAR};
 	desc.examples = {"SELECT * FROM quack_oauth_inspect_sql('SELECT a FROM t')"};

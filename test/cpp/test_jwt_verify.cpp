@@ -239,6 +239,11 @@ TEST_CASE("VerifyJwt: malformed token", "[jwt][verify][error]") {
 	const auto &k = GetTestKey();
 	CHECK(VerifyJwt("", k.jwk, BaseOpts()) == VerifyResult::Malformed);
 	CHECK(VerifyJwt("not-a-jwt", k.jwk, BaseOpts()) == VerifyResult::Malformed);
+	const auto nested = [](const std::string &json) {
+		return jwt::base::trim<jwt::alphabet::base64url>(jwt::base::encode<jwt::alphabet::base64url>(json));
+	};
+	const auto deep = nested(R"({"alg":"RS256","x":)" + std::string(100, '[') + std::string(100, ']') + "}");
+	CHECK(VerifyJwt(deep + "." + nested("{}") + ".c2ln", k.jwk, BaseOpts()) == VerifyResult::Malformed);
 }
 
 TEST_CASE("VerifyJwt: unsupported key type", "[jwt][verify][key]") {

@@ -2,10 +2,7 @@
 
 #include <string>
 
-#ifndef PICOJSON_USE_INT64
-#define PICOJSON_USE_INT64
-#endif
-#include <picojson/picojson.h>
+#include "picojson_helpers.hpp"
 
 namespace quack_oauth {
 
@@ -69,9 +66,7 @@ std::vector<Jwk> ParseJwksJson(std::string_view json) {
 	}
 
 	picojson::value root;
-	std::string parse_err;
-	picojson::parse(root, json.begin(), json.end(), &parse_err);
-	if (!parse_err.empty() || !root.is<picojson::object>()) {
+	if (!ParseJson(root, json) || !root.is<picojson::object>()) {
 		return {};
 	}
 

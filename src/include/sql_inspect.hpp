@@ -6,6 +6,10 @@
 
 #include "authz.hpp"
 
+namespace duckdb {
+class ClientContext;
+}
+
 namespace quack_oauth {
 
 // Result of parsing the incoming SQL into the bits the authz layer needs.
@@ -30,16 +34,21 @@ namespace quack_oauth {
 //     collide with a `schema.table` name. Only duckdb_tables and
 //     duckdb_columns are exempt; variables, logs and secrets are surfaced.
 //
+// A name with a database sets `unsafe`, also `a.b` if there is a database
+// `a`: DuckDB reads it as catalog.table, a rule would read schema.table.
+// Functions that run SQL text or read a table that a string names set it too.
+//
 // A table function whose name can't be resolved sets `unsafe` rather
 // than going unsurfaced.
-// Scalar macros and extension scalar functions already in the serving
-// catalog are operator-created and trusted. Attached catalog names must not
-// collide with granted schema names. Identifier folding here is ASCII-only.
+// Views and macros are not looked into: a scalar macro over a restricted
+// table is readable by everyone with any read grant, a view by everyone with
+// a grant for the view. Identifier folding here is ASCII-only.
 //
-// `columns` is the set of *unqualified* column names the SELECT projects
-// (lowercased, deduped). `SELECT *` produces the special sentinel
-// `"*"` to signal "every column in the source"; column-scoped policy
-// rules must match `column_pattern='*'` to allow it.
+// `columns` is the set of *unqualified* names of the columns the statement
+// reads (lowercased, deduped). The special sentinel `"*"` signals "every
+// column in the source": `SELECT *`, and every other way to read columns
+// without their names (whole rows, `#2`, `t(a, b)`, NATURAL JOIN, …).
+// Nothing is bound: a name counts for every table of the statement.
 //
 // `unsafe == true` means we couldn't parse the SQL (or it's a shape we
 // don't handle yet). The caller MUST deny in this case to preserve the
@@ -55,13 +64,12 @@ struct AuthzRequest {
 
 // Parse + classify a single incoming SQL string. Designed to be invoked
 // from `quack_oauth_check_authorization` once per quack
-// ConnectionRequestMessage. Pure: no I/O, no DuckDB connection required
-// (the parser is header-only enough to run standalone, and we use it
-// outside of any query lifecycle).
+// ConnectionRequestMessage. No I/O; `context` is asked only whether the
+// first part of a two-part name is a database.
 //
 // Multi-statement SQL (`SELECT …; INSERT …;`) classifies on the FIRST
 // statement and collects objects/columns from all of them -- the policy
 // then evaluates each cell.
-AuthzRequest InspectSql(const std::string &query);
+AuthzRequest InspectSql(duckdb::ClientContext &context, const std::string &query);
 
 } // namespace quack_oauth

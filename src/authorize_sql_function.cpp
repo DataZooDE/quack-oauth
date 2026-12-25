@@ -107,7 +107,7 @@ static void AuthorizeSqlScalarFun(DataChunk &args, ExpressionState &state, Vecto
 		}
 
 		// SQL AuthZ mode.
-		const auto request = quack_oauth::InspectSql(query);
+		const auto request = quack_oauth::InspectSql(context, query);
 		const string action_name = string(quack_oauth::ActionName(request.action));
 
 		quack_oauth::AuditEvent e;

@@ -8,8 +8,8 @@ Authorization runs **after** authentication. The verified principal (`subject`, 
 
 | Action | Triggered by |
 |---|---|
-| `Attach` | `ATTACH 'quack:…' AS …` |
-| `Scan` *(default for reads)* | `SELECT`, `WITH`, `EXPLAIN` (inner statement checked; `EXPLAIN ANALYZE` is unsafe), `SHOW`, `RELATION` |
+| `Attach` | `ATTACH 'quack:…' AS …` (any other path is unsafe: DuckDB opens or creates that file) |
+| `Scan` *(default for reads)* | `SELECT`, `WITH`, `EXPLAIN` (inner statement checked; `EXPLAIN ANALYZE` is unsafe), `SHOW TABLES`, `DESCRIBE`, `RELATION` (`SHOW <name>` is unsafe: it returns the value of a setting) |
 | `Insert` | `INSERT INTO …` |
 | `Update` | `UPDATE … SET …` |
 | `Delete` | `DELETE FROM …` |
@@ -21,20 +21,21 @@ Authorization runs **after** authentication. The verified principal (`subject`, 
 
 ## What the SQL AST Inspector Collects
 
-- **`objects`** — schema-qualified tables/views touched by the statement (`main.audit`, `main.trips_enriched`). Only `information_schema.tables` is exempt; other system views are marked unsafe (settings, variables, prepared statements, logs). Subqueries, CTEs, and JOINs are walked recursively.
+- **`objects`** — schema-qualified tables/views touched by the statement (`main.audit`, `main.trips_enriched`). A name with a database (`db.schema.table`, or `db.table` if there is a database `db`, also `memory` and `temp`) is unsafe. Only `information_schema.tables` is exempt; other system views are marked unsafe (settings, variables, prepared statements, logs). Subqueries, CTEs, and JOINs are walked recursively; a statement with more than 1000 nested levels is unsafe. The new name of a renamed table and the target of a foreign key are objects too.
 - **`objects`, `schema:` / `catalog:` entries** — `CREATE SCHEMA` reports `schema:<name>` and `DETACH` reports `catalog:<name>`. User tables named like DuckDB system views (`tables`, `columns`, `views`, `duckdb_*`, `sqlite_*`, …) are reserved and treated as unsafe.
-- **`objects`, `fn:` entries** — table functions (`read_csv`, `read_parquet`, `glob`, `postgres_query`, …) surface under the reserved `fn:<name>` namespace so default-deny covers them. Only `duckdb_tables()` and `duckdb_columns()` are exempt; unnamed table functions deny the whole request.
+- **`objects`, `fn:` entries** — table functions (`read_csv`, `read_parquet`, `glob`, `postgres_query`, …) surface under the reserved `fn:<name>` namespace so default-deny covers them. Only `duckdb_tables()` and `duckdb_columns()` are exempt; unnamed table functions deny the whole request. Functions that run SQL text or read a table that a string names (`query`, `query_table`, `json_execute_serialized_sql`, `json_serialize_plan`, `histogram('t', col)`, `histogram_values`, `pragma_storage_info`, `duckdb_table_sample`, `create_external_resource`, `destroy_external_resource`) are always unsafe.
 - **`objects`, CTE aliases** — CTE bodies are walked, but bare CTE aliases are not emitted as objects (`WITH c AS (SELECT * FROM t) SELECT * FROM c` gates `main.t` alone). An explicit `main.c` still gates.
-- **`columns`** — unqualified column names projected by a `SELECT`. `SELECT *` produces the literal sentinel `*`.
+- **`columns`** — unqualified names of the columns that the statement reads. `*` stands for all columns: `SELECT *` (except from subqueries, CTEs and `VALUES`, whose own columns are reported), `COLUMNS(…)`, `SUMMARIZE`, `COPY t TO`, `#2`, a whole row (`SELECT u FROM users u`), `users AS t(a, b)`, `NATURAL JOIN`, and `MERGE … THEN UPDATE` without `SET`. Columns that `INSERT` or `UPDATE … SET` writes are not reported.
 
 ### Parse-Only Trust Boundary
 
 The inspector uses a parse-only trust boundary:
 
-- Operators must create and review scalar macros or extension scalar functions in the serving catalog: those functions are trusted and scalar calls are not surfaced as policy objects.
-- Attached catalog names must not collide with schema names granted by policy, because a two-part `name.table` reference may resolve as either `schema.table` or `catalog.main.table`.
+- The inspector does not look into views and macros. A view is an object of its own and a table macro is `fn:<name>`; the tables they read are not reported. A call of a scalar macro or an extension's scalar function is not reported at all, so everyone with any read grant can call it; only the scalar functions `quack_*` (they return the server's own tokens), `getenv`, `getvariable`, `current_setting`, `write_log` and those that use a sequence are always unsafe. Create a view or macro over a restricted table only if everyone who can read or call it may see the result.
+- A schema with the same name as a database cannot be used: `name.table` is denied, because DuckDB may read it as the table of the database.
+- Column names are compared as they are written; nothing is bound to a table. A name in one table counts for every table of the statement, and a table alias that is equal to the name of a `STRUCT` column or of one of its fields hides that column (`SELECT info.k FROM users info`). To keep a column from someone for certain, grant a view without it (Level 6).
 - Identifier folding in inspection and policy matching is ASCII-only; policies using non-ASCII identifiers need separate controls.
-- Catalog metadata allowed by `information_schema.tables`, `duckdb_tables()`, and `duckdb_columns()` includes table names, comments, `CREATE TABLE` SQL, and column defaults across tenants. Deny catalog access if tenants must not share DDL metadata.
+- Catalog metadata allowed by `information_schema.tables`, `duckdb_tables()`, and `duckdb_columns()` includes table names, comments, `CREATE TABLE` SQL with its checks, column defaults, and estimated row counts of all tables. No rule can deny it: a statement that reads a granted table can read this metadata too. Tenants that must not share it need DuckDB processes of their own.
 - The only approved `SET` control is `SET threads=4`; DuckDB can apply it globally when no scope is written, so reserve this `Pragma` grant for trusted principals.
 - Names that DuckDB would bind as a replacement-scan file read (`main.csv`, `"s3://bucket/key".parquet`, or any part containing `/`, `\`, or `:`) are denied by the inspector, but its suffix list is best-effort. As a backstop, disable replacement scans on the serving connection (`ClientConfig::use_replacement_scans = false`) when tenants must never read files through table names.
 
@@ -59,14 +60,15 @@ FROM quack_oauth_inspect_sql('SELECT ssn FROM people, read_csv(''x.csv'')');
    | anything else | denied |
    | `Ddl` / `Pragma` / `ServeAdmin` | **always denied** |
 
-2. **SQL-table policy (recommended for production)** — set `policy_table` on the SECRET to a qualified table name (e.g. `main.policies`). Rules are hot-reloaded on every call.
+2. **SQL-table policy (recommended for production)** — set `policy_table` on the SECRET to a qualified table name (e.g. `auth.policies`). Rules are hot-reloaded on every call.
 
 ---
 
 ## SQL Policy Table Schema
 
 ```sql
-CREATE TABLE main.policies (
+CREATE SCHEMA auth;
+CREATE TABLE auth.policies (
     priority       INTEGER NOT NULL, -- ascending; lower = earlier
     subject        VARCHAR,          -- NULL = match any subject
     any_scope      VARCHAR[],        -- NULL/empty = match any scope or role set
@@ -77,6 +79,8 @@ CREATE TABLE main.policies (
 );
 ```
 
+Keep this table and the audit table in a schema that no write rule covers: whoever can write the policy table decides about every request, and a rule for `main.*` covers every table in `main`.
+
 `object_pattern` and `column_pattern` are optional (legacy 5-column tables still load cleanly as NULL = match any).
 
 A rule matches a `(principal, action, object, column)` cell when every non-empty condition matches:
@@ -84,9 +88,9 @@ A rule matches a `(principal, action, object, column)` cell when every non-empty
 - `any_scope` — principal holds at least one listed value in `scopes` (`scope`, `scp`) or `roles` (`roles` claim).
 - `actions` — request action is in the list (`Attach`, `Scan`, `Insert`, `Update`, `Delete`, `Ddl`, `Pragma`, `CopyTo`, `CopyFrom`, `ServeAdmin`). Unknown names fail closed.
 - `object_pattern` — case-insensitive glob (`*` wildcard only).
-- `column_pattern` — case-insensitive glob (`*` wildcard only). Literal `*` (`SELECT *`) requires `column_pattern = '*'`.
+- `column_pattern` — case-insensitive glob (`*` wildcard only). The column `*` (all columns) matches an allow rule only with `column_pattern = '*'` or NULL, and it matches every deny rule with a column pattern.
 
-Rules evaluate in ascending `priority` order; **first match wins per cell**. Every `(object × column)` cell touched by the request must evaluate to allow.
+Rules evaluate in ascending `priority` order; **first match wins per cell**. Of rules with the same priority, deny comes first. Every `(object × column)` cell touched by the request must evaluate to allow.
 
 ---
 
@@ -99,32 +103,32 @@ Omit `policy_table` on the server SECRET. `quack:read` allows reads; `quack:writ
 ### Level 1 — one scope, blanket allow
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     (10, NULL, ['analyst'], ['Attach', 'Scan'], NULL, NULL, true);
 ```
 
 ### Level 2 — per-table read split
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     (10, NULL, ['analyst'],    ['Attach', 'Scan'], 'main.trips_*', NULL, true),
-    (20, NULL, ['audit:read'], ['Attach', 'Scan'], 'main.audit',   NULL, true);
+    (20, NULL, ['audit:read'], ['Attach', 'Scan'], 'auth.audit',   NULL, true);
 ```
 
 ### Level 3 — read vs write split with fine-grained DML
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     (10, NULL, ['analyst'],       ['Scan'],            'main.*',         NULL, true),
-    (20, NULL, ['etl:load'],      ['Insert'],          'main.staging.*', NULL, true),
-    (30, NULL, ['etl:transform'], ['Update','Delete'], 'main.staging.*', NULL, true),
+    (20, NULL, ['etl:load'],      ['Insert'],          'staging.*', NULL, true),
+    (30, NULL, ['etl:transform'], ['Update','Delete'], 'staging.*', NULL, true),
     (40, NULL, ['db:admin'],      ['Ddl'],             NULL,             NULL, true);
 ```
 
 ### Level 4 — per-subject override
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     ( 1, '108273490231', NULL, ['Attach','Scan','Insert','Update','Delete','Ddl'],
          NULL, NULL, true),
     (10, NULL, ['analyst'], ['Attach','Scan'], 'main.*', NULL, true);
@@ -133,7 +137,7 @@ INSERT INTO main.policies VALUES
 ### Level 5 — column-level PII protection
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     ( 5, NULL, ['pii:read'], ['Scan'], 'main.users', 'ssn',   true),
     ( 6, NULL, ['pii:read'], ['Scan'], 'main.users', 'email', true),
     ( 7, NULL, ['pii:read'], ['Scan'], 'main.users', 'dob',   true),
@@ -143,7 +147,7 @@ INSERT INTO main.policies VALUES
     (30, NULL, ['analyst'],  ['Scan'], 'main.users', NULL,    true);
 ```
 
-`SELECT id, name FROM main.users` succeeds for analysts. `SELECT id, email FROM main.users` requires `pii:read`. `SELECT * FROM main.users` denies unless a rule grants `column_pattern = '*'`.
+`SELECT id, name FROM main.users` succeeds for analysts. `SELECT id, email FROM main.users` requires `pii:read`. `SELECT * FROM main.users` denies, also with `pii:read`, unless an earlier rule grants `column_pattern = '*'`.
 
 ### Level 6 — row-level filtering via operator-defined views
 
@@ -154,21 +158,21 @@ CREATE VIEW main.users_safe AS
   SELECT id, name, signup_at FROM main.users WHERE is_active;
 
 CREATE VIEW main.audit_recent AS
-  SELECT * FROM main.audit WHERE timestamp_unix_s > epoch(now()) - 86400;
+  SELECT * FROM auth.audit WHERE timestamp_unix_s > epoch(now()) - 86400;
 
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     (10, NULL, ['analyst'],     ['Scan'], 'main.users_safe',  NULL, true),
     (11, NULL, ['ops'],         ['Scan'], 'main.audit_recent', NULL, true),
-    (12, NULL, ['audit:admin'], ['Scan'], 'main.audit',        NULL, true);
+    (12, NULL, ['audit:admin'], ['Scan'], 'auth.audit',        NULL, true);
 ```
 
 ### Level 7 — subject deny-list overlay
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     ( 1, '108273490231', NULL, ['Insert','Update','Delete','Ddl'], NULL, NULL, false),
     ( 2, '108273490299', NULL, ['Insert','Update','Delete','Ddl'], NULL, NULL, false),
-    (10, NULL, ['etl:writer'], ['Insert','Update','Delete'], 'main.staging.*',
+    (10, NULL, ['etl:writer'], ['Insert','Update','Delete'], 'staging.*',
          NULL, true);
 ```
 
@@ -177,7 +181,7 @@ INSERT INTO main.policies VALUES
 Table functions (`read_parquet`, `read_csv`, `postgres_query`, `duckdb_secrets`) are not base tables and are gated under `fn:<name>`:
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     (10, NULL, ['analyst'], ['Scan'], 'main.*',          NULL, true),
     (11, NULL, ['analyst'], ['Scan'], 'fn:read_parquet', NULL, true),
     (12, NULL, ['analyst'], ['Scan'], 'fn:read_csv',     NULL, true);
@@ -195,8 +199,8 @@ SELECT objects FROM quack_oauth_inspect_sql('SELECT * FROM t, read_csv(''x.csv''
 Existing 5-column tables work unchanged. Add the columns when ready:
 
 ```sql
-ALTER TABLE main.policies ADD COLUMN object_pattern VARCHAR;
-ALTER TABLE main.policies ADD COLUMN column_pattern VARCHAR;
+ALTER TABLE auth.policies ADD COLUMN object_pattern VARCHAR;
+ALTER TABLE auth.policies ADD COLUMN column_pattern VARCHAR;
 ```
 
 ### Open default + explicit denies
@@ -204,7 +208,7 @@ ALTER TABLE main.policies ADD COLUMN column_pattern VARCHAR;
 ```sql
 SET quack_oauth_policy_default = 'allow';
 
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     (10, NULL, NULL, ['ServeAdmin'], NULL, NULL, false),
     (20, NULL, NULL, ['CopyFrom'],   NULL, NULL, false);
 ```
@@ -216,7 +220,7 @@ Use `quack_oauth_policy_default = 'allow'` only when every validated principal i
 `policy_table` is a standard SQL table. Add an `expires_at TIMESTAMP` column and schedule cleanup externally:
 
 ```sql
-DELETE FROM main.policies
+DELETE FROM auth.policies
 WHERE subject = 'temp-contractor'
   AND priority = 50
   AND expires_at < now();
@@ -238,7 +242,7 @@ Three audit sinks record every decision (bearer tokens redacted to `sha256[:8]`)
 SELECT * FROM quack_oauth_audit_log() ORDER BY timestamp_unix_s DESC LIMIT 10;
 
 -- 2. Persistent SQL table (set `audit_table` on the server SECRET)
-SELECT * FROM main.audit ORDER BY timestamp_unix_s DESC LIMIT 100;
+SELECT * FROM auth.audit ORDER BY timestamp_unix_s DESC LIMIT 100;
 
 -- 3. DuckDB logger: WARNING for denies, INFO for allows
 CALL enable_logging();

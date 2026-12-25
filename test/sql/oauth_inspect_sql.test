@@ -465,6 +465,164 @@ SELECT unsafe FROM quack_oauth_inspect_sql('SELECT * FROM query_table(''secret''
 true
 
 query I
+SELECT unsafe FROM quack_oauth_inspect_sql('SELECT * FROM json_execute_serialized_sql(json_serialize_sql(''SELECT * FROM secret''))');
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql('SELECT json_serialize_plan(''SELECT * FROM secret'', optimize := true)');
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql('SELECT * FROM histogram(''main.secret'', a)');
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql('SELECT * FROM histogram_values(''main.secret'', a)');
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql('SELECT * FROM pragma_storage_info(''secret'')');
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql('SELECT * FROM duckdb_table_sample(''secret'')');
+----
+true
+
+# The aggregate with the name of the table macro.
+query I
+SELECT NOT unsafe AND columns = ['a'] FROM quack_oauth_inspect_sql('SELECT histogram(a) FROM t');
+----
+true
+
+query I
+SELECT unsafe OR list_contains(objects, 'main.secret') FROM quack_oauth_inspect_sql('SELECT * FROM t JOIN u NEAREST 1 BY DISTANCE (SELECT count(*) FROM secret)');
+----
+true
+
+# DuckDB reads the first of two parts as a database if there is one with that name.
+query I
+SELECT unsafe AND error = 'catalog-qualified object' FROM quack_oauth_inspect_sql('SELECT * FROM memory.secret');
+----
+true
+
+query I
+SELECT unsafe AND error = 'catalog-qualified object' FROM quack_oauth_inspect_sql('SELECT * FROM temp.secret');
+----
+true
+
+query I
+SELECT unsafe AND error = 'catalog-qualified object' FROM quack_oauth_inspect_sql('DROP TABLE memory.secret');
+----
+true
+
+query I
+SELECT unsafe AND error = 'catalog-qualified object' FROM quack_oauth_inspect_sql('COPY memory.secret TO ''x.csv''');
+----
+true
+
+query I
+SELECT NOT unsafe AND objects = ['memory2.secret'] FROM quack_oauth_inspect_sql('SELECT * FROM memory2.secret');
+----
+true
+
+# Every way to read a column, or all of them, without its name in a column reference.
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT #2 FROM t');
+----
+true
+
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT x FROM t x');
+----
+true
+
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT main.t FROM t');
+----
+true
+
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT x.to_json() FROM t x');
+----
+true
+
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT a FROM t AS x(b, a)');
+----
+true
+
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT a FROM t NATURAL JOIN u');
+----
+true
+
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('COPY t TO ''x.csv''');
+----
+true
+
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('MERGE INTO t USING u USING (a) WHEN MATCHED THEN UPDATE');
+----
+true
+
+query I
+SELECT list_contains(columns, 'b') AND NOT list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT b.lower() FROM t');
+----
+true
+
+query I
+SELECT list_contains(columns, 'b') AND NOT list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT x.b.lower() FROM t x');
+----
+true
+
+query I
+SELECT list_contains(columns, 'b') AND NOT list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT b.k FROM t');
+----
+true
+
+query I
+SELECT list_contains(columns, 'b') AND NOT list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT x.b.k FROM t x');
+----
+true
+
+query I
+SELECT list_contains(columns, 'b') AND NOT list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT a FROM t JOIN u USING (b)');
+----
+true
+
+query I
+SELECT list_contains(columns, 'b') AND NOT list_contains(columns, '*') FROM quack_oauth_inspect_sql('COPY t(b) TO ''x.csv''');
+----
+true
+
+query I
+SELECT columns = ['a'] FROM quack_oauth_inspect_sql('SELECT count(*), max(a) FROM t');
+----
+true
+
+query I
+SELECT columns = ['a'] FROM quack_oauth_inspect_sql('SELECT main.t.a FROM t');
+----
+true
+
+query I
+SELECT columns = ['a'] FROM quack_oauth_inspect_sql('SELECT x.a FROM t x ORDER BY x.a');
+----
+true
+
+query I
+SELECT columns = ['a'] FROM quack_oauth_inspect_sql('WITH c AS (SELECT a FROM t) SELECT c.a FROM c');
+----
+true
+
+query I
 SELECT unsafe OR list_contains(objects, 'main.secret') FROM quack_oauth_inspect_sql('SELECT * FROM unnest((SELECT list(a) FROM secret))');
 ----
 true
@@ -867,5 +1025,189 @@ true
 
 query I
 SELECT list_contains(objects, 'main.secret') AND NOT list_contains(objects, 'main.z') FROM quack_oauth_inspect_sql('WITH z AS (SELECT * FROM secret), secret AS (SELECT 1) SELECT * FROM z');
+----
+true
+
+# The server's own functions return its tokens; getenv returns its environment.
+foreach call quack_oauth_acquire('cli') 'cli'.quack_oauth_refresh() main.quack_oauth_login('cli') quack_oauth_device_login('cli') quack_oauth_logout('cli') Quack_Check_Token('t','') getenv('HOME') setval('s',5)
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$SELECT ${call}$$);
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$SELECT id FROM t WHERE x = (SELECT ${call})$$);
+----
+true
+
+endloop
+
+# A quack table function stays a matter for the rules.
+query II
+SELECT unsafe, objects FROM quack_oauth_inspect_sql('FROM quack_oauth_current_principal()');
+----
+false	['fn:quack_oauth_current_principal']
+
+# Its arguments are checked.
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$FROM quack_oauth_inspect_sql(quack_oauth_acquire('cli'))$$);
+----
+true
+
+# SHOW <name> returns the value of a setting. In DuckDB 1.5 it only describes a table.
+query I
+SELECT unsafe = (version() NOT LIKE 'v1.%') FROM quack_oauth_inspect_sql($$SHOW http_proxy_password$$);
+----
+true
+
+query I
+SELECT unsafe = (version() NOT LIKE 'v1.%') FROM quack_oauth_inspect_sql($$FROM (SHOW memory_limit)$$);
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$SELECT write_log('x')$$);
+----
+true
+
+query II
+SELECT unsafe, objects FROM quack_oauth_inspect_sql('DESCRIBE t');
+----
+false	[main.t]
+
+# ATTACH opens or creates the file of any other path.
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$ATTACH '/tmp/x.db' AS y$$);
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$ATTACH ':memory:' AS y$$);
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$ATTACH ('quack:' || 'x') AS y$$);
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql($$ATTACH getenv('HOME') AS y$$);
+----
+true
+
+query II
+SELECT unsafe, action FROM quack_oauth_inspect_sql('ATTACH ''quack:host:9494'' AS y');
+----
+false	Attach
+
+# A statement that is nested too deeply is refused before it overflows the stack. DuckDB 1.5 has the same limit in
+# its parser, with another message. Far more levels overflow the 1 MB stack of Windows in DuckDB itself.
+query I
+SELECT unsafe AND regexp_matches(error, 'nested too deeply|expression depth') FROM quack_oauth_inspect_sql('SELECT 1 FROM pub' || repeat(',pub', 2000));
+----
+true
+
+query I
+SELECT unsafe AND regexp_matches(error, 'nested too deeply|expression depth') FROM quack_oauth_inspect_sql('SELECT 1 FROM pub' || repeat(' INTERSECT SELECT 1', 2000));
+----
+true
+
+query I
+SELECT unsafe AND regexp_matches(error, 'nested too deeply|expression depth') FROM quack_oauth_inspect_sql('SELECT 1 FROM pub' || repeat(' EXCEPT SELECT 1', 2000));
+----
+true
+
+query II
+SELECT unsafe, objects FROM quack_oauth_inspect_sql('SELECT 1 FROM pub' || repeat(',pub', 900));
+----
+false	[main.pub]
+
+# The new name of a table and the target of a foreign key are objects.
+query II
+SELECT unsafe, objects FROM quack_oauth_inspect_sql('ALTER TABLE a RENAME TO b');
+----
+false	[main.a, main.b]
+
+query II
+SELECT unsafe, objects FROM quack_oauth_inspect_sql('CREATE TABLE a(i INTEGER REFERENCES s.b(i))');
+----
+false	[main.a, s.b]
+
+# '*' over a subquery, a CTE or VALUES reads only columns that are reported where they are read.
+query T
+SELECT columns FROM quack_oauth_inspect_sql('SELECT * FROM (SELECT id, city FROM users) q LIMIT 100');
+----
+[id, city]
+
+query T
+SELECT columns FROM quack_oauth_inspect_sql('WITH q AS (SELECT id FROM users) SELECT * FROM q JOIN (VALUES (1)) v ON true');
+----
+[id]
+
+query T
+SELECT columns FROM quack_oauth_inspect_sql('INSERT INTO users(id, city) VALUES (3, ''x'')');
+----
+[]
+
+# The other forms still read every column; u.* in a scalar subquery is the outer table.
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT * FROM (SELECT * FROM users) q$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$WITH users AS (SELECT * FROM users) SELECT * FROM users$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT * FROM (SELECT 1) q, users$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT (SELECT u.* EXCLUDE (id) FROM (SELECT 1) q) FROM users u$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT * FROM (SUMMARIZE users)$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT * FROM (TABLE users) q$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT COLUMNS(*) FROM users$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT * FROM read_csv('x.csv')$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT id FROM users ORDER BY COLUMNS(*)$$);
+----
+true
+
+query I
+SELECT unsafe OR list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT (WITH d AS (DELETE FROM users RETURNING *) SELECT 1 FROM d) FROM (SELECT 1) q$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT (SELECT * FROM users) FROM (SELECT 1) q$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT #1 FROM (FROM users) q$$);
 ----
 true

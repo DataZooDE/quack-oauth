@@ -15,6 +15,8 @@
 #include <openssl/param_build.h>
 #include <openssl/pem.h>
 
+#include "jwt_parse.hpp"
+
 namespace quack_oauth {
 
 using TraitsT = jwt::traits::kazuho_picojson;
@@ -421,7 +423,8 @@ std::optional<std::string> JwkOkpToPem(const Jwk &jwk) {
 }
 
 VerifyResult VerifyJwt(std::string_view token, const Jwk &jwk, const VerifyOptions &opts) {
-	if (token.empty()) {
+	// ParseJwt bounds the nesting of the JSON; jwt::decode alone does not.
+	if (!ParseJwt(token)) {
 		return VerifyResult::Malformed;
 	}
 

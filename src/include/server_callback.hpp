@@ -297,9 +297,8 @@ public:
 	}
 };
 
-// True while a gateway call-out runs on this thread. Host methods call RefuseFromHook first.
-bool QuackOauthInAuthorizationHook();
-// Throws QuackOauthHookReentry (and marks the running call-out refused) when called from a call-out.
+// Throws QuackOauthHookReentry (and marks the running call-out refused) when called from a call-out. Host methods
+// call it first.
 void QuackOauthRefuseFromHook(const char *method);
 
 // Appends `hook`; hooks run in registration order, each on the previous one's rewrite. Safe while

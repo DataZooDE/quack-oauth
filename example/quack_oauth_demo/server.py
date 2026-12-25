@@ -55,7 +55,6 @@ def _open_db() -> duckdb.DuckDBPyConnection:
             "allow_unsigned_extensions": "true",
             "autoinstall_known_extensions": "true",
             "autoload_known_extensions": "true",
-            "custom_extension_repository": "http://get.erpl.io",
         },
     )
     # quack comes from the official community repo; quack_oauth from get.erpl.io.
@@ -69,7 +68,8 @@ def _open_db() -> duckdb.DuckDBPyConnection:
             )
         conn.execute(f"LOAD '{EXTENSION_LOCAL_PATH}'")
     else:
-        conn.execute("INSTALL quack_oauth FROM 'http://get.erpl.io';")
+        conn.execute("INSTALL httpfs FROM core;")  # for an https repository
+        conn.execute("INSTALL quack_oauth FROM 'https://get.erpl.io';")
         conn.execute("LOAD quack_oauth;")
     return conn
 
