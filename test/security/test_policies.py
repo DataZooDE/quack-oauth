@@ -205,6 +205,13 @@ class PolicyTests(unittest.TestCase):
                 self.assertTrue(self.allowed(not_these, statement), "all but ssn and info")
         self.assertTrue(self.allowed(not_these, "SELECT id, i FROM users, unnest([1, 2]) AS i"))
 
+    def test_deny_wins_between_rules_of_the_same_priority(self):
+        allow, deny = (f"(5, NULL, ['email'], ['Scan'], 'main.t', NULL, {allow})" for allow in ("true", "false"))
+        for rules in (f"{allow}, {deny}", f"{deny}, {allow}"):
+            with self.subTest(rules=rules):
+                self.assertFalse(self.allowed(self.columns(rules), "SELECT * FROM t"))
+        self.assertTrue(self.allowed(self.columns(allow), "SELECT * FROM t"))
+
     def test_the_fallback_counts_where_no_rule_does(self):
         db = self.rules()
         self.login(db)

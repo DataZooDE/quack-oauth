@@ -25,8 +25,9 @@ namespace quack_oauth {
 //     `column_pattern == "*"`, and every deny rule with a column pattern.
 //     NULL / unset = match any column.
 //
-// Rules are evaluated in `priority` order; the first matching rule's
-// `allow` decides for that cell. If no rule matches a cell,
+// Rules are evaluated in `priority` order, deny before allow at the same
+// priority; the first matching rule's `allow` decides for that cell. If no
+// rule matches a cell,
 // `PolicyDocument::default_allow` decides (default: false → deny).
 //
 // `object_pattern` and `column_pattern` were added when the
