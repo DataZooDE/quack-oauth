@@ -1103,19 +1103,19 @@ SELECT unsafe, action FROM quack_oauth_inspect_sql('ATTACH ''quack:host:9494'' A
 false	Attach
 
 # A statement that is nested too deeply is refused before it overflows the stack. DuckDB 1.5 has the same limit in
-# its parser, with another message.
+# its parser, with another message. Far more levels overflow the 1 MB stack of Windows in DuckDB itself.
 query I
-SELECT unsafe AND regexp_matches(error, 'nested too deeply|expression depth') FROM quack_oauth_inspect_sql('SELECT 1 FROM pub' || repeat(',pub', 50000));
+SELECT unsafe AND regexp_matches(error, 'nested too deeply|expression depth') FROM quack_oauth_inspect_sql('SELECT 1 FROM pub' || repeat(',pub', 2000));
 ----
 true
 
 query I
-SELECT unsafe AND regexp_matches(error, 'nested too deeply|expression depth') FROM quack_oauth_inspect_sql('SELECT 1 FROM pub' || repeat(' INTERSECT SELECT 1', 50000));
+SELECT unsafe AND regexp_matches(error, 'nested too deeply|expression depth') FROM quack_oauth_inspect_sql('SELECT 1 FROM pub' || repeat(' INTERSECT SELECT 1', 2000));
 ----
 true
 
 query I
-SELECT unsafe AND regexp_matches(error, 'nested too deeply|expression depth') FROM quack_oauth_inspect_sql('SELECT 1 FROM pub' || repeat(' EXCEPT SELECT 1', 50000));
+SELECT unsafe AND regexp_matches(error, 'nested too deeply|expression depth') FROM quack_oauth_inspect_sql('SELECT 1 FROM pub' || repeat(' EXCEPT SELECT 1', 2000));
 ----
 true
 
