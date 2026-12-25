@@ -28,7 +28,8 @@ Who it is for: multi-tenant DuckDB `quack` server operators, MCP / AI-agent data
 Prebuilt binaries target **DuckDB v2.0.1** (CI also checks **v1.5.6** compatibility). Start DuckDB with `-unsigned` to load unsigned binaries:
 
 ```sql
-INSTALL 'quack_oauth' FROM 'http://get.erpl.io';
+INSTALL httpfs FROM core; -- DuckDB needs it for an https repository
+INSTALL 'quack_oauth' FROM 'https://get.erpl.io';
 LOAD 'quack_oauth';
 ```
 
@@ -51,13 +52,15 @@ CREATE SECRET rs (
     TYPE quack_oauth_server,
     tenant_or_realm 'https://keycloak.example.com/realms/prod',
     audience        'my-quack-api',
-    policy_table    'main.policies',
-    audit_table     'main.audit'
+    policy_table    'auth.policies',
+    audit_table     'auth.audit'
 );
 SET quack_oauth_provider           = 'keycloak';
 SET quack_oauth_server_secret_name = 'rs';
 
-CREATE TABLE main.policies (
+-- A schema of its own: the grants on main.* below must not cover the rules and the audit log.
+CREATE SCHEMA auth;
+CREATE TABLE auth.policies (
     priority       INTEGER NOT NULL,
     subject        VARCHAR,
     any_scope      VARCHAR[],
@@ -66,11 +69,11 @@ CREATE TABLE main.policies (
     column_pattern VARCHAR,
     allow          BOOLEAN NOT NULL
 );
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     (10, NULL, ['quack:read'],  ['Attach', 'Scan'],                       'main.*', NULL, true),
     (20, NULL, ['quack:write'], ['Insert', 'Update', 'Delete', 'CopyTo'], 'main.*', NULL, true);
 
-CREATE TABLE main.audit (
+CREATE TABLE auth.audit (
     timestamp_unix_s BIGINT, event_type VARCHAR, subject VARCHAR,
     issuer VARCHAR, kid VARCHAR, token_hash VARCHAR,
     action VARCHAR, reason VARCHAR
@@ -152,7 +155,7 @@ Built-in presets (`SET quack_oauth_provider = ...`): **`keycloak`**, **`entra`**
 Column-level PII protection (Level 5) fits in 3 rules:
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     ( 5, NULL, ['pii:read'], ['Scan'], 'main.users', 'ssn',  true),
     (20, NULL, ['analyst'],  ['Scan'], 'main.users', 'ssn',  false),
     (30, NULL, ['analyst'],  ['Scan'], 'main.users', NULL,   true);
@@ -168,12 +171,12 @@ See **[Authorization & SQL Policy Tables](docs/guides/authorization-policies.md)
 SET GLOBAL lock_configuration = true; -- after the last quack_oauth_* setting; it stays until the database is closed
 ```
 
-The lock covers settings, not data: decide also who may run `CREATE SECRET` and write to the `policy_table`.
+The lock covers settings, not data: decide also who may run `CREATE SECRET`, and keep the `policy_table` and the `audit_table` in a schema that no rule grants.
 
 Inspect decisions across three sinks (`quack_oauth_audit_log()`, `audit_table`, and DuckDB logger):
 
 ```sql
-SELECT * FROM main.audit ORDER BY timestamp_unix_s DESC LIMIT 20;
+SELECT * FROM auth.audit ORDER BY timestamp_unix_s DESC LIMIT 20;
 SELECT * FROM quack_oauth_diagnose();
 ```
 

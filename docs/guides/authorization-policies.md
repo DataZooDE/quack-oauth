@@ -59,14 +59,15 @@ FROM quack_oauth_inspect_sql('SELECT ssn FROM people, read_csv(''x.csv'')');
    | anything else | denied |
    | `Ddl` / `Pragma` / `ServeAdmin` | **always denied** |
 
-2. **SQL-table policy (recommended for production)** — set `policy_table` on the SECRET to a qualified table name (e.g. `main.policies`). Rules are hot-reloaded on every call.
+2. **SQL-table policy (recommended for production)** — set `policy_table` on the SECRET to a qualified table name (e.g. `auth.policies`). Rules are hot-reloaded on every call.
 
 ---
 
 ## SQL Policy Table Schema
 
 ```sql
-CREATE TABLE main.policies (
+CREATE SCHEMA auth;
+CREATE TABLE auth.policies (
     priority       INTEGER NOT NULL, -- ascending; lower = earlier
     subject        VARCHAR,          -- NULL = match any subject
     any_scope      VARCHAR[],        -- NULL/empty = match any scope or role set
@@ -76,6 +77,8 @@ CREATE TABLE main.policies (
     allow          BOOLEAN NOT NULL  -- true = allow, false = deny
 );
 ```
+
+Keep this table and the audit table in a schema that no write rule covers: whoever can write the policy table decides about every request, and a rule for `main.*` covers every table in `main`.
 
 `object_pattern` and `column_pattern` are optional (legacy 5-column tables still load cleanly as NULL = match any).
 
@@ -99,22 +102,22 @@ Omit `policy_table` on the server SECRET. `quack:read` allows reads; `quack:writ
 ### Level 1 — one scope, blanket allow
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     (10, NULL, ['analyst'], ['Attach', 'Scan'], NULL, NULL, true);
 ```
 
 ### Level 2 — per-table read split
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     (10, NULL, ['analyst'],    ['Attach', 'Scan'], 'main.trips_*', NULL, true),
-    (20, NULL, ['audit:read'], ['Attach', 'Scan'], 'main.audit',   NULL, true);
+    (20, NULL, ['audit:read'], ['Attach', 'Scan'], 'auth.audit',   NULL, true);
 ```
 
 ### Level 3 — read vs write split with fine-grained DML
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     (10, NULL, ['analyst'],       ['Scan'],            'main.*',         NULL, true),
     (20, NULL, ['etl:load'],      ['Insert'],          'main.staging.*', NULL, true),
     (30, NULL, ['etl:transform'], ['Update','Delete'], 'main.staging.*', NULL, true),
@@ -124,7 +127,7 @@ INSERT INTO main.policies VALUES
 ### Level 4 — per-subject override
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     ( 1, '108273490231', NULL, ['Attach','Scan','Insert','Update','Delete','Ddl'],
          NULL, NULL, true),
     (10, NULL, ['analyst'], ['Attach','Scan'], 'main.*', NULL, true);
@@ -133,7 +136,7 @@ INSERT INTO main.policies VALUES
 ### Level 5 — column-level PII protection
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     ( 5, NULL, ['pii:read'], ['Scan'], 'main.users', 'ssn',   true),
     ( 6, NULL, ['pii:read'], ['Scan'], 'main.users', 'email', true),
     ( 7, NULL, ['pii:read'], ['Scan'], 'main.users', 'dob',   true),
@@ -154,18 +157,18 @@ CREATE VIEW main.users_safe AS
   SELECT id, name, signup_at FROM main.users WHERE is_active;
 
 CREATE VIEW main.audit_recent AS
-  SELECT * FROM main.audit WHERE timestamp_unix_s > epoch(now()) - 86400;
+  SELECT * FROM auth.audit WHERE timestamp_unix_s > epoch(now()) - 86400;
 
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     (10, NULL, ['analyst'],     ['Scan'], 'main.users_safe',  NULL, true),
     (11, NULL, ['ops'],         ['Scan'], 'main.audit_recent', NULL, true),
-    (12, NULL, ['audit:admin'], ['Scan'], 'main.audit',        NULL, true);
+    (12, NULL, ['audit:admin'], ['Scan'], 'auth.audit',        NULL, true);
 ```
 
 ### Level 7 — subject deny-list overlay
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     ( 1, '108273490231', NULL, ['Insert','Update','Delete','Ddl'], NULL, NULL, false),
     ( 2, '108273490299', NULL, ['Insert','Update','Delete','Ddl'], NULL, NULL, false),
     (10, NULL, ['etl:writer'], ['Insert','Update','Delete'], 'main.staging.*',
@@ -177,7 +180,7 @@ INSERT INTO main.policies VALUES
 Table functions (`read_parquet`, `read_csv`, `postgres_query`, `duckdb_secrets`) are not base tables and are gated under `fn:<name>`:
 
 ```sql
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     (10, NULL, ['analyst'], ['Scan'], 'main.*',          NULL, true),
     (11, NULL, ['analyst'], ['Scan'], 'fn:read_parquet', NULL, true),
     (12, NULL, ['analyst'], ['Scan'], 'fn:read_csv',     NULL, true);
@@ -195,8 +198,8 @@ SELECT objects FROM quack_oauth_inspect_sql('SELECT * FROM t, read_csv(''x.csv''
 Existing 5-column tables work unchanged. Add the columns when ready:
 
 ```sql
-ALTER TABLE main.policies ADD COLUMN object_pattern VARCHAR;
-ALTER TABLE main.policies ADD COLUMN column_pattern VARCHAR;
+ALTER TABLE auth.policies ADD COLUMN object_pattern VARCHAR;
+ALTER TABLE auth.policies ADD COLUMN column_pattern VARCHAR;
 ```
 
 ### Open default + explicit denies
@@ -204,7 +207,7 @@ ALTER TABLE main.policies ADD COLUMN column_pattern VARCHAR;
 ```sql
 SET quack_oauth_policy_default = 'allow';
 
-INSERT INTO main.policies VALUES
+INSERT INTO auth.policies VALUES
     (10, NULL, NULL, ['ServeAdmin'], NULL, NULL, false),
     (20, NULL, NULL, ['CopyFrom'],   NULL, NULL, false);
 ```
@@ -216,7 +219,7 @@ Use `quack_oauth_policy_default = 'allow'` only when every validated principal i
 `policy_table` is a standard SQL table. Add an `expires_at TIMESTAMP` column and schedule cleanup externally:
 
 ```sql
-DELETE FROM main.policies
+DELETE FROM auth.policies
 WHERE subject = 'temp-contractor'
   AND priority = 50
   AND expires_at < now();
@@ -238,7 +241,7 @@ Three audit sinks record every decision (bearer tokens redacted to `sha256[:8]`)
 SELECT * FROM quack_oauth_audit_log() ORDER BY timestamp_unix_s DESC LIMIT 10;
 
 -- 2. Persistent SQL table (set `audit_table` on the server SECRET)
-SELECT * FROM main.audit ORDER BY timestamp_unix_s DESC LIMIT 100;
+SELECT * FROM auth.audit ORDER BY timestamp_unix_s DESC LIMIT 100;
 
 -- 3. DuckDB logger: WARNING for denies, INFO for allows
 CALL enable_logging();

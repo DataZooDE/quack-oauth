@@ -138,7 +138,7 @@ async function bootDuckDB() {
   URL.revokeObjectURL(workerUrl);
   await db.open({
     allowUnsignedExtensions: true,
-    query: { customExtensionRepository: "http://get.erpl.io" },
+    query: { customExtensionRepository: "https://get.erpl.io" },
   });
   const conn = await db.connect();
   return { db, conn };
