@@ -1055,14 +1055,14 @@ SELECT unsafe FROM quack_oauth_inspect_sql($$FROM quack_oauth_inspect_sql(quack_
 ----
 true
 
-# SHOW <name> returns the value of a setting.
+# SHOW <name> returns the value of a setting. In DuckDB 1.5 it only describes a table.
 query I
-SELECT unsafe FROM quack_oauth_inspect_sql($$SHOW http_proxy_password$$);
+SELECT unsafe = (version() NOT LIKE 'v1.%') FROM quack_oauth_inspect_sql($$SHOW http_proxy_password$$);
 ----
 true
 
 query I
-SELECT unsafe FROM quack_oauth_inspect_sql($$FROM (SHOW memory_limit)$$);
+SELECT unsafe = (version() NOT LIKE 'v1.%') FROM quack_oauth_inspect_sql($$FROM (SHOW memory_limit)$$);
 ----
 true
 
