@@ -1,5 +1,7 @@
 #include "sql_inspect.hpp"
 
+#include "nesting.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <exception>
@@ -112,6 +114,7 @@ struct WalkCtx {
 	AuthzRequest &req;
 	std::vector<std::string> cte_names;
 	std::vector<std::string> table_names;
+	int depth = 0;
 
 	bool IsCte(const std::string &name) const {
 		return std::find(cte_names.begin(), cte_names.end(), name) != cte_names.end();
@@ -300,6 +303,7 @@ struct CteScope {
 };
 
 void WalkExpression(const duckdb::ParsedExpression &expr, WalkCtx &ctx) {
+	Nesting nesting(ctx.depth);
 	AuthzRequest &req = ctx.req;
 	if (expr.GetExpressionClass() == duckdb::ExpressionClass::COLUMN_REF) {
 		const auto &cr = expr.Cast<duckdb::ColumnRefExpression>();
@@ -459,6 +463,7 @@ template <class T> void WalkMerge(const T &node, WalkCtx &ctx) {
 }
 
 void WalkQueryNode(const duckdb::QueryNode &qn, WalkCtx &ctx) {
+	Nesting nesting(ctx.depth);
 	AuthzRequest &req = ctx.req;
 	CteScope scope(ctx, qn.cte_map);
 	switch (qn.type) {
@@ -545,6 +550,7 @@ void WalkQueryNode(const duckdb::QueryNode &qn, WalkCtx &ctx) {
 }
 
 void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx) {
+	Nesting nesting(ctx.depth);
 	AuthzRequest &req = ctx.req;
 	// The alias of a table function is also the name of its column: `unnest([1]) AS i`.
 	if (ref.type != duckdb::TableReferenceType::TABLE_FUNCTION)

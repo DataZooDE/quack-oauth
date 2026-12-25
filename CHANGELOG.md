@@ -16,6 +16,8 @@
   `SELECT quack_oauth_acquire('…')` returned the access token of the server's own client secret.
 - Policies: `SHOW <name>` is refused, because it returns the value of a setting (`SHOW http_proxy_password`), and so
   are `write_log` and `ATTACH` of anything but `'quack:…'`. With `quack:read`, `ATTACH '/any/path'` created a file.
+- A statement with more than 1000 nested levels is refused. A `SELECT` from 50,000 joined tables, 200 KB that a client
+  without any grant could send, overflowed the stack and ended the process.
 - Policies: the tables of a subquery in the `NEAREST … BY` expression of a join are checked.
 - Policies: of rules with the same priority deny comes first. The order of the rows decided.
 - A program that ends right after a broken request no longer crashes in rare cases (OpenSSL cleaned up at process exit
