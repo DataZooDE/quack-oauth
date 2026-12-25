@@ -53,6 +53,15 @@ WITH_RULES = [
     ("UPDATE memory.src SET a=1", False),
     ("DROP TABLE memory.src", False),
     ("COPY memory.src TO 'out.csv'", False),
+    # SQL in a string, and tables named by a string
+    ("SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT * FROM src'))", False),
+    ("SELECT json_serialize_plan('SELECT * FROM read_csv(''x.csv'')', optimize := true)", False),
+    ("SELECT id FROM free WHERE json_serialize_plan('SELECT 1') IS NOT NULL", False),
+    ("SELECT * FROM histogram('main.src', id)", False),
+    ("SELECT * FROM histogram_values('main.src', id)", False),
+    ("SELECT * FROM pragma_storage_info('src')", False),
+    ("SELECT * FROM duckdb_table_sample('src')", False),
+    ("SELECT histogram(id) FROM free", True),
     # no rule
     ("COPY t TO 'out.csv'", False),
     ("ATTACH 'quack:rs' AS r", False),

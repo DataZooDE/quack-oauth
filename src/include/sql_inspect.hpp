@@ -36,6 +36,7 @@ namespace quack_oauth {
 //
 // A name with a database sets `unsafe`, also `a.b` if there is a database
 // `a`: DuckDB reads it as catalog.table, a rule would read schema.table.
+// Functions that run SQL text or read a table that a string names set it too.
 //
 // A table function whose name can't be resolved sets `unsafe` rather
 // than going unsurfaced.

@@ -637,7 +637,7 @@ void WalkStatement(SQLStatement &stmt, Walk &walk) {
 const std::set<std::string> &DeniedFunctions() {
 	static const std::set<std::string> names = {
 	    // run SQL, or call a function named by a string
-	    "query", "query_table", "json_execute_serialized_sql",
+	    "query", "query_table", "json_execute_serialized_sql", "json_serialize_plan",
 	    // external resources (destroy_external_resource runs `SELECT * FROM <name>(<payload>)`)
 	    "create_external_resource", "destroy_external_resource", "register_external_resource",
 	    "register_external_resource_type", "deregister_external_resource", "duckdb_external_resources",

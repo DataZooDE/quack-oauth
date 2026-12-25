@@ -464,6 +464,42 @@ SELECT unsafe FROM quack_oauth_inspect_sql('SELECT * FROM query_table(''secret''
 ----
 true
 
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql('SELECT * FROM json_execute_serialized_sql(json_serialize_sql(''SELECT * FROM secret''))');
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql('SELECT json_serialize_plan(''SELECT * FROM secret'', optimize := true)');
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql('SELECT * FROM histogram(''main.secret'', a)');
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql('SELECT * FROM histogram_values(''main.secret'', a)');
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql('SELECT * FROM pragma_storage_info(''secret'')');
+----
+true
+
+query I
+SELECT unsafe FROM quack_oauth_inspect_sql('SELECT * FROM duckdb_table_sample(''secret'')');
+----
+true
+
+# The aggregate with the name of the table macro.
+query I
+SELECT NOT unsafe AND columns = ['a'] FROM quack_oauth_inspect_sql('SELECT histogram(a) FROM t');
+----
+true
+
 # DuckDB reads the first of two parts as a database if there is one with that name.
 query I
 SELECT unsafe AND error = 'catalog-qualified object' FROM quack_oauth_inspect_sql('SELECT * FROM memory.secret');

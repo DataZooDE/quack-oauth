@@ -155,6 +155,14 @@ bool IsExemptFunction(const std::string &name) {
 	return std::find(std::begin(allowed), std::end(allowed), name) != std::end(allowed);
 }
 
+// These run SQL text or read a table that a string names: the objects are not in the statement.
+bool IsDynamicSqlFunction(const std::string &name) {
+	static const std::string dynamic[] = {
+	    "query", "query_table", "json_execute_serialized_sql", "histogram", "histogram_values",
+	    "pragma_storage_info", "duckdb_table_sample", "create_external_resource", "destroy_external_resource"};
+	return std::find(std::begin(dynamic), std::end(dynamic), name) != std::end(dynamic);
+}
+
 bool AllowedPragma(const std::string &name) {
 	static const std::string allowed[] = {"version"};
 	return std::find(std::begin(allowed), std::end(allowed), name) != std::end(allowed);
@@ -288,6 +296,8 @@ void WalkExpression(const duckdb::ParsedExpression &expr, WalkCtx &ctx) {
 		const auto name = LowerAscii(duckdb_compat::FunctionName(fn));
 		if (name == "current_setting" || name == "getvariable" || name == "nextval" || name == "currval")
 			Unsafe(ctx, "state-reading or mutating scalar function");
+		if (name == "json_serialize_plan")
+			Unsafe(ctx, "dynamic SQL scalar function");
 	}
 	duckdb::ParsedExpressionIterator::EnumerateChildren(
 	    expr, [&](const duckdb::ParsedExpression &child) { WalkExpression(child, ctx); });
@@ -546,7 +556,8 @@ void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx) {
 		} else {
 			AddFunctionObject(req, fn_name);
 			const auto lowered = LowerAscii(fn_name);
-			if (lowered == "query" || lowered == "query_table") Unsafe(ctx, "dynamic SQL table function");
+			if (IsDynamicSqlFunction(lowered))
+				Unsafe(ctx, "dynamic SQL table function");
 		}
 		if (tf.function) WalkExpression(*tf.function, ctx);
 		if (tf.subquery) {

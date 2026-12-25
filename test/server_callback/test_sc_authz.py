@@ -177,6 +177,7 @@ ADMIN_DENIED = [
     "SELECT * FROM query('select * from quack_active_connections()')",
     "SELECT * FROM query_table('main.private')",
     "SELECT json_execute_serialized_sql(json_serialize_sql('SELECT 1'))",
+    "SELECT json_serialize_plan('SELECT 1', optimize := true)",
     "SET GLOBAL quack_authorization_function = 'quack_nop_authorization'",
     "RESET quack_authentication_function",
     "SELECT * FROM quack_server_list()",
