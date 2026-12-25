@@ -120,8 +120,8 @@ INSERT INTO auth.policies VALUES
 ```sql
 INSERT INTO auth.policies VALUES
     (10, NULL, ['analyst'],       ['Scan'],            'main.*',         NULL, true),
-    (20, NULL, ['etl:load'],      ['Insert'],          'main.staging.*', NULL, true),
-    (30, NULL, ['etl:transform'], ['Update','Delete'], 'main.staging.*', NULL, true),
+    (20, NULL, ['etl:load'],      ['Insert'],          'staging.*', NULL, true),
+    (30, NULL, ['etl:transform'], ['Update','Delete'], 'staging.*', NULL, true),
     (40, NULL, ['db:admin'],      ['Ddl'],             NULL,             NULL, true);
 ```
 
@@ -172,7 +172,7 @@ INSERT INTO auth.policies VALUES
 INSERT INTO auth.policies VALUES
     ( 1, '108273490231', NULL, ['Insert','Update','Delete','Ddl'], NULL, NULL, false),
     ( 2, '108273490299', NULL, ['Insert','Update','Delete','Ddl'], NULL, NULL, false),
-    (10, NULL, ['etl:writer'], ['Insert','Update','Delete'], 'main.staging.*',
+    (10, NULL, ['etl:writer'], ['Insert','Update','Delete'], 'staging.*',
          NULL, true);
 ```
 
