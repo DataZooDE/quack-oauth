@@ -116,7 +116,9 @@ PolicyOutcome EvaluateCell(const PolicyDocument &doc, const Principal &principal
 		if (rule.object_pattern.has_value() && !object.empty() && !GlobMatch(*rule.object_pattern, object)) {
 			continue;
 		}
-		if (rule.column_pattern.has_value() && !column.empty() && !GlobMatch(*rule.column_pattern, column)) {
+		// "*" reads every column, so a rule that denies one of them matches it too.
+		if (rule.column_pattern.has_value() && !column.empty() && !GlobMatch(*rule.column_pattern, column) &&
+		    (rule.allow || column != "*")) {
 			continue;
 		}
 		// Skip rules that demand an object/column when the request has

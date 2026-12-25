@@ -44,10 +44,11 @@ namespace quack_oauth {
 // catalog are operator-created and trusted. Identifier folding here is
 // ASCII-only.
 //
-// `columns` is the set of *unqualified* column names the SELECT projects
-// (lowercased, deduped). `SELECT *` produces the special sentinel
-// `"*"` to signal "every column in the source"; column-scoped policy
-// rules must match `column_pattern='*'` to allow it.
+// `columns` is the set of *unqualified* names of the columns the statement
+// reads (lowercased, deduped). The special sentinel `"*"` signals "every
+// column in the source": `SELECT *`, and every other way to read columns
+// without their names (whole rows, `#2`, `t(a, b)`, NATURAL JOIN, …).
+// Nothing is bound: a name counts for every table of the statement.
 //
 // `unsafe == true` means we couldn't parse the SQL (or it's a shape we
 // don't handle yet). The caller MUST deny in this case to preserve the

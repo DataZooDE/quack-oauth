@@ -68,6 +68,45 @@ WITH_RULES = [
     ("ATTACH 'quack:rs' AS r", False),
 ]
 
+# Statements that read `ssn` or `info` of main.users without naming the column where a column is read
+HIDDEN_COLUMNS = [
+    "SELECT * FROM users",
+    "SELECT u.* FROM users u",
+    "SELECT COLUMNS('s.*') FROM users",
+    "SUMMARIZE users",
+    "SELECT #2 FROM users",
+    "SELECT id FROM users WHERE #2 LIKE 'S%'",
+    "SELECT u FROM users u",
+    "SELECT users FROM users",
+    "SELECT main.users FROM main.users",
+    "SELECT to_json(u) FROM users u",
+    "SELECT id FROM users u ORDER BY u",
+    "SELECT u.to_json() FROM users u",
+    "SELECT ssn.lower() FROM users",
+    "SELECT u.ssn.lower() FROM users u",
+    "SELECT info.k FROM users",
+    "SELECT u.info.k FROM users u",
+    "SELECT id FROM users AS t(x, id)",
+    "SELECT id FROM users UNPIVOT (v FOR n IN (id)) AS p(a, id)",
+    "SELECT id FROM users NATURAL JOIN (SELECT 'x' AS ssn)",
+    "SELECT id FROM users JOIN (SELECT 'x' AS ssn) USING (ssn)",
+    "COPY users TO 'out.csv'",
+    "COPY users(ssn) TO 'out.csv'",
+    "MERGE INTO dst USING users USING (id) WHEN MATCHED THEN UPDATE",
+]
+PLAIN_COLUMNS = [
+    "SELECT id FROM users",
+    "SELECT u.id FROM users u WHERE u.id > 1 ORDER BY u.id",
+    "SELECT main.users.id FROM main.users",
+    "SELECT count(*) FROM users",
+    "SELECT id.abs() FROM users",
+    "WITH c AS (SELECT id FROM users) SELECT c.id FROM c",
+    "SELECT s.id FROM (SELECT id FROM users) s",
+    "SELECT a.id FROM users a JOIN users b USING (id)",
+    "COPY users(id) TO 'out.csv'",
+    "COPY (SELECT id FROM users) TO 'out.csv'",
+]
+
 
 class PolicyTests(unittest.TestCase):
     @classmethod
@@ -116,6 +155,14 @@ class PolicyTests(unittest.TestCase):
         text = statement.replace("'", "''")
         return db.value("s", f"SELECT (quack_oauth_authorize_sql('{self.token}', '{text}')).allowed") == "true"
 
+    def columns(self, rules):
+        db = self.database(", policy_table 'main.rules'")
+        db.sql("admin", "CREATE TABLE rules (priority INTEGER NOT NULL, subject VARCHAR, any_scope VARCHAR[], "
+                        "actions VARCHAR[], object_pattern VARCHAR, column_pattern VARCHAR, allow BOOLEAN NOT NULL)")
+        db.sql("admin", f"INSERT INTO rules VALUES {rules}")
+        self.login(db)
+        return db
+
     def test_the_default_policy_wants_the_scopes_of_quack(self):
         db = self.database()
         self.assertFalse(self.allowed(db, "SELECT 1"))  # nobody is logged in
@@ -136,6 +183,27 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(self.allowed_without_a_session(db, statement), allowed)
         self.assertFalse(self.allowed(db, "SELECT 1", session="another"))
         self.assertFalse(self.allowed(db, "SELECT 1", connection="another"))
+
+    def test_a_rule_for_a_column_counts_for_every_way_to_read_it(self):
+        only_id = self.columns("(5, NULL, ['email'], NULL, 'main.users', 'id', true), "
+                               "(9, NULL, ['email'], NULL, 'main.dst', NULL, true)")
+        not_these = self.columns("(1, NULL, ['email'], NULL, 'main.users', 'ssn', false), "
+                                 "(1, NULL, ['email'], NULL, 'main.users', 'info', false), "
+                                 "(5, NULL, ['email'], NULL, NULL, NULL, true)")
+        no_column = self.columns("(5, NULL, ['email'], NULL, NULL, NULL, true)")
+        every_column = self.columns("(1, NULL, ['email'], NULL, 'main.users', '*', true), "
+                                    "(5, NULL, ['email'], NULL, NULL, NULL, true)")
+        for statement in HIDDEN_COLUMNS:
+            with self.subTest(statement=statement):
+                self.assertFalse(self.allowed(only_id, statement), "only id")
+                self.assertFalse(self.allowed(not_these, statement), "all but ssn and info")
+                self.assertTrue(self.allowed(no_column, statement), "no rule for a column")
+                self.assertTrue(self.allowed(every_column, statement), "every column")
+        for statement in PLAIN_COLUMNS:
+            with self.subTest(statement=statement):
+                self.assertEqual(self.allowed(only_id, statement), "count(*)" not in statement, "only id")
+                self.assertTrue(self.allowed(not_these, statement), "all but ssn and info")
+        self.assertTrue(self.allowed(not_these, "SELECT id, i FROM users, unnest([1, 2]) AS i"))
 
     def test_the_fallback_counts_where_no_rule_does(self):
         db = self.rules()

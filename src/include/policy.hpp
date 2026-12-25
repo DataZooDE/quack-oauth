@@ -21,8 +21,9 @@ namespace quack_oauth {
 //     Glob supports `*` (match any sequence of chars) only. Comparison
 //     is lowercase. NULL / unset = match any object.
 //   - `column_pattern`: if set, the touched column name MUST glob-match.
-//     `*` (the SELECT-star sentinel) is treated literally: a rule whose
-//     `column_pattern == "*"` allows it. NULL / unset = match any column.
+//     `*` (every column) matches an allow rule only if its
+//     `column_pattern == "*"`, and every deny rule with a column pattern.
+//     NULL / unset = match any column.
 //
 // Rules are evaluated in `priority` order; the first matching rule's
 // `allow` decides for that cell. If no rule matches a cell,

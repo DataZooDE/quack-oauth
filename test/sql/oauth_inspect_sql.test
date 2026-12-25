@@ -531,6 +531,97 @@ SELECT NOT unsafe AND objects = ['memory2.secret'] FROM quack_oauth_inspect_sql(
 ----
 true
 
+# Every way to read a column, or all of them, without its name in a column reference.
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT #2 FROM t');
+----
+true
+
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT x FROM t x');
+----
+true
+
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT main.t FROM t');
+----
+true
+
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT x.to_json() FROM t x');
+----
+true
+
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT a FROM t AS x(b, a)');
+----
+true
+
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT a FROM t NATURAL JOIN u');
+----
+true
+
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('COPY t TO ''x.csv''');
+----
+true
+
+query I
+SELECT NOT unsafe AND list_contains(columns, '*') FROM quack_oauth_inspect_sql('MERGE INTO t USING u USING (a) WHEN MATCHED THEN UPDATE');
+----
+true
+
+query I
+SELECT list_contains(columns, 'b') AND NOT list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT b.lower() FROM t');
+----
+true
+
+query I
+SELECT list_contains(columns, 'b') AND NOT list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT x.b.lower() FROM t x');
+----
+true
+
+query I
+SELECT list_contains(columns, 'b') AND NOT list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT b.k FROM t');
+----
+true
+
+query I
+SELECT list_contains(columns, 'b') AND NOT list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT x.b.k FROM t x');
+----
+true
+
+query I
+SELECT list_contains(columns, 'b') AND NOT list_contains(columns, '*') FROM quack_oauth_inspect_sql('SELECT a FROM t JOIN u USING (b)');
+----
+true
+
+query I
+SELECT list_contains(columns, 'b') AND NOT list_contains(columns, '*') FROM quack_oauth_inspect_sql('COPY t(b) TO ''x.csv''');
+----
+true
+
+query I
+SELECT columns = ['a'] FROM quack_oauth_inspect_sql('SELECT count(*), max(a) FROM t');
+----
+true
+
+query I
+SELECT columns = ['a'] FROM quack_oauth_inspect_sql('SELECT main.t.a FROM t');
+----
+true
+
+query I
+SELECT columns = ['a'] FROM quack_oauth_inspect_sql('SELECT x.a FROM t x ORDER BY x.a');
+----
+true
+
+query I
+SELECT columns = ['a'] FROM quack_oauth_inspect_sql('WITH c AS (SELECT a FROM t) SELECT c.a FROM c');
+----
+true
+
 query I
 SELECT unsafe OR list_contains(objects, 'main.secret') FROM quack_oauth_inspect_sql('SELECT * FROM unnest((SELECT list(a) FROM secret))');
 ----
