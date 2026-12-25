@@ -500,6 +500,11 @@ SELECT NOT unsafe AND columns = ['a'] FROM quack_oauth_inspect_sql('SELECT histo
 ----
 true
 
+query I
+SELECT unsafe OR list_contains(objects, 'main.secret') FROM quack_oauth_inspect_sql('SELECT * FROM t JOIN u NEAREST 1 BY DISTANCE (SELECT count(*) FROM secret)');
+----
+true
+
 # DuckDB reads the first of two parts as a database if there is one with that name.
 query I
 SELECT unsafe AND error = 'catalog-qualified object' FROM quack_oauth_inspect_sql('SELECT * FROM memory.secret');

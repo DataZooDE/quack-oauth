@@ -12,6 +12,7 @@
 - Policies: SQL in a string and tables that a string names are refused: `json_execute_serialized_sql`,
   `json_serialize_plan` (also in server-callback mode), `histogram('t', col)`, `histogram_values`,
   `pragma_storage_info`, `duckdb_table_sample`, `create_external_resource` and `destroy_external_resource`.
+- Policies: the tables of a subquery in the `NEAREST … BY` expression of a join are checked.
 - A program that ends right after a broken request no longer crashes in rare cases (OpenSSL cleaned up at process exit
   while a request still used it).
 - Telemetry obeys `enable_external_access = false`, and a telemetry server that hangs up no

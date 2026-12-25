@@ -529,6 +529,10 @@ void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx) {
 			WalkTableRef(*jr.right, ctx);
 		}
 		if (jr.condition) WalkExpression(*jr.condition, ctx);
+#ifdef DUCKDB_COMPAT_DML_QUERY_NODES
+		if (jr.ranking_expression)
+			WalkExpression(*jr.ranking_expression, ctx); // NEAREST
+#endif
 		break;
 	}
 	case duckdb::TableReferenceType::SUBQUERY: {

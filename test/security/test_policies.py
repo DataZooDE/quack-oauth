@@ -43,6 +43,7 @@ WITH_RULES = [
     ("UPDATE dst SET a=(SELECT max(a) FROM src)", False),
     ("DELETE FROM dst WHERE id IN (SELECT id FROM src)", False),
     ("WITH x AS (DELETE FROM src RETURNING *) SELECT * FROM x", False),
+    ("SELECT * FROM free JOIN dst NEAREST 1 BY DISTANCE (SELECT count(*) FROM src)", False),
     # the binder reads the first part of a two-part name as a database if there is one with that name
     ("SELECT * FROM free", True),
     ("SELECT * FROM memory.src", False),
