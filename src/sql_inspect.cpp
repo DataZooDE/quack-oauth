@@ -117,8 +117,10 @@ struct WalkCtx {
 	std::vector<std::string> table_names;
 	int depth = 0;
 
-	bool IsCte(const std::string &name) const {
-		return std::find(cte_names.begin(), cte_names.end(), name) != cte_names.end();
+	// `target` is catalog, schema, table.
+	bool IsCte(const std::array<std::string, 3> &target) const {
+		return target[0].empty() && target[1].empty() &&
+		       std::find(cte_names.begin(), cte_names.end(), LowerAscii(target[2])) != cte_names.end();
 	}
 	bool IsTable(const std::string &name) const {
 		return std::find(table_names.begin(), table_names.end(), LowerAscii(name)) != table_names.end();
@@ -463,6 +465,23 @@ template <class T> void WalkMerge(const T &node, WalkCtx &ctx) {
 	WalkExpressions(node.returning_list, ctx);
 }
 
+// A `*` over subqueries, VALUES and CTEs reads only columns that are reported where they are read.
+bool ReadsTable(const duckdb::TableRef &ref, const WalkCtx &ctx) {
+	switch (ref.type) {
+	case duckdb::TableReferenceType::SUBQUERY:
+	case duckdb::TableReferenceType::EXPRESSION_LIST:
+		return false;
+	case duckdb::TableReferenceType::BASE_TABLE:
+		return !ctx.IsCte(duckdb_compat::AstTarget(ref.Cast<duckdb::BaseTableRef>()));
+	case duckdb::TableReferenceType::JOIN: {
+		const auto &join = ref.Cast<duckdb::JoinRef>();
+		return !join.left || !join.right || ReadsTable(*join.left, ctx) || ReadsTable(*join.right, ctx);
+	}
+	default:
+		return true;
+	}
+}
+
 void WalkQueryNode(const duckdb::QueryNode &qn, WalkCtx &ctx) {
 	Nesting nesting(ctx.depth);
 	AuthzRequest &req = ctx.req;
@@ -473,8 +492,11 @@ void WalkQueryNode(const duckdb::QueryNode &qn, WalkCtx &ctx) {
 		if (sn.from_table) {
 			WalkTableRef(*sn.from_table, ctx);
 		}
+		const bool reads_table = !sn.from_table || ReadsTable(*sn.from_table, ctx);
 		for (const auto &expr : sn.select_list) {
-			if (expr) {
+			// Not `u.*`: in a scalar subquery `u` can be a table of the outer query.
+			if (expr && (reads_table || expr->GetExpressionClass() != duckdb::ExpressionClass::STAR ||
+			             expr->ToString() != "*")) {
 				WalkExpression(*expr, ctx);
 			}
 		}
@@ -572,7 +594,7 @@ void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx) {
 		// CTE, not to a table. Only bare names qualify -- an explicit
 		// `main.c` still gates.
 		const auto target = duckdb_compat::AstTarget(bt);
-		if (target[0].empty() && target[1].empty() && ctx.IsCte(LowerAscii(target[2]))) {
+		if (ctx.IsCte(target)) {
 			ctx.table_names.push_back(LowerAscii(target[2]));
 			break;
 		}
@@ -671,7 +693,7 @@ void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx) {
 			else if (name.empty()) Unsafe(ctx, "SHOW without inspectable target");
 			else if (IsReplacementScanName(target[0], target[1], target[2]))
 				Unsafe(ctx, "path-like SHOW target");
-			else if (!(target[0].empty() && target[1].empty() && ctx.IsCte(LowerAscii(target[2]))))
+			else if (!ctx.IsCte(target))
 				AddObject(ctx, target[0], target[1], target[2]);
 #ifdef DUCKDB_COMPAT_DML_QUERY_NODES
 			if (show.show_type == duckdb::ShowType::SHOW)

@@ -74,7 +74,7 @@
 ### Breaking
 
 - **Policies with a `column_pattern`: every way to read all columns counts as `*`**, and `*` also matches a deny rule
-  for one column: `SELECT *`, `SUMMARIZE`, `COPY t TO`, `#2`, a whole row (`SELECT u FROM users u`), `users AS t(a, b)`,
+  for one column: `SELECT *` of a table, `SUMMARIZE`, `COPY t TO`, `#2`, a whole row (`SELECT u FROM users u`), `users AS t(a, b)`,
   `NATURAL JOIN` and `MERGE … THEN UPDATE`. `ssn.lower()`, `info.k` and `USING (ssn)` count as reads of `ssn` and
   `info`. Before, these forms got around a rule. Principals without column rules are not affected.
 - **`SET enable_external_access = false` blocks the requests of token checks.** With cached

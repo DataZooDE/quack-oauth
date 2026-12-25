@@ -1133,3 +1133,80 @@ query II
 SELECT unsafe, objects FROM quack_oauth_inspect_sql('CREATE TABLE a(i INTEGER REFERENCES s.b(i))');
 ----
 false	[main.a, s.b]
+
+# '*' over a subquery, a CTE or VALUES reads only columns that are reported where they are read.
+query T
+SELECT columns FROM quack_oauth_inspect_sql('SELECT * FROM (SELECT id, city FROM users) q LIMIT 100');
+----
+[id, city]
+
+query T
+SELECT columns FROM quack_oauth_inspect_sql('WITH q AS (SELECT id FROM users) SELECT * FROM q JOIN (VALUES (1)) v ON true');
+----
+[id]
+
+query T
+SELECT columns FROM quack_oauth_inspect_sql('INSERT INTO users(id, city) VALUES (3, ''x'')');
+----
+[]
+
+# The other forms still read every column; u.* in a scalar subquery is the outer table.
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT * FROM (SELECT * FROM users) q$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$WITH users AS (SELECT * FROM users) SELECT * FROM users$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT * FROM (SELECT 1) q, users$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT (SELECT u.* EXCLUDE (id) FROM (SELECT 1) q) FROM users u$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT * FROM (SUMMARIZE users)$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT * FROM (TABLE users) q$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT COLUMNS(*) FROM users$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT * FROM read_csv('x.csv')$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT id FROM users ORDER BY COLUMNS(*)$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT (WITH d AS (DELETE FROM users RETURNING *) SELECT 1 FROM d) FROM (SELECT 1) q$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT (SELECT * FROM users) FROM (SELECT 1) q$$);
+----
+true
+
+query I
+SELECT list_contains(columns, '*') FROM quack_oauth_inspect_sql($$SELECT #1 FROM (FROM users) q$$);
+----
+true
