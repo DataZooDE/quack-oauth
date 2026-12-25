@@ -10,8 +10,7 @@
 
 namespace duckdb {
 
-// Sensitive field allowlist. Kept in sync with `IsSensitiveField` in
-// src/tracing_redact.cpp -- if you change one, change the other.
+// DuckDB shows these fields as "redacted".
 static constexpr const char *kClientSensitiveFields[] = {
     "client_secret",
     "access_token",

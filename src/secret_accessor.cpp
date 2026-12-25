@@ -18,10 +18,6 @@ string SecretAccessor::Get(const char *field) const {
 	return it != kv->secret_map.end() ? it->second.ToString() : string();
 }
 
-bool SecretAccessor::Has(const char *field) const {
-	return kv != nullptr && kv->secret_map.find(field) != kv->secret_map.end();
-}
-
 SecretAccessor OpenSecret(ClientContext &context, const string &secret_name, const char *expected_type,
                           const char *fn_name_for_errors) {
 	if (secret_name.empty()) {

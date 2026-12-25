@@ -30,9 +30,6 @@ struct SecretAccessor {
 	string Get(const string &field) const {
 		return Get(field.c_str());
 	}
-
-	// True if the field is present (even as empty string).
-	bool Has(const char *field) const;
 };
 
 // Look up `secret_name`, verify it is a TYPE=`expected_type` SECRET, and

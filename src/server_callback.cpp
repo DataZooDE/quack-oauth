@@ -170,10 +170,6 @@ bool QuackOauthCalloutScope::Reentered() const {
 	return tl_callout_reentered;
 }
 
-bool QuackOauthInAuthorizationHook() {
-	return tl_callout_depth > 0;
-}
-
 void QuackOauthRefuseFromHook(const char *method) {
 	if (tl_callout_depth > 0) {
 		tl_callout_reentered = true;
