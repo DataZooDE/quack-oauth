@@ -11,10 +11,12 @@ Exit code 0 iff every block is acceptable.
 """
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 
 PROJ = pathlib.Path(__file__).parent.parent
 README = PROJ / "README.md"
@@ -69,39 +71,14 @@ def extract_blocks(text: str) -> list[tuple[int, str]]:
     return blocks
 
 
-def run_all_in_one_session(blocks: list[tuple[int, str]]) -> list[tuple[int, str, str]]:
-    """Run all blocks in a single DuckDB process so state cascades:
-    a CREATE TABLE in block N is visible to block N+1, mirroring how a
-    reader would actually paste the examples top-to-bottom.
+def run_blocks(blocks: list[tuple[int, str]]) -> list[tuple[int, str, str]]:
+    """Run each block after those before it, so state cascades: a CREATE TABLE
+    in block N is visible to block N+1, as for a reader who pastes the examples
+    top to bottom. Every run has an empty HOME of its own: a persistent secret
+    of an example neither stays for the next run nor lands in the user's HOME.
 
     Returns [(line_no, body, stderr-for-that-block), ...] in order.
     """
-    # Build one big script that delimits per-block stderr via marker
-    # PRAGMA echoes. The shell prefix isolates each block to its own
-    # transaction so a CREATE TABLE failure in one doesn't poison later
-    # blocks (we want to find ALL the bugs, not just the first).
-    parts = [f"LOAD '{EXT}';"]
-    for i, (_ln, body) in enumerate(blocks):
-        parts.append(f"-- <<<BLOCK {i}>>>")
-        parts.append(body)
-        parts.append(f"-- <<<ENDBLOCK {i}>>>")
-    full = "\n".join(parts) + "\n"
-
-    proc = subprocess.run(
-        [str(DUCKDB), "-unsigned", "-c", full],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    # DuckDB CLI prints each error to stderr but doesn't tag it by block.
-    # We re-run each block individually for clean per-block stderr, but
-    # carry state forward via a pre-seed script.
-    return _run_individually_with_preseed(blocks)
-
-
-def _run_individually_with_preseed(
-    blocks: list[tuple[int, str]],
-) -> list[tuple[int, str, str]]:
     results: list[tuple[int, str, str]] = []
     accumulated = f"LOAD '{EXT}';\n"
     for line_no, body in blocks:
@@ -109,20 +86,18 @@ def _run_individually_with_preseed(
         # before as state. We append after-success so a block's errors
         # don't poison the next.
         script = accumulated + body + "\n"
-        proc = subprocess.run(
-            [str(DUCKDB), "-unsigned", "-c", script],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        with tempfile.TemporaryDirectory() as home:
+            proc = subprocess.run(
+                [str(DUCKDB), "-unsigned", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env={**os.environ, "HOME": home},
+            )
         results.append((line_no, body, proc.stderr))
-        if not proc.stderr.strip() or _stderr_is_expected(proc.stderr):
+        if not proc.stderr.strip():  # the CLI stops at an error: a block with one would hide all that follow
             accumulated += body + "\n"
     return results
-
-
-def _stderr_is_expected(stderr: str) -> bool:
-    return any(needle in stderr for needle in EXPECTED_OK)
 
 
 def categorise(stderr: str) -> str:
@@ -151,7 +126,7 @@ def main() -> int:
     print(f"Found {len(blocks)} ```sql blocks in README.md\n")
 
     hard, expected, ok, unknown = [], [], [], []
-    per_block_results = run_all_in_one_session(blocks)
+    per_block_results = run_blocks(blocks)
     for line_no, body, stderr in per_block_results:
         # Skip blocks that are just the install-from-URL line (we can't
         # actually hit get.erpl.io in many environments).
