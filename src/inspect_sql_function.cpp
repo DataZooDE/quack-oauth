@@ -43,7 +43,7 @@ static unique_ptr<FunctionData> InspectSqlBind(ClientContext &context, TableFunc
 	if (input.inputs.empty() || input.inputs[0].IsNull()) {
 		throw BinderException("quack_oauth_inspect_sql: SQL argument must not be NULL");
 	}
-	data->request = quack_oauth::InspectSql(input.inputs[0].GetValue<string>());
+	data->request = quack_oauth::InspectSql(context, input.inputs[0].GetValue<string>());
 	return std::move(data);
 }
 

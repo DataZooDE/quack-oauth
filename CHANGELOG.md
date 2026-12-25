@@ -7,6 +7,8 @@
 - A token whose JSON is nested deeper than 64 levels is refused, and so is such an answer of a provider. A token of
   87 KB overflowed the stack and ended the process, before any signature was checked. Padding written as `%3d` is
   refused too: a token of 150 KB with it took more than 3 GB of memory.
+- Policies: `memory.t`, `temp.t` and `t` of an attached database `db.t` were checked as schema and table, so a rule
+  for `main.t` did not count for them. They are refused like `db.main.t`.
 - A program that ends right after a broken request no longer crashes in rare cases (OpenSSL cleaned up at process exit
   while a request still used it).
 - Telemetry obeys `enable_external_access = false`, and a telemetry server that hangs up no

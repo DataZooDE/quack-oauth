@@ -43,6 +43,16 @@ WITH_RULES = [
     ("UPDATE dst SET a=(SELECT max(a) FROM src)", False),
     ("DELETE FROM dst WHERE id IN (SELECT id FROM src)", False),
     ("WITH x AS (DELETE FROM src RETURNING *) SELECT * FROM x", False),
+    # the binder reads the first part of a two-part name as a database if there is one with that name
+    ("SELECT * FROM free", True),
+    ("SELECT * FROM memory.src", False),
+    ("SELECT * FROM MEMORY.src", False),
+    ("SELECT * FROM temp.src", False),
+    ("SELECT * FROM side.src", False),
+    ("SUMMARIZE memory.src", False),
+    ("UPDATE memory.src SET a=1", False),
+    ("DROP TABLE memory.src", False),
+    ("COPY memory.src TO 'out.csv'", False),
     # no rule
     ("COPY t TO 'out.csv'", False),
     ("ATTACH 'quack:rs' AS r", False),
@@ -92,6 +102,10 @@ class PolicyTests(unittest.TestCase):
         db.sql("admin", "SET GLOBAL quack_oauth_server_secret_name = 'rs'")
         return db
 
+    def allowed_without_a_session(self, db, statement):
+        text = statement.replace("'", "''")
+        return db.value("s", f"SELECT (quack_oauth_authorize_sql('{self.token}', '{text}')).allowed") == "true"
+
     def test_the_default_policy_wants_the_scopes_of_quack(self):
         db = self.database()
         self.assertFalse(self.allowed(db, "SELECT 1"))  # nobody is logged in
@@ -103,11 +117,13 @@ class PolicyTests(unittest.TestCase):
 
     def test_a_policy_table_decides_by_action_and_object(self):
         db = self.rules()
+        db.sql("admin", "ATTACH ':memory:' AS side")
         self.assertFalse(self.allowed(db, "SELECT 1"))  # nobody is logged in
         self.login(db)
         for statement, allowed in WITH_RULES:
             with self.subTest(statement=statement):
                 self.assertEqual(self.allowed(db, statement), allowed)
+                self.assertEqual(self.allowed_without_a_session(db, statement), allowed)
         self.assertFalse(self.allowed(db, "SELECT 1", session="another"))
         self.assertFalse(self.allowed(db, "SELECT 1", connection="another"))
 

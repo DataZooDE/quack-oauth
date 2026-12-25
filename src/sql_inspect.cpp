@@ -50,6 +50,9 @@
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckdb/parser/parsed_data/pragma_info.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb_compat.hpp"
 #include "duckdb_compat/sql_ast.hpp"
 
 namespace quack_oauth {
@@ -91,16 +94,41 @@ void AddNamedObject(AuthzRequest &req, std::string object) {
 		req.objects.push_back(std::move(object));
 }
 
-void AddObject(AuthzRequest &req, const std::string &catalog, const std::string &schema, const std::string &table) {
+// Walk state. `req` is the result being built; `cte_names` holds the CTE
+// aliases in scope for the CURRENT statement.
+//
+// A CTE reference parses as a plain `BaseTableRef` -- binding is what would
+// resolve it to the CTE body, and we only parse. Left alone, `WITH c AS (…)
+// SELECT * FROM c` surfaces `main.c`, an object that does not exist, so an
+// object_pattern policy denies a legitimate query. We skip a base table whose
+// bare (unqualified) name matches a CTE in scope; an explicitly qualified
+// `main.c` is still gated, and the set is reset per statement so a later
+// statement's real table of the same name is not waved through.
+struct WalkCtx {
+	duckdb::ClientContext &context;
+	AuthzRequest &req;
+	std::vector<std::string> cte_names;
+
+	bool IsCte(const std::string &name) const {
+		return std::find(cte_names.begin(), cte_names.end(), name) != cte_names.end();
+	}
+	bool IsDatabase(const std::string &name) const {
+		return duckdb::DatabaseManager::Get(context).GetDatabase(context, duckdb_compat::Ident(name)) != nullptr;
+	}
+};
+
+void AddObject(WalkCtx &ctx, const std::string &catalog, const std::string &schema, const std::string &table) {
+	AuthzRequest &req = ctx.req;
 	if (table.empty()) {
 		return;
 	}
 	// schema defaults to "main" if unset (DuckDB default).
 	const auto sch = schema.empty() ? "main" : LowerAscii(schema);
 	const auto tbl = LowerAscii(table);
-	if (!catalog.empty()) {
+	if (!catalog.empty() || (!schema.empty() && ctx.IsDatabase(schema))) {
 		// Policy patterns currently use schema.table, so do not allow an
-		// attached catalog to inherit the local table's grant.
+		// attached catalog to inherit the local table's grant. DuckDB reads
+		// `a.b` as catalog.table if there is a database `a`.
 		req.unsafe = true;
 		if (req.error.empty()) req.error = "catalog-qualified object";
 	}
@@ -166,25 +194,6 @@ void AddColumn(AuthzRequest &req, const std::string &col) {
 		req.columns.push_back(c);
 	}
 }
-
-// Walk state. `req` is the result being built; `cte_names` holds the CTE
-// aliases in scope for the CURRENT statement.
-//
-// A CTE reference parses as a plain `BaseTableRef` -- binding is what would
-// resolve it to the CTE body, and we only parse. Left alone, `WITH c AS (…)
-// SELECT * FROM c` surfaces `main.c`, an object that does not exist, so an
-// object_pattern policy denies a legitimate query. We skip a base table whose
-// bare (unqualified) name matches a CTE in scope; an explicitly qualified
-// `main.c` is still gated, and the set is reset per statement so a later
-// statement's real table of the same name is not waved through.
-struct WalkCtx {
-	AuthzRequest &req;
-	std::vector<std::string> cte_names;
-
-	bool IsCte(const std::string &name) const {
-		return std::find(cte_names.begin(), cte_names.end(), name) != cte_names.end();
-	}
-};
 
 void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx);
 
@@ -297,7 +306,7 @@ template <class T> void WalkNamedExpressions(const T &expressions, WalkCtx &ctx)
 
 void WalkCopyInfo(const duckdb::CopyInfo &info, WalkCtx &ctx) {
 	const auto target = duckdb_compat::AstTarget(info);
-	AddObject(ctx.req, target[0], target[1], target[2]);
+	AddObject(ctx, target[0], target[1], target[2]);
 	if (info.select_statement) WalkQueryNode(*info.select_statement, ctx);
 	if (info.file_path_expression) WalkExpression(*info.file_path_expression, ctx);
 	WalkNamedExpressions(info.parsed_options, ctx);
@@ -354,7 +363,7 @@ void WalkSetInfo(const duckdb::UpdateSetInfo *info, WalkCtx &ctx) {
 
 template <class T> void WalkInsert(const T &node, WalkCtx &ctx) {
 	const auto target = duckdb_compat::AstTarget(node);
-	AddObject(ctx.req, target[0], target[1], target[2]);
+	AddObject(ctx, target[0], target[1], target[2]);
 	if (node.select_statement && node.select_statement->node) WalkQueryNode(*node.select_statement->node, ctx);
 	if (node.table_ref) WalkTableRef(*node.table_ref, ctx);
 	WalkExpressions(node.returning_list, ctx);
@@ -498,7 +507,7 @@ void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx) {
 			Unsafe(ctx, "path-like replacement scan");
 			break;
 		}
-		AddObject(req, target[0], target[1], target[2]);
+		AddObject(ctx, target[0], target[1], target[2]);
 		break;
 	}
 	case duckdb::TableReferenceType::JOIN: {
@@ -579,7 +588,7 @@ void WalkTableRef(const duckdb::TableRef &ref, WalkCtx &ctx) {
 			else if (IsReplacementScanName(target[0], target[1], target[2]))
 				Unsafe(ctx, "path-like SHOW target");
 			else if (!(target[0].empty() && target[1].empty() && ctx.IsCte(LowerAscii(target[2]))))
-				AddObject(req, target[0], target[1], target[2]);
+				AddObject(ctx, target[0], target[1], target[2]);
 		}
 		break;
 	}
@@ -606,7 +615,7 @@ void WalkCreate(const duckdb::CreateStatement &stmt, WalkCtx &ctx) {
 	case duckdb::CatalogType::TABLE_ENTRY: {
 		const auto &table = static_cast<const duckdb::CreateTableInfo &>(info);
 		const auto target = duckdb_compat::CreateTarget(table);
-		AddObject(ctx.req, target[0], target[1], target[2]);
+		AddObject(ctx, target[0], target[1], target[2]);
 		if (table.query) {
 			if (table.query->node) WalkQueryNode(*table.query->node, ctx);
 			else Unsafe(ctx, "null CREATE TABLE query");
@@ -636,7 +645,7 @@ void WalkCreate(const duckdb::CreateStatement &stmt, WalkCtx &ctx) {
 	case duckdb::CatalogType::VIEW_ENTRY: {
 		const auto &view = static_cast<const duckdb::CreateViewInfo &>(info);
 		const auto target = duckdb_compat::CreateTarget(view);
-		AddObject(ctx.req, target[0], target[1], target[2]);
+		AddObject(ctx, target[0], target[1], target[2]);
 		if (view.query && view.query->node) WalkQueryNode(*view.query->node, ctx);
 		else Unsafe(ctx, "null CREATE VIEW query");
 		break;
@@ -644,7 +653,7 @@ void WalkCreate(const duckdb::CreateStatement &stmt, WalkCtx &ctx) {
 	case duckdb::CatalogType::TYPE_ENTRY: {
 		const auto &type_info = static_cast<const duckdb::CreateTypeInfo &>(info);
 		const auto target = duckdb_compat::CreateTarget(type_info);
-		AddObject(ctx.req, target[0], target[1], target[2]);
+		AddObject(ctx, target[0], target[1], target[2]);
 		if (type_info.query) WalkStatement(*type_info.query, ctx);
 		break;
 	}
@@ -652,7 +661,7 @@ void WalkCreate(const duckdb::CreateStatement &stmt, WalkCtx &ctx) {
 	case duckdb::CatalogType::TABLE_MACRO_ENTRY: {
 		const auto &macro = static_cast<const duckdb::CreateMacroInfo &>(info);
 		const auto target = duckdb_compat::CreateTarget(macro);
-		AddObject(ctx.req, target[0], target[1], target[2]);
+		AddObject(ctx, target[0], target[1], target[2]);
 		// A macro can execute later against a different catalog. Parse-only
 		// inspection cannot safely bind its body here.
 		Unsafe(ctx, "CREATE MACRO body requires catalog binding");
@@ -682,7 +691,7 @@ void WalkDrop(const duckdb::DropStatement &stmt, WalkCtx &ctx) {
 		Unsafe(ctx, "unsupported DROP entry type");
 	const auto target = duckdb_compat::CreateTarget(info);
 	if (target[2].empty()) Unsafe(ctx, "unnamed DROP target");
-	else AddObject(ctx.req, target[0], target[1], target[2]);
+	else AddObject(ctx, target[0], target[1], target[2]);
 }
 
 void WalkAlter(const duckdb::AlterStatement &stmt, WalkCtx &ctx) {
@@ -690,7 +699,7 @@ void WalkAlter(const duckdb::AlterStatement &stmt, WalkCtx &ctx) {
 	const auto &info = *stmt.info;
 	const auto target = duckdb_compat::CreateTarget(info);
 	if (target[2].empty()) Unsafe(ctx, "unnamed ALTER target");
-	else AddObject(ctx.req, target[0], target[1], target[2]);
+	else AddObject(ctx, target[0], target[1], target[2]);
 	if (info.type != duckdb::AlterType::ALTER_TABLE) { Unsafe(ctx, "unsupported ALTER kind"); return; }
 	const auto &table = static_cast<const duckdb::AlterTableInfo &>(info);
 	switch (table.alter_table_type) {
@@ -898,7 +907,7 @@ void WalkStatement(const duckdb::SQLStatement &s, WalkCtx &ctx) {
 
 } // namespace
 
-AuthzRequest InspectSql(const std::string &query) {
+AuthzRequest InspectSql(duckdb::ClientContext &context, const std::string &query) {
 	AuthzRequest req;
 	if (query.empty()) {
 		req.action = Action::Scan;
@@ -931,7 +940,7 @@ AuthzRequest InspectSql(const std::string &query) {
 		for (const auto &stmt : statements) {
 			if (stmt) {
 				// A CTE from one statement cannot shadow a later table.
-				WalkCtx ctx {req, {}};
+				WalkCtx ctx {context, req, {}};
 				const auto action = ClassifyStatement(*stmt, ctx);
 				if (first) { req.action = action; first = false; }
 				else if (action != req.action) Unsafe(ctx, "mixed statement actions");

@@ -464,6 +464,32 @@ SELECT unsafe FROM quack_oauth_inspect_sql('SELECT * FROM query_table(''secret''
 ----
 true
 
+# DuckDB reads the first of two parts as a database if there is one with that name.
+query I
+SELECT unsafe AND error = 'catalog-qualified object' FROM quack_oauth_inspect_sql('SELECT * FROM memory.secret');
+----
+true
+
+query I
+SELECT unsafe AND error = 'catalog-qualified object' FROM quack_oauth_inspect_sql('SELECT * FROM temp.secret');
+----
+true
+
+query I
+SELECT unsafe AND error = 'catalog-qualified object' FROM quack_oauth_inspect_sql('DROP TABLE memory.secret');
+----
+true
+
+query I
+SELECT unsafe AND error = 'catalog-qualified object' FROM quack_oauth_inspect_sql('COPY memory.secret TO ''x.csv''');
+----
+true
+
+query I
+SELECT NOT unsafe AND objects = ['memory2.secret'] FROM quack_oauth_inspect_sql('SELECT * FROM memory2.secret');
+----
+true
+
 query I
 SELECT unsafe OR list_contains(objects, 'main.secret') FROM quack_oauth_inspect_sql('SELECT * FROM unnest((SELECT list(a) FROM secret))');
 ----
