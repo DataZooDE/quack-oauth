@@ -18,6 +18,7 @@
 #include "jwks_cache.hpp"
 #include "jwt_parse.hpp"
 #include "jwt_verify.hpp"
+#include "tokeninfo.hpp"
 #include "validator.hpp"
 
 using quack_oauth::DecisionCache;
@@ -617,6 +618,11 @@ TEST_CASE("Validator: tokeninfo cache hit returns cached Principal", "[validator
 	CHECK(out.issuer == "https://accounts.google.com");
 	REQUIRE(out.scopes.size() == 1);
 	CHECK(out.scopes[0] == "scope-a");
+}
+
+TEST_CASE("Validator: a deeply nested tokeninfo answer is refused", "[validator][tokeninfo]") {
+	const auto deep = std::string(100, '[') + std::string(100, ']');
+	CHECK_FALSE(quack_oauth::ParseTokeninfoResponse(R"({"sub": "alice", "x": )" + deep + "}", true).has_value());
 }
 
 TEST_CASE("Validator: introspection cache hit returns cached Principal", "[validator][introspect][cache-hit]") {

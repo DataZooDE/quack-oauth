@@ -98,6 +98,8 @@ TEST_CASE("ParseIntrospectionResponse: malformed JSON / empty", "[introspect][pa
 	CHECK_FALSE(ParseIntrospectionResponse("").has_value());
 	CHECK_FALSE(ParseIntrospectionResponse("not json").has_value());
 	CHECK_FALSE(ParseIntrospectionResponse("[]").has_value());
+	const auto deep = std::string(100, '[') + std::string(100, ']');
+	CHECK_FALSE(ParseIntrospectionResponse(R"({"active": true, "x": )" + deep + "}").has_value());
 }
 
 TEST_CASE("IntrospectToken: happy path POSTs with form body + Basic auth", "[introspect][http]") {

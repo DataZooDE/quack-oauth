@@ -93,6 +93,8 @@ TEST_CASE("ParseJwksJson returns empty on malformed JSON", "[jwks][parse][error]
 	CHECK(ParseJwksJson("not json at all").empty());
 	CHECK(ParseJwksJson("{").empty());
 	CHECK(ParseJwksJson("[]").empty());
+	const auto deep = std::string(100, '[') + std::string(100, ']');
+	CHECK(ParseJwksJson(R"({"keys": [{"kid": "k", "kty": "RSA", "x5c": )" + deep + "}]}").empty());
 }
 
 TEST_CASE("ParseJwksJson tolerates missing keys array", "[jwks][parse][error]") {
