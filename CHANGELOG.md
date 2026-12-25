@@ -11,6 +11,9 @@
 - An identity provider that dropped a TLS connection ended the whole process without a
   message (SIGPIPE on Linux and macOS): login, refresh, device login and token checks now
   report an ordinary failure.
+- A token check without the quack extension took more than 20 ms of CPU, because it listed all
+  functions to find out that there is no listener; now it takes less than 1 ms. It also made
+  DuckDB install and load quack, for each check anew if that failed. It no longer does.
 - A token check ends with Ctrl-C and `max_execution_time`, also during the pause before its one
   repeat. It takes at most 20 s; a provider that sent one byte at a time held it for ever.
 - A session that needs signing keys while another one fetches them waits for that request. It
