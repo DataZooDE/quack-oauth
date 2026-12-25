@@ -1122,3 +1122,14 @@ query II
 SELECT unsafe, objects FROM quack_oauth_inspect_sql('SELECT 1 FROM pub' || repeat(',pub', 900));
 ----
 false	[main.pub]
+
+# The new name of a table and the target of a foreign key are objects.
+query II
+SELECT unsafe, objects FROM quack_oauth_inspect_sql('ALTER TABLE a RENAME TO b');
+----
+false	[main.a, main.b]
+
+query II
+SELECT unsafe, objects FROM quack_oauth_inspect_sql('CREATE TABLE a(i INTEGER REFERENCES s.b(i))');
+----
+false	[main.a, s.b]

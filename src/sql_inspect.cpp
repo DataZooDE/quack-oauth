@@ -37,6 +37,7 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/constraints/check_constraint.hpp"
+#include "duckdb/parser/constraints/foreign_key_constraint.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
 #include "duckdb/parser/parsed_data/create_type_info.hpp"
@@ -717,9 +718,12 @@ void WalkCreate(const duckdb::CreateStatement &stmt, WalkCtx &ctx) {
 				const auto &check = constraint->Cast<duckdb::CheckConstraint>();
 				if (check.expression) WalkExpression(*check.expression, ctx);
 				else Unsafe(ctx, "null CHECK expression");
+			} else if (constraint->type == duckdb::ConstraintType::FOREIGN_KEY) {
+				const auto &key = constraint->Cast<duckdb::ForeignKeyConstraint>().info;
+				AddObject(ctx, "", duckdb_compat::Str(key.schema), duckdb_compat::Str(key.table));
 			} else if (constraint->type != duckdb::ConstraintType::NOT_NULL &&
-			           constraint->type != duckdb::ConstraintType::UNIQUE &&
-			           constraint->type != duckdb::ConstraintType::FOREIGN_KEY) Unsafe(ctx, "unknown CREATE TABLE constraint");
+			           constraint->type != duckdb::ConstraintType::UNIQUE)
+				Unsafe(ctx, "unknown CREATE TABLE constraint");
 		}
 		duckdb_compat::VisitCreateTableExtras(table, [&](const auto &partition_keys, const auto &sort_keys,
 		                                               const auto &options) {
@@ -790,8 +794,11 @@ void WalkAlter(const duckdb::AlterStatement &stmt, WalkCtx &ctx) {
 	if (info.type != duckdb::AlterType::ALTER_TABLE) { Unsafe(ctx, "unsupported ALTER kind"); return; }
 	const auto &table = static_cast<const duckdb::AlterTableInfo &>(info);
 	switch (table.alter_table_type) {
-	case duckdb::AlterTableType::RENAME_COLUMN:
 	case duckdb::AlterTableType::RENAME_TABLE:
+		AddObject(ctx, target[0], target[1],
+		          duckdb_compat::Str(static_cast<const duckdb::RenameTableInfo &>(table).new_table_name));
+		break;
+	case duckdb::AlterTableType::RENAME_COLUMN:
 	case duckdb::AlterTableType::REMOVE_COLUMN:
 	case duckdb::AlterTableType::SET_NOT_NULL:
 	case duckdb::AlterTableType::DROP_NOT_NULL:
