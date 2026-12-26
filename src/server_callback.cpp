@@ -30,6 +30,7 @@
 
 #include "http_send.hpp"
 #include "jwks_cache.hpp"
+#include "jwks_parse.hpp"
 #include "jwt_parse.hpp"
 #include "jwt_verify.hpp"
 #include "plaintext_guard.hpp"
@@ -53,12 +54,29 @@ struct GatewayHostContext : public ClientContextState {};
 
 struct IssuerRuntime {
 	QuackOauthIssuer config;
+	bool is_static = false;
+	vector<quack_oauth::Jwk> static_keys;
 	// Guarded by mu. mu is never held across a network call (see SingleFlightJwksClient).
 	quack_oauth::JwksCache jwks {kJwksMinRefreshS};
 	std::mutex mu;
 	bool fetching = false;            // a JWKS fetch for this issuer is running (mu released)
 	std::condition_variable fetch_cv; // a fetch ended, or the host stops
 };
+
+vector<quack_oauth::Jwk> LoadStaticSigningKeys(const QuackOauthIssuer &issuer) {
+	auto parsed = quack_oauth::ParseJwksJson(issuer.static_jwks_json);
+	vector<quack_oauth::Jwk> usable;
+	for (auto &k : parsed) {
+		if ((k.use.empty() || k.use == "sig") && quack_oauth::IsUsableSigningKey(k)) {
+			usable.push_back(std::move(k));
+		}
+	}
+	if (usable.empty()) {
+		throw InvalidInputException(string("quack_oauth: issuer ") + issuer.issuer +
+		                            " static_jwks_json is malformed or contains no usable signing keys");
+	}
+	return usable;
+}
 
 [[noreturn]] void Deny(GwError error, const string &detail = string(), const string &fix = string()) {
 	throw InvalidInputException(GwErrorText(error, detail, fix));
@@ -218,8 +236,17 @@ shared_ptr<QuackOauthServerState> InstallQuackOauthServer(DatabaseInstance &db, 
 		// revocations live in memory only: a token from before this process could be a revoked one
 		config.min_iat_s = QuackOauthNowS();
 	}
-	for (auto &issuer : config.issuers) {
-		if (issuer.issuer.empty() || issuer.audience.empty() || issuer.jwks_uri.empty()) {
+	vector<vector<quack_oauth::Jwk>> loaded_static_keys(config.issuers.size());
+	for (size_t i = 0; i < config.issuers.size(); i++) {
+		auto &issuer = config.issuers[i];
+		if (issuer.issuer.empty() || issuer.audience.empty()) {
+			throw InvalidInputException("quack_oauth: every issuer needs issuer and audience");
+		}
+		if (!issuer.static_jwks_json.empty()) {
+			loaded_static_keys[i] = LoadStaticSigningKeys(issuer);
+			continue;
+		}
+		if (issuer.jwks_uri.empty()) {
 			throw InvalidInputException("quack_oauth: every issuer needs issuer, audience and jwks_uri");
 		}
 		string why;
@@ -248,9 +275,14 @@ shared_ptr<QuackOauthServerState> InstallQuackOauthServer(DatabaseInstance &db, 
 	quack_oauth::SetGwCommandName(config.command_name);
 	quack_oauth::SetGwConfigName(config.config_name);
 	auto state = make_shared_ptr<QuackOauthServerState>(db, std::move(config), server_token);
-	for (auto &issuer : state->config.issuers) {
+	for (size_t i = 0; i < state->config.issuers.size(); i++) {
+		auto &issuer = state->config.issuers[i];
 		auto runtime = make_uniq<IssuerRuntime>();
 		runtime->config = issuer;
+		if (!issuer.static_jwks_json.empty()) {
+			runtime->is_static = true;
+			runtime->static_keys = std::move(loaded_static_keys[i]);
+		}
 		state->issuers.push_back(std::move(runtime));
 	}
 	std::lock_guard<std::mutex> guard(InstallMutex());
@@ -595,6 +627,24 @@ quack_oauth::VerifyResult VerifyWithIssuer(QuackOauthServerState &state, IssuerR
 	const auto longest_ms = std::max<int64_t>(0, state.config.jwks_wait_ms);
 	const auto deadline = Clock::now() + std::chrono::milliseconds(longest_ms);
 
+	// Static inline JWKS: verify purely offline with zero HTTP fetches and no key expiry.
+	if (issuer.is_static) {
+		vector<quack_oauth::Jwk> matching;
+		for (const auto &k : issuer.static_keys) {
+			if (k.kid == kid) {
+				matching.push_back(k);
+			}
+		}
+		if (matching.empty()) {
+			return quack_oauth::VerifyResult::UnknownKid;
+		}
+		quack_oauth::JwksCache snapshot {kJwksMinRefreshS};
+		snapshot.OnFetchSuccess(kid, matching, now_s, issuer.config.jwks_uri);
+		NoNetworkHttpClient none;
+		quack_oauth::ValidateContext vctx {none, snapshot, issuer.config.jwks_uri};
+		return quack_oauth::ValidateToken(token, opts, vctx);
+	}
+
 	// F10: the common case, a cached key: copy it under the lock, verify the signature without it.
 	// A key that is due for its hourly confirmation takes the shared path below; while a fetch runs the others go on.
 	vector<quack_oauth::Jwk> cached;
@@ -656,6 +706,16 @@ vector<QuackOauthJwksPrefetchResult> QuackOauthPrefetchJwks(QuackOauthServerStat
 		QuackOauthJwksPrefetchResult result;
 		result.issuer = issuer.config.issuer;
 		result.jwks_uri = issuer.config.jwks_uri;
+		if (issuer.is_static) {
+			std::set<string> kids;
+			for (const auto &k : issuer.static_keys) {
+				kids.insert(k.kid);
+			}
+			result.ok = true;
+			result.kids = kids.size();
+			out.push_back(std::move(result));
+			continue;
+		}
 		const auto &uri = issuer.config.jwks_uri;
 		std::unique_lock<std::mutex> lock(issuer.mu);
 		// the connect path's fetch: single flight per issuer, the network outside the issuer lock
