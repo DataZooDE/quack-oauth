@@ -41,6 +41,10 @@ struct QuackOauthIssuer {
 	string issuer;   // exact `iss`
 	string audience; // required `aud` member
 	string jwks_uri;
+	// Optional inline JWKS JSON (RFC 7517). When non-empty, signing keys are loaded from this string at
+	// startup with zero HTTP fetches (jwks_uri may be empty and is never fetched). Malformed JSON or zero
+	// usable signing keys fails closed at startup.
+	string static_jwks_json;
 };
 
 // One audit row. Never carries a token or a raw connection id: `session_hmac` is
